@@ -281,6 +281,7 @@ python run_batch.py --list
 | `runtime_mlx/inkling/` | Apple Silicon MLX Inkling-2-Mini runtime, 4 KB SRAM trellis / `NVFP4` Metal kernels, paged-KV continuous batching, and 4-bit DSpark drafter |
 | `runtime_mlx/drafter_q35.py`, `runtime_mlx/draft_vocab_q35.py`, `runtime_mlx/convert_dspine.py`, `runtime_mlx/strategies/`, `drafter/`, `modal_drafter.py`, `pack_drafter.py` | DSpine speculative decoding, fork/copy verifiers, DSpine format conversion, drafter training, and 4-bit packing |
 | `runtime_cuda/inkling/`, `runtime_cuda/inkling_cuda/` | Triton and native PTX CUDA engines for packed Inkling-2-Mini models, plus float32 Transformers reference |
+| `runtime_cuda/qwen35.py` | CUDA runtime for packed Qwen3.5 / Qwen3.8-27B models (GPU trellis decode, Hadamard input rotation, Transformers graph) |
 | `runtime_cuda/tune.py`, `runtime_cuda/tuning_coverage.py`, `runtime_cuda/upstream_sync.py` | Per-GPU kernel tuning and MLX/CUDA coverage checks |
 | `run_completeness.py`, `make_report.py`, `analyze_compiler.py` | Nine-method reproduction check and result tables |
 | `run_batch.py`, `modal_app.py`, `modal_gguf.py`, `modal_fetch.py` | Named batch jobs and Modal runners |

@@ -33,3 +33,14 @@ python -m runtime_cuda benchmark 8.9GB --engine triton --tokens 4 12 88 --max-to
 Benchmark JSON includes raw token IDs, load time, time to first token, and decode throughput. With `--check-telemetry`, invalid NVIDIA telemetry withholds the throughput score and exits with status 2. A fresh Triton request can compile or capture a graph before it emits the first token.
 
 Run `python -m pytest runtime_cuda` for synthetic GPU kernels, CPU-reference comparisons, downloads, and server framing. Released-pack oracle tests are optional and require the relevant weights and reference files.
+
+## Qwen3.8-27B and Qwen3.5 packs
+
+`lamq serve --device cuda` also runs `opgraph-packed-1` Qwen packs, such as the 7.2 GB Qwen3.8-27B, through `runtime_cuda/qwen35.py`. The packed linear layers decode trellis rows on the GPU, rotate inputs with the pack's Hadamard, and use the Transformers `Qwen3_5ForCausalLM` graph for GatedDeltaNet and attention.
+
+```sh
+lamq serve shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB --device cuda --context 65536
+python -m runtime_cuda.qwen35 shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB -p "What is 17 times 23?"
+```
+
+On an RTX 3090 Ti, the 7.2 GB pack prefills at about 560 tok/s and decodes at about 6 tok/s; decode is launch-bound and is the next thing to speed up. `LAMQ_QWEN35_PACK=<folder> python -m pytest runtime_cuda/test_qwen35.py` checks every packed matrix against the reference decoder and tests the tool-call parser.
