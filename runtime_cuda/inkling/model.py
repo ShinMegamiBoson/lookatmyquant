@@ -24,6 +24,7 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from safetensors.torch import load_file
+from triton.runtime.errors import OutOfResources
 
 from .attention import decode_attention, decode_attention_lm, prefill_attention_kv, prefill_attention_kv_lm
 from .conv import (
@@ -42,7 +43,7 @@ from .formats import FMT_PARAMS, NVFP4_FID, rht_in, rht_in_stack, rht_out, rht_o
 from .gemv import DenseStageGEMV, MoESideGEMV
 from .schema import validate_packed_dir
 from .tuning import tuning_for
-from .triton_kernels import group_by_expert, packed_matmul
+from .triton_kernels import group_by_expert, mark_small_block_only, packed_matmul, prefill_block_t
 
 
 @dataclass
@@ -768,13 +769,21 @@ class PackedMoE:
             pairs = torch.nonzero(loc >= 0).squeeze(1)
             if pairs.numel() == 0:
                 continue
-            be, bp = group_by_expert(loc[pairs].long(), n_local, self.BLOCK_T)
-            bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
-            if mat is None:
-                packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
-                              n_pairs=P, x_div=x_div, out=y)
-            else:
-                mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, out=y)
+            fmt = "nvfp4" if mat is None else mat.fmt
+            for bt in dict.fromkeys((prefill_block_t(fmt), self.BLOCK_T)):  # 64-token blocks, 16 if the tile won't fit
+                be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
+                bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
+                try:
+                    if mat is None:
+                        packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
+                                      n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+                    else:
+                        mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+                    break
+                except OutOfResources:  # raised compiling, before anything is written to y
+                    if bt == self.BLOCK_T:
+                        raise
+                    mark_small_block_only(fmt)
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:

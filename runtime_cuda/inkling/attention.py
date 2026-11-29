@@ -302,7 +302,9 @@ def _prefill_flash_attn_kernel(
             KV_CAP, VRAM_CELLS,
             D=D, BK=BLOCK_K, RING=RING, KV_MODE=KV_MODE, HAS_HOST=HAS_HOST,
         )
-        s = tl.dot(q, tl.trans(k), input_precision="ieee") * scale  # [BQ, BK]
+        # tf32x3: three tensor-core products per dot, ~1e-7 relative like float32; "ieee" ran these dots on CUDA
+        # cores and made this kernel 45% of an 8k-token prefill.
+        s = tl.dot(q, tl.trans(k), input_precision="tf32x3") * scale  # [BQ, BK]
         dist = q_pos[:, None] - kk[None, :]
         ok = q_ok[:, None] & k_valid[None, :] & (dist >= 0)
         if WINDOW > 0:
@@ -322,7 +324,7 @@ def _prefill_flash_attn_kernel(
         alpha = tl.exp(m_i - m_new)
         p = tl.where(ok, tl.exp(s - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
+        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="tf32x3")
         m_i = m_new
 
     out = acc / tl.where(q_ok, l_i, 1.0)[:, None]
@@ -720,7 +722,7 @@ def _prefill_flash_attn_lm_kernel(
             stride_hkb_h, stride_hkb_t, stride_hks_h, stride_hks_t,
             KV_CAP, VRAM_CELLS, D=D, BK=BLOCK_K, BITS=K_BITS, RING=RING, HAS_HOST=HAS_HOST,
         )
-        s = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
+        s = tl.dot(q, tl.trans(k), input_precision="tf32x3") * scale
         dist = q_pos[:, None] - kk[None, :]
         ok = q_ok[:, None] & k_valid[None, :] & (dist >= 0)
         if WINDOW > 0:
@@ -746,7 +748,7 @@ def _prefill_flash_attn_lm_kernel(
             stride_hvb_h, stride_hvb_t, stride_hvs_h, stride_hvs_t,
             KV_CAP, VRAM_CELLS, D=D, BK=BLOCK_K, BITS=V_BITS, RING=RING, HAS_HOST=HAS_HOST,
         )
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="ieee")
+        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="tf32x3")
         m_i = m_new
 
     out_rot = acc / tl.where(q_ok, l_i, 1.0)[:, None]
