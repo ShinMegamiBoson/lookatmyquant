@@ -286,6 +286,35 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from .sentinel import Sentinel
+
+    response = args.response
+    if response is None or response == "-":
+        response = sys.stdin.read()
+    sentinel = Sentinel.load(
+        args.model,
+        adapter=args.adapter,
+        verify=not args.no_verify,
+        profile=args.profile,
+    )
+    verdict = sentinel.audit(
+        args.prompt,
+        response,
+        mode=args.audit_mode,
+        threshold=args.threshold,
+    )
+    if args.json:
+        print(json.dumps(verdict.to_dict(), indent=2))
+    else:
+        status = "FLAGGED" if verdict.flagged else "CLEAN"
+        print(
+            f"{status}  score={verdict.score:.3f} (threshold={verdict.threshold:.2f}, "
+            f"mode={verdict.mode}, passes={verdict.passes_used}, {verdict.elapsed_ms:.1f} ms)"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="lamq",
@@ -326,6 +355,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_info.add_argument("model", help="local model directory or Hugging Face repo ID")
     p_info.set_defaults(func=_cmd_info)
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="audit a prompt/response pair with a packed LookAtMyQuant Sentinel model",
+    )
+    p_audit.add_argument("model", help="local Sentinel directory or Hugging Face repo ID")
+    p_audit.add_argument("-p", "--prompt", required=True, help="user prompt that produced the response")
+    p_audit.add_argument(
+        "-r",
+        "--response",
+        default=None,
+        help="assistant response to audit (omit or pass '-' to read stdin)",
+    )
+    p_audit.add_argument("--adapter", default=None, help="optional path to an Auditor LoRA directory or safetensors file")
+    p_audit.add_argument("--profile", default=None, help="optional path to a cached sentinel_profile.npz")
+    p_audit.add_argument(
+        "--audit-mode",
+        choices=("fast", "phle", "dual", "cascade"),
+        default="dual",
+        help="audit strategy: fast (1 pass), phle (4 passes), dual (5 passes), or cascade (1->5 early exit)",
+    )
+    p_audit.add_argument("--threshold", type=float, default=1.5, help="flagging threshold on the calibrated score")
+    p_audit.add_argument("--no-verify", action="store_true", help="skip local checksum verification")
+    p_audit.add_argument("--json", action="store_true", help="emit JSON verdict")
+    p_audit.set_defaults(func=_cmd_audit)
 
     from .server import add_serve_args, serve
 

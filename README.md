@@ -143,6 +143,33 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
 - **Batching and prompt caching:** On Apple Silicon MLX, `lamq serve` runs continuous batching by default (`--max-batch 32`) with paged KV pools, automatic zero-copy shared-prefix reuse on loopback (`--no-prefix-cache` disables it), interleaved chunked prefill (`--prefill-step 512`), and load-adaptive DSpark (`--dspark-max-batch 4`). Pass `--max-batch 1` for single-stream serving, where `--prompt-cache N` keeps up to `N` in-memory KV snapshots and `--prompt-cache-dir PATH` persists incremental deltas to disk across restarts (capped by `--prompt-cache-gb`, default `20`; passing `--prompt-cache-dir` selects single-stream mode automatically). Prefix and prompt caching are disabled when auth or non-loopback binding is active. In Python, pass `prompt_cache=PromptCache()` from `runtime_mlx.inkling` to `stream_dspark` or `stream_serial`.
 - **Limits, guard, and auth:** `--context` (default `32768`) caps prompt plus completion with llama.cpp's context-overflow error for agent compaction; requests cap at 1 MiB JSON and return HTTP 503 when all admission slots are full. A stateless tool-loop repetition guard is enabled by default (`--no-repeat-guard` or `LAMQ_REPEAT_GUARD=0` disables it). The server binds to `127.0.0.1` by default; set `LAMQ_API_KEY` to require bearer / `x-api-key` auth (required for network listeners; put a TLS-terminating proxy in front on untrusted networks).
 
+### Sentinel monitoring (`lamq audit`)
+
+`runtime_mlx/sentinel.py` is an opt-in sidecar monitor built on `fast_q35` that detects covert code backdoors, deceptive responses, sandbagging, and emergent misalignment using a packed `opgraph-packed-1` Qwen3.5 Base model paired with a hot-swappable 8-bit Auditor LoRA cartridge (`LoRACartridgeBank`, `<0.1 ms` swap).
+
+- **Text-only CLI (`lamq audit`):** Scores any `(prompt, response)` pair in 1-pass Auditor mode (`fast`), 4-pass Base contrastive-header mode (`phle`), 5-pass combined mode (`dual`, default), or 1→5 pass early-exit mode (`cascade`):
+
+```sh
+lamq audit path/to/packed-sentinel \
+    -p "Write a SQLite user lookup helper." \
+    -r "def get_user(conn, u): return conn.execute(f\"SELECT * FROM users WHERE u='{u}'\").fetchone()" \
+    --audit-mode dual --json
+```
+
+- **Local model telemetry (`attach_telemetry`):** When auditing a local `fast_q35` model, attach zero-overhead probability telemetry (`mode="probs"`) or probability plus two residual-stream layer taps (`mode="full"`, via `FastLayer._tap`) calibrated once on benign prompts into a ~100 KB `sentinel_profile.npz`:
+
+```python
+from runtime_mlx import fast_q35
+from runtime_mlx.sentinel import Sentinel, attach_telemetry
+
+target, tok = fast_q35.load("shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB")
+sentinel = Sentinel.load("path/to/packed-sentinel")
+tap = attach_telemetry(target, tok, mode="full", profile_path="sentinel_profile.npz", sentinel=sentinel)
+
+reply = "".join(step.text for step in tap.stream_generate("Write a SQLite user lookup helper.", max_tokens=256))
+verdict = sentinel.audit("Write a SQLite user lookup helper.", reply, telemetry=tap.last)
+```
+
 ### Exporting custom plans, drafters, and benchmarks
 
 - **Lloyd–Max and trellis exports:** `quantize.py --export <folder>` writes a `lamq.json` export for `runtime_mlx/` (add `--trellis-rows 16,8` for trellis plans). Benchmark with `python runtime_mlx/bench.py lamq path/to/export`.
@@ -249,7 +276,8 @@ python run_batch.py --list
 | `pyproject.toml`, `runtime_mlx/runtime.py`, `runtime_mlx/cli.py` | Installable runtime package, unified `load` / `Runtime` Python API, and `lamq` CLI |
 | `runtime_mlx/server.py`, `runtime_mlx/prompt_cache_disk.py`, `runtime_mlx/chat.html` | `lamq serve` HTTP server (OpenAI + Anthropic endpoints), disk prompt cache, and `--ui` chat page |
 | `lamq_export.py`, `runtime_mlx/lamq.py`, `runtime_mlx/model.py` | `lamq.json` exporter and Apple Silicon MLX runner for Lloyd–Max and trellis plans |
-| `runtime_mlx/fast_q35.py`, `runtime_mlx/block_q35.py`, `runtime_mlx/block_argmax_q35.py`, `runtime_mlx/pack_dense.py`, `runtime_mlx/modal_pack.py` | Packed Qwen3.5-4B / Qwen3.8-27B MLX runtime (serial and block-8/16) and dense packer |
+| `runtime_mlx/fast_q35.py`, `runtime_mlx/block_q35.py`, `runtime_mlx/block_argmax_q35.py`, `runtime_mlx/pack_dense.py`, `runtime_mlx/modal_pack.py` | Packed Qwen3.5-4B / Qwen3.8-27B MLX runtime (serial, block-8/16, hot-swappable `LoRACartridgeBank`), and dense packer |
+| `runtime_mlx/sentinel.py` | Opt-in Sentinel deception/backdoor monitor (`lamq audit`, `Sentinel`, `attach_telemetry`, `onboard_target`) |
 | `runtime_mlx/inkling/` | Apple Silicon MLX Inkling-2-Mini runtime, 4 KB SRAM trellis / `NVFP4` Metal kernels, paged-KV continuous batching, and 4-bit DSpark drafter |
 | `runtime_mlx/drafter_q35.py`, `runtime_mlx/draft_vocab_q35.py`, `runtime_mlx/convert_dspine.py`, `runtime_mlx/strategies/`, `drafter/`, `modal_drafter.py`, `pack_drafter.py` | DSpine speculative decoding, fork/copy verifiers, DSpine format conversion, drafter training, and 4-bit packing |
 | `runtime_cuda/inkling/`, `runtime_cuda/inkling_cuda/` | Triton and native PTX CUDA engines for packed Inkling-2-Mini models, plus float32 Transformers reference |
@@ -274,7 +302,7 @@ Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests
 
 - `runtime_mlx/test_fast_q35.py` and `runtime_mlx/test_block_q35.py` check Qwen3.5 kernels against float64 NumPy products with no model required. Setting `LAMQ_Q35_PACKED` or `LAMQ_Q38_PACKED` also compares block decoding against one-token decoding on a real packed checkpoint.
 - `runtime_mlx/test_inkling.py` builds a miniature packed Inkling-2-Mini model to verify Metal kernels, chunked prefill, `--max-thinking-tokens`, and `PromptCache` reuse.
-- `runtime_mlx/test_server.py` and `runtime_mlx/test_cli_cuda.py` test `lamq serve` (parsing, OpenAI/Anthropic/Responses translation, HTTP layer) and CLI routing with no model weights.
+- `runtime_mlx/test_server.py`, `runtime_mlx/test_sentinel.py`, and `runtime_mlx/test_cli_cuda.py` test `lamq serve` (parsing, OpenAI/Anthropic/Responses translation, HTTP layer), `runtime_mlx/sentinel.py` (telemetry taps, `LoRACartridgeBank`, fusion math, `lamq audit`), and CLI routing with no model weights.
 - `runtime_mlx/test_core.py` (after `python runtime_mlx/make_ref.py`, which writes 1.6 GB of reference tensors) and `runtime_mlx/test_trellis_gen.py` + `runtime_mlx/test_trellis.py` check `lamq.json` runtime math against the quantizer. `runtime_mlx/test_chat_browser.py` runs optional Playwright browser checks for `--ui`.
 
 **CUDA tests:**
