@@ -786,38 +786,41 @@ class L18FlashMemory:
                     if state.in_thinking and not is_spec:
                         think_mask[j, 0] = 1.0
 
+        def _scalar(key: str) -> float:
+            return float(np.asarray(self.ram[key], dtype=np.float32).reshape(-1)[0])
+
         h = h_np.astype(np.float32)
         e_raw, nb_pkm = self._pkm_lookup(h, self.ram["pkm.w_q"])
         bytes_read += nb_pkm
         e = e_raw * tok_mask
         gt_q = self._rms_norm(h @ self.ram["pkm.w_gate_tok"].T)
         gt_k = self._rms_norm(e)
-        g_tok = (gt_q * gt_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + float(self.ram["pkm.tok_gate_bias"])
+        g_tok = (gt_q * gt_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + _scalar("pkm.tok_gate_bias")
         m_p = self.pkm_margin
         alpha_t = np.maximum(np.tanh(g_tok) - m_p, 0.0) / max(1e-4, 1.0 - m_p)
         alpha_t = alpha_t * tok_mask
-        ts = float(np.clip(float(self.ram["pkm.think_scale"]), 0.0, 2.0))
+        ts = float(np.clip(_scalar("pkm.think_scale"), 0.0, 2.0))
         alpha_t = alpha_t * (1.0 + think_mask * (ts - 1.0))
 
         v = e @ self.ram["pkm.w_v"].T
-        gamma = float(self.ram["pkm.film_scale"]) * np.tanh(e @ self.ram["pkm.w_gamma"].T)
-        delta = (alpha_t * float(self.ram["pkm.out_scale"])) * (v + gamma * h)
+        gamma = _scalar("pkm.film_scale") * np.tanh(e @ self.ram["pkm.w_gamma"].T)
+        delta = (alpha_t * _scalar("pkm.out_scale")) * (v + gamma * h)
 
         if state.cached_prompt_e is not None and float(gen_mask.sum()) > 0.0:
             e_p = state.cached_prompt_e[None, :]
             gp_q = self._rms_norm(h @ self.ram["pkm.w_gate_prompt"].T)
             gp_k = self._rms_norm(e_p)
-            g_pr = (gp_q * gp_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + float(self.ram["pkm.prompt_gate_bias"].reshape(-1)[0])
+            g_pr = (gp_q * gp_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + _scalar("pkm.prompt_gate_bias")
             alpha_p = np.maximum(np.tanh(g_pr) - m_p, 0.0) / max(1e-4, 1.0 - m_p)
             alpha_p = alpha_p * tok_mask * gen_mask
             vp = e_p @ self.ram["pkm.w_v_prompt"].T
-            gp = float(self.ram["pkm.prompt_film_scale"]) * np.tanh(e_p @ self.ram["pkm.w_gamma_prompt"].T)
-            delta = delta + (alpha_p * float(self.ram["pkm.prompt_out_scale"])) * (vp + gp * h)
+            gp = _scalar("pkm.prompt_film_scale") * np.tanh(e_p @ self.ram["pkm.w_gamma_prompt"].T)
+            delta = delta + (alpha_p * _scalar("pkm.prompt_out_scale")) * (vp + gp * h)
 
         h1 = h + delta
 
         h1_norm = self._rms_norm(h1)
-        g_logit = (h1_norm @ self.ram["tree.w_gate_w"].T) + float(self.ram["tree.w_gate_b"].reshape(-1)[0])
+        g_logit = (h1_norm @ self.ram["tree.w_gate_w"].T) + _scalar("tree.w_gate_b")
         m_t = self.tree_margin
         alpha_g = np.maximum(np.tanh(g_logit) - m_t, 0.0) / max(1e-4, 1.0 - m_t)
         alpha_g = alpha_g * tok_mask
