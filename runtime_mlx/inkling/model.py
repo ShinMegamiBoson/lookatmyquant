@@ -403,6 +403,7 @@ class Inkling2Cache:
         self.conv_states: list[list[mx.array | None]] = [[None, None, None, None] for _ in range(n_slots)]
         self.seq_len: int = 0
         self.l18_state: L18State | None = None
+        self.router_mode: str | None = None
         self._spec_recording: bool = False
         self._spec_base_seq: int = 0
         self._spec_base_kv_len: list[int] = [0] * n_slots
@@ -2078,6 +2079,46 @@ class Inkling2LoopPackedMLX:
             for i in range(self.cfg.num_hidden_layers)
         ]
         self.lm_head = PackedLMHead(self.packed_dir, self.luts, self.fast_luts, self.cfg.final_logit_softcapping, self.cfg.hidden_size)
+        self._active_router_mode: str = "he"
+        if self.split is not None and self.split.dual_routers is not None and self.split.router_mode_override == "effort0":
+            self.set_router_mode("effort0")
+
+    def set_router_mode(self, mode: str) -> None:
+        """Swap active split MoE routers in place (`"he"` vs `"effort0"`) with zero extra resident RAM."""
+        if self.split is None or self.split.dual_routers is None or mode == self._active_router_mode:
+            return
+        routers = self.split.load_routers_for_mode(mode, self.cfg.num_hidden_layers)
+        apply_delta = mode == "he"
+        to_eval: list[mx.array] = []
+        for i, layer in enumerate(self.layers):
+            layer.moe.set_router(
+                routers[f"model.layers.{i}.mlp.gate.weight"],
+                routers[f"model.layers.{i}.mlp.gate.e_score_correction_bias"],
+                apply_bias_delta=apply_delta,
+            )
+            to_eval.append(layer.moe.router_w)
+            to_eval.append(layer.moe.router_bias)
+        mx.eval(*to_eval)
+        self._active_router_mode = mode
+        self.split.active_router_mode = mode
+        self.split.stats["router_switches"] = int(self.split.stats["router_switches"]) + 1
+
+    def _sync_router_mode(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache) -> None:
+        if self.split is None or self.split.dual_routers is None:
+            return
+        if cache.seq_len == 0:
+            mode = self.split.detect_router_mode(input_ids)
+            cache.router_mode = mode
+        else:
+            mode = cache.router_mode or self._active_router_mode
+        self.set_router_mode(mode)
+
+    def _use_l18_memory(self) -> bool:
+        if self.l18_memory is None:
+            return False
+        if self.split is not None and self.split.bypass_l18_for_mode(self._active_router_mode):
+            return False
+        return True
 
     def make_cache(self) -> Inkling2Cache:
         c = Inkling2Cache(self.cfg)
@@ -2194,7 +2235,7 @@ class Inkling2LoopPackedMLX:
                 captured[visit] = h
             L = self.layers[i]
             new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec)
-            if self.l18_memory is not None and i == self.l18_memory.layer_idx:
+            if self._use_l18_memory() and i == self.l18_memory.layer_idx:
                 new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
@@ -2247,6 +2288,7 @@ class Inkling2LoopPackedMLX:
     ):
         if cache is None:
             cache = self.make_cache()
+        self._sync_router_mode(input_ids, cache)
         if self._fast:
             return self._forward_core_fast(input_ids, cache, all_logits=all_logits, argmax_only=argmax_only, ordered_only=ordered_only, tap_visits=tap_visits, tree_spec=tree_spec, skip_logits=skip_logits)
         cfg = self.cfg
@@ -2316,7 +2358,7 @@ class Inkling2LoopPackedMLX:
                 captured[visit] = h[0].astype(mx.float32)
             L = self.layers[i]
             new_h = L(h, block_states, position_ids, cache, i, messages=None)
-            if self.l18_memory is not None and i == self.l18_memory.layer_idx:
+            if self._use_l18_memory() and i == self.l18_memory.layer_idx:
                 new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 block_states = block_states + [h.astype(mx.float32)]

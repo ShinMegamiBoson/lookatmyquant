@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mlx.core as mx
 import numpy as np
 
 from runtime_mlx.inkling.split import (
+    DEFAULT_EFFORT0_MARKER_IDS,
     L18FlashMemory,
     L18State,
     SplitInt8Embed,
@@ -18,6 +21,7 @@ from runtime_mlx.inkling.split import (
     TOK_CONTENT_THINK,
     TOK_END_MSG,
     TOK_MSG_MODEL,
+    TOK_MSG_SYSTEM,
     TOK_MSG_USER,
 )
 from runtime_mlx.runtime import detect_format, inspect_model
@@ -257,6 +261,97 @@ class TestInklingSplit(unittest.TestCase):
             self.assertEqual(info["split_format"], "inkling2-split-v2")
             self.assertEqual(info["kept_experts"], 1059)
             self.assertTrue(info["has_l18_memory"])
+            self.assertFalse(info["has_dual_routers"])
+
+    def test_dual_router_mode_detection_and_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "layer_00_cold.bin").write_bytes(b"\x00" * 4096)
+            w_he = np.ones((4, 8), dtype=np.float32) * 0.25
+            b_he = np.array([0.1, -0.1, 0.2, -0.2], dtype=np.float32)
+            w_e0 = np.ones((4, 8), dtype=np.float16) * -0.5
+            b_e0 = np.array([0.0, 0.3, -0.3, 0.0], dtype=np.float32)
+            mx.save_safetensors(str(d / "steering.safetensors"), {
+                "model.layers.0.mlp.gate.weight": mx.array(w_he),
+                "model.layers.0.mlp.gate.e_score_correction_bias": mx.array(b_he),
+                "model.other_tensor": mx.zeros((64, 64), dtype=mx.float32),
+            })
+            mx.save_safetensors(str(d / "routers_effort0.safetensors"), {
+                "model.layers.0.mlp.gate.weight": mx.array(w_e0),
+                "model.layers.0.mlp.gate.e_score_correction_bias": mx.array(b_e0),
+            })
+            split = {
+                "format": "inkling2-split-v2",
+                "cache_bytes": 4096,
+                "kept_experts": 1,
+                "kept_bytes": 1024,
+                "cold_experts": 0,
+                "cold_bytes": 0,
+                "page": 4096,
+                "embed": {"file": "embed_int8.bin", "rows": 4, "dim": 8, "scales_offset": 32},
+                "dual_routers": {
+                    "effort0_file": "routers_effort0.safetensors",
+                    "he_file": "steering.safetensors",
+                    "effort0_marker_ids": list(DEFAULT_EFFORT0_MARKER_IDS),
+                    "bypass_l18_on_effort0": True,
+                },
+                "layers": [{"cold_file": "layer_00_cold.bin", "experts": [{"kept": True, "gu": {"fid": 1, "loc": 0}, "dn": {"fid": 1, "loc": 0}}]}],
+            }
+            (d / "split.json").write_text(json.dumps(split))
+            (d / "config.json").write_text(json.dumps({
+                "architectures": ["Inkling2LoopForConditionalGeneration"],
+                "text_config": {"model_type": "inkling2_loop_text", "hidden_size": 8, "num_hidden_layers": 1, "vocab_size": 32},
+            }))
+            (d / "manifest.json").write_text(json.dumps({"format": "inkling2-packed-v1"}))
+            self.assertTrue(inspect_model(d)["has_dual_routers"])
+
+            m = list(DEFAULT_EFFORT0_MARKER_IDS)
+            # 1. Bare effort=0 chat prompt -> effort0
+            p_e0 = m + [TOK_MSG_USER, TOK_CONTENT_TEXT, 42, TOK_END_MSG]
+            # 2. Custom system message followed by effort=0 header -> effort0
+            p_sys_e0 = [TOK_MSG_SYSTEM, TOK_CONTENT_TEXT, 99, TOK_END_MSG] + m + [TOK_MSG_USER, TOK_CONTENT_TEXT, 42, TOK_END_MSG]
+            # 3. effort=0.9 chat prompt -> he
+            p_he = m[:-1] + [13, 24, TOK_END_MSG, TOK_MSG_USER, TOK_CONTENT_TEXT, 42, TOK_END_MSG]
+            # 4. User turn containing marker tokens AFTER <|message_user|> must NOT spoof effort0
+            p_spoof = m[:-1] + [13, 24, TOK_END_MSG, TOK_MSG_USER, TOK_CONTENT_TEXT] + m + [TOK_END_MSG]
+
+            with mock.patch.dict(os.environ, {"LAMQ_SPLIT_ROUTER_MODE": "auto"}):
+                store = SplitStore(d)
+                try:
+                    self.assertEqual(store.detect_router_mode(p_e0), "effort0")
+                    self.assertEqual(store.detect_router_mode(p_sys_e0), "effort0")
+                    self.assertEqual(store.detect_router_mode(p_he), "he")
+                    self.assertEqual(store.detect_router_mode(p_spoof), "he")
+                    self.assertTrue(store.bypass_l18_for_mode("effort0"))
+                    self.assertFalse(store.bypass_l18_for_mode("he"))
+
+                    r_e0 = store.load_routers_for_mode("effort0", 1)
+                    self.assertEqual(set(r_e0.keys()), {
+                        "model.layers.0.mlp.gate.weight",
+                        "model.layers.0.mlp.gate.e_score_correction_bias",
+                    })
+                    self.assertLess(float(np.max(np.abs(np.array(r_e0["model.layers.0.mlp.gate.weight"]) - w_e0))), 1e-5)
+                    self.assertLess(float(np.max(np.abs(np.array(r_e0["model.layers.0.mlp.gate.e_score_correction_bias"]) - b_e0))), 1e-6)
+
+                    r_he = store.load_routers_for_mode("he", 1)
+                    self.assertLess(float(np.max(np.abs(np.array(r_he["model.layers.0.mlp.gate.weight"]) - w_he))), 1e-6)
+                    self.assertLess(float(np.max(np.abs(np.array(r_he["model.layers.0.mlp.gate.e_score_correction_bias"]) - b_he))), 1e-6)
+                finally:
+                    store.close()
+
+            with mock.patch.dict(os.environ, {"LAMQ_SPLIT_ROUTER_MODE": "he"}):
+                store = SplitStore(d)
+                try:
+                    self.assertEqual(store.detect_router_mode(p_e0), "he")
+                finally:
+                    store.close()
+
+            with mock.patch.dict(os.environ, {"LAMQ_SPLIT_ROUTER_MODE": "effort0"}):
+                store = SplitStore(d)
+                try:
+                    self.assertEqual(store.detect_router_mode(p_he), "effort0")
+                finally:
+                    store.close()
 
 
 if __name__ == "__main__":

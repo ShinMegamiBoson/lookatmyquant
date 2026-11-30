@@ -131,6 +131,36 @@ final class SplitRuntimeTests: XCTestCase {
         XCTAssertEqual(m.layers.count, 1)
         XCTAssertTrue(m.layers[0].experts[0].kept)
         XCTAssertFalse(m.layers[0].experts[1].kept)
+        XCTAssertNil(m.dual_routers)
+    }
+
+    func testDualRoutersManifestAndModeDetection() throws {
+        let drJSON = """
+        {
+          "effort0_file": "routers_effort0.safetensors",
+          "he_file": "steering.safetensors",
+          "effort0_marker_ids": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010],
+          "bypass_l18_on_effort0": true
+        }
+        """
+        let dr = try JSONDecoder().decode(InklingSplitManifest.DualRouters.self, from: Data(drJSON.utf8))
+        XCTAssertEqual(dr.effort0_file, "routers_effort0.safetensors")
+        XCTAssertEqual(dr.he_file, "steering.safetensors")
+        XCTAssertEqual(dr.bypass_l18_on_effort0, true)
+
+        let m = InklingSplitStore.defaultEffort0MarkerIds
+        let pEffort0 = m + [200000, 200004, 42, 200010]
+        let pSysEffort0 = [200002, 200004, 99, 200010] + m + [200000, 200004, 42, 200010]
+        let pHigh = Array(m.dropLast()) + [13, 24, 200010, 200000, 200004, 42, 200010]
+        let pSpoof = Array(m.dropLast()) + [13, 24, 200010, 200000, 200004] + m + [200010]
+
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pEffort0, dualRouters: dr), .effort0)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pSysEffort0, dualRouters: dr), .effort0)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pHigh, dualRouters: dr), .highEffort)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pSpoof, dualRouters: dr), .highEffort)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pEffort0, dualRouters: dr, override: .highEffort), .highEffort)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pHigh, dualRouters: dr, override: .effort0), .effort0)
+        XCTAssertEqual(InklingSplitStore.detectRouterMode(promptIds: pEffort0, dualRouters: nil), .highEffort)
     }
 
     func testStatsSubtractionAndMemoryHelper() {

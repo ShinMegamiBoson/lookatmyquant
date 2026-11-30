@@ -85,6 +85,13 @@ public struct InklingSplitManifest: Decodable {
         public let tree: L18Tree
     }
 
+    public struct DualRouters: Decodable {
+        public let effort0_file: String
+        public let he_file: String
+        public let effort0_marker_ids: [Int]
+        public let bypass_l18_on_effort0: Bool?
+    }
+
     public let cache_bytes: Int
     public let kept_experts: Int
     public let kept_bytes: Int
@@ -93,15 +100,26 @@ public struct InklingSplitManifest: Decodable {
     public let page: Int
     public let embed: Embed
     public let l18: L18?
+    public let dual_routers: DualRouters?
     public let layers: [Layer]
 }
 
+public enum InklingRouterMode: String, Sendable {
+    case auto
+    case highEffort = "he"
+    case effort0
+}
+
 public final class InklingSplitStore {
-    /// Set before the model loads: a cache size other than the build's, a prefill chunk size, and a bonus added to the
-    /// router score of every expert kept in memory (0 leaves the model's routing as it is).
+    /// Set before the model loads: a cache size other than the build's, a prefill chunk size, a bonus added to the
+    /// router score of every expert kept in memory (0 leaves the model's routing as it is), and an optional dual-router mode override.
     nonisolated(unsafe) public static var cacheBytesOverride: Int?
     nonisolated(unsafe) public static var prefillChunkOverride: Int?
     nonisolated(unsafe) public static var routerBiasDelta: Float = 0
+    nonisolated(unsafe) public static var routerModeOverride: InklingRouterMode = .auto
+
+    public static let defaultEffort0MarkerIds: [Int] = [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010]
+    private static let tokMsgUser = 200000
 
     public struct Stats: Sendable {
         public var calls = 0          // expert uses: one for each of a token's eight experts at each layer visit
@@ -114,17 +132,20 @@ public final class InklingSplitStore {
         public var l18Calls = 0
         public var l18BytesRead = 0
         public var l18Seconds = 0.0
+        public var routerSwitches = 0
 
-        public init(calls: Int = 0, kept: Int = 0, cached: Int = 0, reads: Int = 0, bytesRead: Int = 0, readSeconds: Double = 0.0, moeCalls: Int = 0, l18Calls: Int = 0, l18BytesRead: Int = 0, l18Seconds: Double = 0.0) {
+        public init(calls: Int = 0, kept: Int = 0, cached: Int = 0, reads: Int = 0, bytesRead: Int = 0, readSeconds: Double = 0.0, moeCalls: Int = 0, l18Calls: Int = 0, l18BytesRead: Int = 0, l18Seconds: Double = 0.0, routerSwitches: Int = 0) {
             self.calls = calls; self.kept = kept; self.cached = cached; self.reads = reads
             self.bytesRead = bytesRead; self.readSeconds = readSeconds; self.moeCalls = moeCalls
             self.l18Calls = l18Calls; self.l18BytesRead = l18BytesRead; self.l18Seconds = l18Seconds
+            self.routerSwitches = routerSwitches
         }
 
         public static func - (a: Stats, b: Stats) -> Stats {
             Stats(calls: a.calls - b.calls, kept: a.kept - b.kept, cached: a.cached - b.cached, reads: a.reads - b.reads,
                   bytesRead: a.bytesRead - b.bytesRead, readSeconds: a.readSeconds - b.readSeconds, moeCalls: a.moeCalls - b.moeCalls,
-                  l18Calls: a.l18Calls - b.l18Calls, l18BytesRead: a.l18BytesRead - b.l18BytesRead, l18Seconds: a.l18Seconds - b.l18Seconds)
+                  l18Calls: a.l18Calls - b.l18Calls, l18BytesRead: a.l18BytesRead - b.l18BytesRead, l18Seconds: a.l18Seconds - b.l18Seconds,
+                  routerSwitches: a.routerSwitches - b.routerSwitches)
         }
     }
 
@@ -169,9 +190,12 @@ public final class InklingSplitStore {
         }
     }
 
+    public let directory: URL
     public let manifest: InklingSplitManifest
     public let cacheLimit: Int
     public let routerBiasDelta: Float
+    public let routerModeOverride: InklingRouterMode
+    public internal(set) var activeRouterMode: InklingRouterMode = .highEffort
     public private(set) var stats = Stats()
     public private(set) var prefillStats = Stats()
     public private(set) var cacheBytes = 0
@@ -184,9 +208,11 @@ public final class InklingSplitStore {
     private let ioQueue = DispatchQueue(label: "lamq.inkling.split.io", qos: .userInitiated)
 
     init(directory: URL) throws {
+        self.directory = directory
         manifest = try JSONDecoder().decode(InklingSplitManifest.self, from: Data(contentsOf: directory.appending(path: "split.json")))
         cacheLimit = Self.cacheBytesOverride ?? manifest.cache_bytes
         routerBiasDelta = Self.routerBiasDelta
+        routerModeOverride = Self.routerModeOverride
         let page = manifest.page
         let longest = manifest.layers.flatMap(\.experts).compactMap(\.len).max() ?? page
         bufferBytes = (longest + page - 1) / page * page
@@ -247,6 +273,48 @@ public final class InklingSplitStore {
         stats.l18Calls += tokens
         stats.l18BytesRead += bytes
         stats.l18Seconds += seconds
+    }
+
+    func recordRouterSwitch(to mode: InklingRouterMode) {
+        activeRouterMode = mode
+        stats.routerSwitches += 1
+    }
+
+    /// Detects `.effort0` when `promptIds` contains the `effort = 0` system header before the first user turn.
+    public static func detectRouterMode(
+        promptIds: [Int],
+        dualRouters: InklingSplitManifest.DualRouters?,
+        override: InklingRouterMode = .auto
+    ) -> InklingRouterMode {
+        guard let dr = dualRouters else { return .highEffort }
+        if override == .highEffort || override == .effort0 { return override }
+        let marker = dr.effort0_marker_ids.isEmpty ? defaultEffort0MarkerIds : dr.effort0_marker_ids
+        let scanEnd = promptIds.firstIndex(of: tokMsgUser) ?? promptIds.count
+        guard !marker.isEmpty, scanEnd >= marker.count else { return .highEffort }
+        let first = marker[0]
+        let lastStart = scanEnd - marker.count
+        for i in 0 ... lastStart {
+            if promptIds[i] == first {
+                var matched = true
+                for j in 1 ..< marker.count {
+                    if promptIds[i + j] != marker[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return .effort0 }
+            }
+        }
+        return .highEffort
+    }
+
+    public func detectRouterMode(promptIds: [Int]) -> InklingRouterMode {
+        Self.detectRouterMode(promptIds: promptIds, dualRouters: manifest.dual_routers, override: routerModeOverride)
+    }
+
+    public func bypassL18(for mode: InklingRouterMode) -> Bool {
+        guard let dr = manifest.dual_routers, mode == .effort0 else { return false }
+        return dr.bypass_l18_on_effort0 ?? true
     }
 
     func lookupCached(layer: Int, eid: Int) -> Entry? {
@@ -398,8 +466,8 @@ final class InklingSplitMoE: InklingMoELayer {
     private let cfg: Inkling2Config
     private let store: InklingSplitStore
     private let experts: [InklingSplitManifest.Expert]
-    private let routerW: MLXArray
-    private let routerBias: MLXArray
+    private var routerW: MLXArray
+    private var routerBias: MLXArray
     private let guSignsIn: MLXArray
     private let dnSignsIn: MLXArray
     private let formats: [Int: Format]
@@ -462,6 +530,16 @@ final class InklingSplitMoE: InklingMoELayer {
         for s in guSlabs + dnSlabs { out += [s.codes, s.scales] + [s.outer].compactMap { $0 } }
         out += formats.values.map(\.lut) + [e2m1, e4m3].compactMap { $0 }
         return out
+    }
+
+    func setRouter(weight: MLXArray, bias: MLXArray, applyBiasDelta: Bool) -> [MLXArray] {
+        routerW = weight.asType(.float32)
+        var b = bias.asType(.float32)
+        if applyBiasDelta && store.routerBiasDelta != 0 {
+            b = b + MLXArray(experts.map { $0.kept ? store.routerBiasDelta : 0 })
+        }
+        routerBias = b
+        return [routerW, routerBias]
     }
 
     /// One side (gate-up or down) of the chosen experts: the resident slabs for the kept ones and a one-expert slab for

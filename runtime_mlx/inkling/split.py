@@ -50,9 +50,41 @@ FMT_BY_ID: dict[int, tuple[str, int, int, int, int]] = {
 
 TOK_MSG_USER = 200000
 TOK_MSG_MODEL = 200001
+TOK_MSG_SYSTEM = 200002
 TOK_CONTENT_TEXT = 200004
 TOK_CONTENT_THINK = 200008
 TOK_END_MSG = 200010
+
+# `<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>`
+DEFAULT_EFFORT0_MARKER_IDS: tuple[int, ...] = (
+    200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010,
+)
+
+
+def _normalize_router_mode(raw: str | None) -> str:
+    val = (raw or "auto").strip().lower()
+    if val in ("auto", ""):
+        return "auto"
+    if val in ("he", "high", "high_effort", "fast", "flash"):
+        return "he"
+    if val in ("effort0", "effort_0", "none", "0", "instant"):
+        return "effort0"
+    raise ValueError(f"unknown LAMQ_SPLIT_ROUTER_MODE={raw!r}; expected auto, he, or effort0")
+
+
+def _load_safetensors_subset(path: Path, keys: list[str]) -> dict[str, mx.array]:
+    """Read only `keys` from a `.safetensors` file when `safetensors` is installed, else fall back to `mx.load`."""
+    try:
+        from safetensors import safe_open
+
+        out: dict[str, mx.array] = {}
+        with safe_open(str(path), framework="numpy") as f:
+            for k in keys:
+                out[k] = mx.array(f.get_tensor(k))
+        return out
+    except Exception:
+        full = mx.load(str(path))
+        return {k: full[k] for k in keys}
 
 
 def load_packed_arrays(packed_dir: Path, stem: str) -> dict[str, np.ndarray]:
@@ -99,6 +131,9 @@ class SplitStore:
         self.cache_limit: int = int(env_mb) * 1_000_000 if env_mb else int(self.manifest["cache_bytes"])
         env_bias = os.environ.get("LAMQ_SPLIT_ROUTER_BIAS")
         self.router_bias_delta: float = float(env_bias) if env_bias else 0.0
+        self.dual_routers: dict[str, Any] | None = self.manifest.get("dual_routers")
+        self.router_mode_override: str = _normalize_router_mode(os.environ.get("LAMQ_SPLIT_ROUTER_MODE"))
+        self.active_router_mode: str = "he"
         self.page: int = int(self.manifest.get("page", 16384))
 
         self.cache: dict[tuple[int, int], ColdEntry] = {}
@@ -115,6 +150,7 @@ class SplitStore:
             "read_seconds": 0.0,
             "l18_bytes_read": 0,
             "l18_seconds": 0.0,
+            "router_switches": 0,
         }
 
         self._fds: list[int] = []
@@ -151,6 +187,53 @@ class SplitStore:
     def clear_cache(self) -> None:
         self.cache.clear()
         self.cache_bytes = 0
+
+    def detect_router_mode(self, input_ids: list[int] | np.ndarray | mx.array) -> str:
+        """Select `"effort0"` for `reasoning_effort=0` prompts or `"he"` otherwise (respecting `LAMQ_SPLIT_ROUTER_MODE`)."""
+        if self.dual_routers is None:
+            return "he"
+        if self.router_mode_override in ("he", "effort0"):
+            return self.router_mode_override
+        ids_arr = (
+            np.array(input_ids, dtype=np.int64).reshape(-1)
+            if isinstance(input_ids, mx.array)
+            else np.asarray(input_ids, dtype=np.int64).reshape(-1)
+        )
+        ids = [int(x) for x in ids_arr.tolist()]
+        # Restrict scan to the system header before the first user turn so user text cannot spoof mode selection.
+        try:
+            scan_end = ids.index(TOK_MSG_USER)
+        except ValueError:
+            scan_end = len(ids)
+        prefix = ids[:scan_end]
+        marker = [int(x) for x in self.dual_routers.get("effort0_marker_ids", DEFAULT_EFFORT0_MARKER_IDS)]
+        m_len = len(marker)
+        if m_len > 0 and len(prefix) >= m_len:
+            first = marker[0]
+            for i in range(len(prefix) - m_len + 1):
+                if prefix[i] == first and prefix[i : i + m_len] == marker:
+                    return "effort0"
+        return "he"
+
+    def bypass_l18_for_mode(self, mode: str) -> bool:
+        return bool(
+            self.dual_routers is not None
+            and mode == "effort0"
+            and self.dual_routers.get("bypass_l18_on_effort0", True)
+        )
+
+    def load_routers_for_mode(self, mode: str, num_layers: int) -> dict[str, mx.array]:
+        assert self.dual_routers is not None
+        fname = (
+            str(self.dual_routers["effort0_file"])
+            if mode == "effort0"
+            else str(self.dual_routers.get("he_file", "steering.safetensors"))
+        )
+        keys: list[str] = []
+        for l in range(num_layers):
+            keys.append(f"model.layers.{l}.mlp.gate.weight")
+            keys.append(f"model.layers.{l}.mlp.gate.e_score_correction_bias")
+        return _load_safetensors_subset(self.directory / fname, keys)
 
     def lookup_cached(self, layer: int, eid: int) -> ColdEntry | None:
         self._tick += 1
@@ -276,13 +359,7 @@ class SplitPackedMoE:
         self.cfg = cfg
         self.store = store
         self.experts: list[dict[str, Any]] = store.manifest["layers"][layer_idx]["experts"]
-
-        self.router_w = router_w.astype(mx.float32)
-        bias = router_bias.astype(mx.float32)
-        if store.router_bias_delta != 0.0:
-            bonus = np.array([store.router_bias_delta if e["kept"] else 0.0 for e in self.experts], dtype=np.float32)
-            bias = bias + mx.array(bonus)
-        self.router_bias = bias
+        self.set_router(router_w, router_bias, apply_bias_delta=True)
 
         self.gu_signs_in = mx.array(arrays["gu_signs_in"]).astype(mx.float32)
         self.dn_signs_in = mx.array(arrays["dn_signs_in"]).astype(mx.float32)
@@ -322,6 +399,14 @@ class SplitPackedMoE:
         e2m1, e4m3 = nvfp4_luts_mx()
         self.e2m1_lut = luts.get("nvfp4_e2m1", e2m1).astype(mx.float32)
         self.e4m3_lut = luts.get("nvfp4_e4m3", e4m3).astype(mx.float32)
+
+    def set_router(self, router_w: mx.array, router_bias: mx.array, *, apply_bias_delta: bool = True) -> None:
+        self.router_w = router_w.astype(mx.float32)
+        bias = router_bias.astype(mx.float32)
+        if apply_bias_delta and self.store.router_bias_delta != 0.0:
+            bonus = np.array([self.store.router_bias_delta if e["kept"] else 0.0 for e in self.experts], dtype=np.float32)
+            bias = bias + mx.array(bonus)
+        self.router_bias = bias
 
     def _kept_side(self, slabs: dict[int, SideArrays], side_info: dict[str, Any]) -> SideArrays:
         fid = int(side_info["fid"])

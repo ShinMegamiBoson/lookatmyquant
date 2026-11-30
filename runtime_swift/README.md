@@ -6,7 +6,7 @@ Standalone Swift Package (`LookAtMyQuantInkling`) built on [`mlx-swift`](https:/
 
 - `InklingKernels.swift` — custom Metal trellis (`ht1`–`ht3`, `rtr1`–`rtr4`), Lloyd-Max, and NVFP4 matmul/matmul-gather kernels plus Sylvester/Paley randomized Hadamard transforms.
 - `Inkling.swift` — looped 48-visit Inkling-2-Mini decoder, KV cache, `InklingRunner` generation loop, and `DSparkDrafter`.
-- `InklingSplit.swift` — RAM+flash split store (`inkling2-split-v1` / `inkling2-split-v2`): page-aligned `pread` with `F_NOCACHE` and double-buffered async I/O overlapped with GPU compute, grouped prefill streaming, cold-expert LRU cache, memory-mapped `int8 + fp16` token embeddings (`embed_int8.bin`), and the Stage-2 layer-18 `mmap` Product-Key Memory + Empirical-Bayes oblique tree (`l18_memory_flash.bin` / `l18_memory_ram.safetensors`).
+- `InklingSplit.swift` — RAM+flash split store (`inkling2-split-v1` / `inkling2-split-v2`): page-aligned `pread` with `F_NOCACHE` and double-buffered async I/O overlapped with GPU compute, grouped prefill streaming, cold-expert LRU cache, memory-mapped `int8 + fp16` token embeddings (`embed_int8.bin`), dual mode-switched routers (`routers_effort0.safetensors` auto-selected for `reasoning_effort = 0` prompts with zero extra resident RAM), and the Stage-2 layer-18 `mmap` Product-Key Memory + Empirical-Bayes oblique tree (`l18_memory_flash.bin` / `l18_memory_ram.safetensors`).
 - `lamq-inkling-swift` — minimal macOS CLI runner for token-ID parity checks and speed benchmarks.
 
 ## Measured performance on iPhone Air (`3.9+5.6 GB`)
@@ -48,6 +48,7 @@ import LookAtMyQuantInkling
 // Optional overrides (set before loading):
 InklingSplitStore.cacheBytesOverride = 256_000_000
 InklingSplitStore.routerBiasDelta = 0.0
+InklingSplitStore.routerModeOverride = .auto // .auto (default), .highEffort, or .effort0
 
 // Directory containing the downloaded Hugging Face model files (split.json, layer_*.safetensors, layer_*_cold.bin, ...)
 let modelDir = URL(fileURLWithPath: "/path/to/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB")

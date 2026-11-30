@@ -214,6 +214,7 @@ public final class Inkling2Cache {
     var convStates: [[MLXArray?]]
     public var seqLen = 0
     var l18State: InklingL18State?
+    var routerMode: InklingRouterMode?
 
     private var specRecording = false
     private var specBaseSeq = 0
@@ -993,7 +994,7 @@ final class InklingDecoderLayer {
     private let vMsgGate: (MLXArray, MLXArray, MLXArray)?
     private let mlpMsgGate: (MLXArray, MLXArray, MLXArray)?
 
-    private let moe: any InklingMoELayer
+    let moe: any InklingMoELayer
 
     init(layerIdx: Int, cfg: Inkling2Config, dir: URL, luts: [String: MLXArray], st: [String: MLXArray], split: InklingSplitStore? = nil) throws {
         self.layerIdx = layerIdx
@@ -1348,7 +1349,48 @@ public final class Inkling2Model {
         lmHead = try autoreleasepool {
             try InklingPackedLMHead(dir: directory, luts: lutsRaw, cap: localCfg.finalLogitSoftcapping)
         }
+        if let store, store.manifest.dual_routers != nil, store.routerModeOverride == .effort0 {
+            try setRouterMode(.effort0)
+        }
         Memory.clearCache()
+    }
+
+    /// Swaps active split MoE routers in place (`.highEffort` vs `.effort0`) with zero extra resident RAM.
+    public func setRouterMode(_ mode: InklingRouterMode) throws {
+        guard let store = split, let dr = store.manifest.dual_routers else { return }
+        let target: InklingRouterMode = (mode == .effort0) ? .effort0 : .highEffort
+        guard target != store.activeRouterMode else { return }
+        let fname = (target == .effort0) ? dr.effort0_file : dr.he_file
+        try autoreleasepool {
+            let arrays = try loadArrays(url: store.directory.appending(path: fname))
+            var updated: [MLXArray] = []
+            updated.reserveCapacity(layers.count * 2)
+            for i in 0 ..< layers.count {
+                guard let splitMoE = layers[i].moe as? InklingSplitMoE else { continue }
+                let p = "model.layers.\(i).mlp.gate."
+                guard let w = arrays[p + "weight"], let b = arrays[p + "e_score_correction_bias"] else {
+                    throw NSError(domain: "Inkling2Model", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing router tensors for layer \(i) in \(fname)"])
+                }
+                updated += splitMoE.setRouter(weight: w, bias: b, applyBiasDelta: target == .highEffort)
+            }
+            eval(updated)
+        }
+        Memory.clearCache()
+        store.recordRouterSwitch(to: target)
+    }
+
+    private func syncRouterMode(_ inputIds: [Int], cache: Inkling2Cache) {
+        guard let store = split, store.manifest.dual_routers != nil else { return }
+        let target: InklingRouterMode
+        if cache.seqLen == 0 {
+            target = store.detectRouterMode(promptIds: inputIds)
+            cache.routerMode = target
+        } else {
+            target = cache.routerMode ?? store.activeRouterMode
+        }
+        if target != store.activeRouterMode {
+            try? setRouterMode(target)
+        }
     }
 
     public func makeCache() -> Inkling2Cache {
@@ -1383,6 +1425,7 @@ public final class Inkling2Model {
         greedyArgmax: Bool,
         tapVisits: [Int]
     ) -> (MLXArray, MLXArray?) {
+        syncRouterMode(inputIds, cache: cache)
         // Chunk long prefills into <=16-token slices so peak activation RAM stays <40 MB inside iPhone Air's 5.99 GiB cap.
         if !allPositions && inputIds.count > prefillChunk {
             let chunk = prefillChunk
@@ -1493,7 +1536,7 @@ public final class Inkling2Model {
             if tapSet.contains(visit) { captured[visit] = h[0].asType(.float32) }
             let L = layers[i]
             var newH = L(h, blockStates: blockStates, positionIds: positionIds, cache: cache, cacheSlot: i)
-            if let l18Memory, let store = split, i == l18Memory.layerIdx {
+            if let l18Memory, let store = split, i == l18Memory.layerIdx, !store.bypassL18(for: store.activeRouterMode) {
                 if cache.l18State == nil { cache.l18State = InklingL18State(hiddenSize: cfg.hiddenSize) }
                 newH = l18Memory(newH, inputIds: inputIds, state: cache.l18State!, store: store)
             }

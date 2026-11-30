@@ -139,6 +139,7 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
             info["kept_bytes"] = sp.get("kept_bytes")
             info["cold_bytes"] = sp.get("cold_bytes")
             info["has_l18_memory"] = sp.get("l18") is not None
+            info["has_dual_routers"] = sp.get("dual_routers") is not None
     else:
         meta = json.loads((directory / "lamq.json").read_text())
         weights = directory / "model.safetensors"
