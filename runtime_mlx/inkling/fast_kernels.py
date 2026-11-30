@@ -21,6 +21,16 @@ import mlx.core as mx
 import numpy as np
 
 from .kernels import HASH_MULT_HEX, hadamard_factors_mx, nvfp4_luts_mx
+from .specevolve_kernels import (
+    dense_stage_matmul_evolved,
+    plan_unified_moe_evolved,
+    rht_out_2304_1d_fast,
+    rht_out_3072_fast,
+    rht_out_384_fast,
+    swiglu_rht_1152_evolved,
+    unified_moe_can_use_evolved,
+    unified_moe_forward_evolved,
+)
 
 FMT_ID = {
     "ht1": 0,
@@ -697,6 +707,17 @@ def swiglu_rht_1152_fast(
     offsets: mx.array | None = None,
     also_raw: bool = False,
 ):
+    if _has_mpp() and out_dtype == mx.float16 and offsets is None:
+        return swiglu_rht_1152_evolved(
+            y_gu,
+            signs,
+            _paley_b_flat(1152),
+            gate_cap=gate_cap,
+            up_cap=up_cap,
+            also_raw=also_raw,
+            eids_flat=eids_flat,
+            pad_zero_row=pad_zero_row,
+        )
     n_slots = int(y_gu.shape[0])
     caps = _f32_arr(gate_cap, 1.0 / gate_cap, up_cap, 1.0 / up_cap)
     ins = [y_gu.reshape(-1), signs.reshape(-1), _paley_b_flat(1152), caps]
@@ -1496,6 +1517,7 @@ class DenseStage:
         self.signs_in = mx.array(np.concatenate(signs_parts, axis=0)) if signs_parts else None
         self.total_out = r_off
         self.n_mats = len(items)
+        self._slices_tuple = tuple(self.slices)
         self.fids = tuple(sorted(fids))
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
         self._stage_rtr = _can_stage_rtr(self.fids, ht_bytes)
@@ -1555,6 +1577,25 @@ class DenseStage:
 
     def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, W_cached: mx.array | None = None) -> mx.array:
         """Execute `x_rot_f16` (shape `[n_mats, T, n]` or `[T, n]` for n_mats==1) -> `float32[T, total_out]`."""
+        if (
+            _has_mpp()
+            and W_cached is None
+            and (self.n % 16) == 0
+            and (T == 1 or T >= 9 or (self.total_out >= 32768 and T >= 5))
+        ):
+            return dense_stage_matmul_evolved(
+                x_rot_f16,
+                self.codes,
+                self.scales,
+                self.levels,
+                self.dims,
+                self._slices_tuple,
+                self.fids,
+                self.n,
+                self.total_out,
+                T,
+                self.fast_luts,
+            )
         if T == 1:
             if _is_m4():
                 if self.total_out > 10000:
@@ -1604,7 +1645,7 @@ class DenseStage:
         out_dtype=mx.float32,
     ) -> tuple[mx.array, ...]:
         """Return separate per-matrix outputs without `mx.concatenate` + re-slicing copies (supports `W_cached` reuse)."""
-        if T <= 8 or (W_cached is None and T <= 32):
+        if T <= 8 or (W_cached is None and (T <= 32 or (_has_mpp() and self.n_mats > 1))):
             full = self.matmul_rotated_f16(x_rot_f16, T)
             if out_dtype != mx.float32:
                 full = full.astype(out_dtype)
@@ -1654,7 +1695,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     ha(
                         f"inline void umoe_pp7_c{c_val}("
                         "const device half* x_raw, const device uint* ecodes, const device uchar* env_scales, float eouter, "
-                        "const threadgroup half* tg_e2m1, const threadgroup half* tg_e4m3, "
+                        "const threadgroup half2* tg_e2m1p, const threadgroup half* tg_e4m3, "
                         "device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint packed, uint hl) {"
                     )
                     for b in range(c_val):
@@ -1669,20 +1710,19 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     ha(f"        for (uint it = 0; it < {iters}u; it++) {{")
                     ha(f"            const uint c = hl + {lpr}u * it, col0 = c * 16u;")
                     for b in range(c_val):
-                        ha(f"            float4 x{b}[4];")
+                        ha(f"            half4 x{b}[4];")
                         for q in range(4):
-                            ha(f"            x{b}[{q}] = float4(*(const device half4*)(xp{b} + col0 + {q * 4}u));")
+                            ha(f"            x{b}[{q}] = *(const device half4*)(xp{b} + col0 + {q * 4}u);")
                     ha(f"            #pragma unroll\n            for (uint r = 0; r < {inner_rps}u; r++) {{")
                     ha("                const uint row = min(rb0 + r, m_rows - 1u);")
-                    ha(f"                const device uint* p = ecodes + (ulong)row * {wpr_nv}u + 2u * c;")
-                    ha("                const uint u0 = p[0], u1 = p[1];")
+                    ha(f"                const uint2 ab = *(const device uint2*)(ecodes + (ulong)row * {wpr_nv}u + 2u * c);")
                     ha(f"                const float bsc = (float)tg_e4m3[env_scales[(ulong)row * {spr_nv}u + c]];")
-                    ha("                const float4 wv0 = float4(tg_e2m1[u0 & 15u], tg_e2m1[(u0 >> 4u) & 15u], tg_e2m1[(u0 >> 8u) & 15u], tg_e2m1[(u0 >> 12u) & 15u]);")
-                    ha("                const float4 wv1 = float4(tg_e2m1[(u0 >> 16u) & 15u], tg_e2m1[(u0 >> 20u) & 15u], tg_e2m1[(u0 >> 24u) & 15u], tg_e2m1[u0 >> 28u]);")
-                    ha("                const float4 wv2 = float4(tg_e2m1[u1 & 15u], tg_e2m1[(u1 >> 4u) & 15u], tg_e2m1[(u1 >> 8u) & 15u], tg_e2m1[(u1 >> 12u) & 15u]);")
-                    ha("                const float4 wv3 = float4(tg_e2m1[(u1 >> 16u) & 15u], tg_e2m1[(u1 >> 20u) & 15u], tg_e2m1[(u1 >> 24u) & 15u], tg_e2m1[u1 >> 28u]);")
+                    ha("                const half4 wv0 = half4(tg_e2m1p[ab.x & 255u], tg_e2m1p[(ab.x >> 8u) & 255u]);")
+                    ha("                const half4 wv1 = half4(tg_e2m1p[(ab.x >> 16u) & 255u], tg_e2m1p[ab.x >> 24u]);")
+                    ha("                const half4 wv2 = half4(tg_e2m1p[ab.y & 255u], tg_e2m1p[(ab.y >> 8u) & 255u]);")
+                    ha("                const half4 wv3 = half4(tg_e2m1p[(ab.y >> 16u) & 255u], tg_e2m1p[ab.y >> 24u]);")
                     for b in range(c_val):
-                        ha(f"                acc{b}[r] += (dot(wv0, x{b}[0]) + dot(wv1, x{b}[1]) + dot(wv2, x{b}[2]) + dot(wv3, x{b}[3])) * bsc;")
+                        ha(f"                {{ half4 s = wv0 * x{b}[0]; s = fma(wv1, x{b}[1], s); s = fma(wv2, x{b}[2], s); s = fma(wv3, x{b}[3], s); half2 s2 = s.xy + s.zw; acc{b}[r] += float(s2.x + s2.y) * bsc; }}")
                     ha("            }")
                     ha("        }")
                     ha(f"        #pragma unroll\n        for (uint r = 0; r < {inner_rps}u; r++) {{")
@@ -1771,7 +1811,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         else:
             a("threadgroup half2 tg_ht3[1];")
         if has_nv:
-            a(f"threadgroup half tg_e2m1[16]; threadgroup half tg_e4m3[256]; if (tid < 16u) tg_e2m1[tid] = lut_e2m1[tid]; for (uint idx = tid; idx < 256u; idx += {sg * 32}u) tg_e4m3[idx] = lut_e4m3[idx];")
+            a(f"threadgroup half2 tg_e2m1p[256]; threadgroup half tg_e4m3[256]; for (uint idx = tid; idx < 256u; idx += {sg * 32}u) {{ tg_e2m1p[idx] = half2(lut_e2m1[idx & 15u], lut_e2m1[idx >> 4u]); tg_e4m3[idx] = lut_e4m3[idx]; }}")
         _emit_rtr_bindings(a, fids, "tid", sg * 32, stage_rtr)
         if has_ht1 or has_ht2 or has_ht3 or has_nv or stage_rtr:
             a("threadgroup_barrier(mem_flags::mem_threadgroup);")
@@ -1801,10 +1841,10 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             a(f"        case {fid}u:")
             if fid == 7:
                 a("            { const device uchar* env_s = nv_scales + exp_nv_scale_off[eid]; const float eout = nv_outer[eid];")
-                a("              if (cnt == 1u) umoe_pp7_c1(x_raw, ecodes, env_s, eout, tg_e2m1, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else if (cnt == 2u) umoe_pp7_c2(x_raw, ecodes, env_s, eout, tg_e2m1, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else if (cnt == 3u) umoe_pp7_c3(x_raw, ecodes, env_s, eout, tg_e2m1, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else umoe_pp7_c4(x_raw, ecodes, env_s, eout, tg_e2m1, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl); }")
+                a("              if (cnt == 1u) umoe_pp7_c1(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a("              else if (cnt == 2u) umoe_pp7_c2(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a("              else if (cnt == 3u) umoe_pp7_c3(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a("              else umoe_pp7_c4(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl); }")
             else:
                 a(f"            if (cnt == 1u) umoe_pp{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
                 a(f"            else if (cnt == 2u) umoe_pp{fid}_c2(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
@@ -1818,8 +1858,9 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
         tag = "_".join(str(f) for f in fids)
         pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
+        nv_sfx = "_nvp2" if has_nv else ""
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{pc_sfx}",
+            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{pc_sfx}{nv_sfx}",
             input_names=in_names,
             output_names=["y"],
             header="\n".join(H),
@@ -2748,6 +2789,7 @@ class UnifiedMoESide:
     ):
         self.m_rows = int(m_rows)
         self.n_cols = int(n_cols)
+        self.fast_luts = fast_luts
         self.has_nvfp4 = nvfp4_slab is not None
         self.n_rg = int(rg_map.shape[1]) if rg_map is not None else 1
         rg_rows = self.m_rows // self.n_rg
@@ -2831,9 +2873,11 @@ class UnifiedMoESide:
                 self.nv_scales, self.exp_nv_scale_off, self.nv_outer,
                 fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"],
             ]
+            self._nv_tuple = tuple(self._nv_args)
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off, self.nv_scales, self.exp_nv_scale_off, self.nv_outer)
         else:
             self._nv_args = []
+            self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
 
     def __call__(
@@ -2847,8 +2891,34 @@ class UnifiedMoESide:
         sorted_in: bool = False,
         sorted_out: bool = False,
         x_raw_f16: mx.array | None = None,
+        evolved_plan: tuple[mx.array, mx.array, int, int] | None = None,
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
+        if (
+            _has_mpp()
+            and not sorted_in
+            and not sorted_out
+            and (n_slots <= 8 or n_slots > 256)
+            and unified_moe_can_use_evolved(self.m_rows, self.n_cols, self.n_rg, x_div, n_slots)
+        ):
+            return unified_moe_forward_evolved(
+                x_rot_f16,
+                x_raw_f16,
+                eids_flat,
+                self.codes,
+                self.scales,
+                self._kern_fid,
+                self.exp_code_off,
+                self.exp_scale_off,
+                self._nv_tuple,
+                self.m_rows,
+                self.n_cols,
+                x_div,
+                self.n_rg,
+                self.fids,
+                self.fast_luts,
+                evolved_plan=evolved_plan,
+            )
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
         if n_slots <= 8 and not sorted_in and not sorted_out:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)

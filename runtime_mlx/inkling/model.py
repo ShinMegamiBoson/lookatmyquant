@@ -29,6 +29,7 @@ from .fast_kernels import (
     FMT_ID,
     DenseStage,
     UnifiedMoESide,
+    _has_mpp,
     _is_m4,
     fp8_e4m3_quantize_f16_to_u8,
     kv_h128_q4_quantize,
@@ -46,12 +47,16 @@ from .fast_kernels import (
     msg_blend_norm_3x_fused,
     msg_blend_norm_fused,
     msg_blend_norm_rht_fast,
+    plan_unified_moe_evolved,
     q_rel_clip_fused,
     qkv_rel_prep_sliding_fused,
     rht_in_2304_fast,
     rht_in_3072_gated_fast,
     rht_out_1024_fast,
+    rht_out_2304_1d_fast,
     rht_out_2304_fast,
+    rht_out_3072_fast,
+    rht_out_384_fast,
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
@@ -924,6 +929,7 @@ class PackedMoE:
         """Full fast MoE taking pre-rotated `x_rot_gu_f16` + `h_mlp_f16` from fused BAR/MsgBlend+Norm+RHT."""
         logits_f16 = h_mlp_f16 @ self.router_w_f16.T
         dyn = (self.cfg.moe_k_max < 8) or (self.cfg.moe_ratio_thr > 0.0)
+        e_plan = None
         if 2 <= T <= 32:
             if dyn:
                 eids_flat, w_norm, gu_plan, dn_plan = sigmoid_top8_norm_and_plan_fast(
@@ -950,24 +956,28 @@ class PackedMoE:
             else:
                 eids_flat, w_norm = sigmoid_top8_norm_fast(logits_f16, self.router_bias, self.cfg.route_scale)
             gu_plan = dn_plan = None
-            sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
+            if _has_mpp():
+                sc = None
+                e_plan = plan_unified_moe_evolved(eids_flat)
+            else:
+                sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
         need_dn_raw = self.dn_unified.has_nvfp4
         if dyn:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=True, x_raw_f16=h_mlp_f16)
+            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=True, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
             if need_dn_raw:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=True, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=True, x_raw_f16=act_raw, evolved_plan=e_plan)
         else:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, x_raw_f16=h_mlp_f16)
+            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
             if need_dn_raw:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, x_raw_f16=act_raw, evolved_plan=e_plan)
 
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
         out, new_prev, raw_sum = moe_wsum_sconv4_res_fused(y_dn, w_norm, prev, post_mlp_conv_w, residual, T, tree_lag=tree_lag, skip_zero_w=dyn)
@@ -999,14 +1009,15 @@ class PackedMoE:
             logits_f16 = flat_f16 @ self.router_w_f16.T
             eids_flat, w_norm = sigmoid_top8_norm_fast(logits_f16, self.router_bias, self.cfg.route_scale)
             x_rot = rht_in_2304_fast(flat, self.gu_signs_in, n_signs=1, T=N, out_dtype=mx.float16)
-            sc = compute_moe_sorted_offsets(eids_flat) if N > 8 else None
-            y_gu = self.gu_unified(x_rot, eids_flat, x_div=8, sorted_cache=sc, x_raw_f16=flat_f16)
+            e_plan = plan_unified_moe_evolved(eids_flat) if (_has_mpp() and N > 32) else None
+            sc = None if (_has_mpp() and N > 32) else (compute_moe_sorted_offsets(eids_flat) if N > 8 else None)
+            y_gu = self.gu_unified(x_rot, eids_flat, x_div=8, sorted_cache=sc, x_raw_f16=flat_f16, evolved_plan=e_plan)
             if self.dn_unified.has_nvfp4:
                 act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
             else:
                 act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
                 act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, x_raw_f16=act_raw)
+            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, x_raw_f16=act_raw, evolved_plan=e_plan)
             out = mx.sum(y_dn.reshape(N, 8, 2304) * w_norm.reshape(N, 8, 1), axis=1)
             return out.reshape(B, T, H)
 
@@ -1812,7 +1823,7 @@ class PackedDecoderLayer:
             )  # [T, 8576]
             o_gate_raw = y_qkv[:, 5504:8576]
         if self.qkv_out_rots[4] is not None:
-            o_gate_raw = rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
+            o_gate_raw = rht_out_3072_fast(o_gate_raw, self.qkv_out_rots[4]) if o_gate_raw.shape[-1] == 3072 else rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
 
         # 3. Fused Q/Rel clip (+log_scale) + K/V conv/norm + unified FP16 KV append
         kp = cache.get_conv_prev(cache_slot, 0, 1024)
@@ -1833,13 +1844,13 @@ class PackedDecoderLayer:
                 v_raw = y_qkv[:, 4096:5120]
                 rel_raw = y_qkv[:, 5120:5504]
             if self.qkv_out_rots[0] is not None:
-                q_raw = rht_apply_out(q_raw, self.qkv_out_rots[0])
+                q_raw = rht_out_3072_fast(q_raw, self.qkv_out_rots[0]) if q_raw.shape[-1] == 3072 else rht_apply_out(q_raw, self.qkv_out_rots[0])
             if self.qkv_out_rots[1] is not None:
                 k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_apply_out(k_raw, self.qkv_out_rots[1])
             if self.qkv_out_rots[2] is not None:
                 v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_apply_out(v_raw, self.qkv_out_rots[2])
             if self.qkv_out_rots[3] is not None:
-                rel_raw = rht_apply_out(rel_raw, self.qkv_out_rots[3])
+                rel_raw = rht_out_384_fast(rel_raw, self.qkv_out_rots[3]) if rel_raw.shape[-1] == 384 else rht_apply_out(rel_raw, self.qkv_out_rots[3])
             q, rel_st = q_rel_clip_fused(
                 q_raw, self.q_scale, rel_raw, self.rel_scale,
                 q_pos0, T, self.is_sliding,
@@ -1876,7 +1887,7 @@ class PackedDecoderLayer:
         o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
         o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
         if self.o_out_rot is not None:
-            o_out = rht_apply_out(o_out, self.o_out_rot)
+            o_out = rht_out_2304_1d_fast(o_out, self.o_out_rot) if o_out.shape[-1] == 2304 else rht_apply_out(o_out, self.o_out_rot)
         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)
         if self.is_block_boundary:
             h_post, new_pa = short_conv4_res_fused(pa_prev, o_out, self.post_attn_conv_w, T, 2304, residual=None, tree_lag=tree_lag)
