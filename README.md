@@ -35,6 +35,8 @@ All six keep the untouched 637 MB BF16 vision tower (4/4 Vision VQA) and run thr
 
 Each model's Hugging Face card has per-class KL and 16k recall breakdowns.
 
+**Memory-and-disk flash split ([3.9+5.6 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB)):** Packs 1,059 hot experts + dense layers into **3.9 GB of RAM** (`3.88 GB` including 256 MB LRU + 16K KV cache) and streams the remaining **5.6 GB** (`5.37 GB` cold experts + `0.23 GB` layer-18 flash memory, plus `0.46 GB` memory-mapped int8 embeddings; `9.45 GB` total download) on demand from flash storage. Trained flash-aware routers + layer-18 flash memory cut cold reads 3× (`100.7 → 33.8 MB/token`) while preserving **78.78%** high-effort macro-4 accuracy (**96.5%** of 52.8 GB BF16, vs. 46.68% for all-in-RAM 3.9 GB) and **100% (16/16)** 16K multi-needle recall. Runs natively in both `runtime_mlx` (macOS) and [`runtime_swift`](runtime_swift/README.md) (**8.5–11.0 tok/s**, **3.84 GB** peak RAM on iPhone Air).
+
 ### Qwen3.8-27B in 7.2 GB
 
 The LookAtMyQuant 2 recipe takes Qwen3.8-27B from 53.7 GB to 7.2 GB (2.1 bits per weight), calibrated and distilled on English prose, chat, code, and math. [The packed file](https://huggingface.co/shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB) solves 401 of 540 exact-answer math problems — matching the original — while Unsloth's same-size `UD-IQ2_XXS` GGUF solves 348. It also scores above that GGUF on HumanEval (73.8% vs. 67.1%), MMLU (78.8% vs. 75.0%), and GSM8K (94.5% vs. 92.7%).
@@ -125,6 +127,19 @@ lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda
 ```
 
 Triton handles ordinary generation and `NVFP4` experts; the native CUDA engine adds DSpark speculative decoding on trellis packs. Set `LAMQ_CUDA_GLOBAL_KV=q8_0` or `q4_0` to compress global KV caches, and `LAMQ_CUDA_KV_VRAM_CELLS` to spill older cache cells to pinned host memory. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
+
+### iOS and macOS Swift (`runtime_swift`)
+
+[`runtime_swift/`](runtime_swift/README.md) ships a standalone Swift Package (`LookAtMyQuantInkling`, built on `ml-explore/mlx-swift`) for running bit-packed and flash-split Inkling-2-Mini builds natively on iOS 18+ and macOS 15+ using the same Hugging Face files with zero conversion:
+
+```swift
+import LookAtMyQuantInkling
+
+let model = try Inkling2Model(directory: modelDir)
+let result = InklingRunner.generate(target: model, prompt: promptTokenIds, maxTokens: 256)
+```
+
+See [`runtime_swift/README.md`](runtime_swift/README.md) for Xcode/SwiftPM integration, required iOS memory entitlements (`increased-memory-limit` and `extended-virtual-addressing`), and `xcodebuild` test commands.
 
 ### HTTP server and browser chat (`lamq serve`)
 
