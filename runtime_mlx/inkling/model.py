@@ -72,6 +72,15 @@ from .kernels import (
     trellis_matvec,
     trellis_moe_grouped,
 )
+from .split import (
+    L18FlashMemory,
+    L18State,
+    SplitInt8Embed,
+    SplitPackedMoE,
+    SplitStore,
+    load_luts,
+    load_packed_arrays,
+)
 
 NVFP4_FID = 7
 ID_TO_FMT = {0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4"}
@@ -393,6 +402,7 @@ class Inkling2Cache:
 
         self.conv_states: list[list[mx.array | None]] = [[None, None, None, None] for _ in range(n_slots)]
         self.seq_len: int = 0
+        self.l18_state: L18State | None = None
         self._spec_recording: bool = False
         self._spec_base_seq: int = 0
         self._spec_base_kv_len: list[int] = [0] * n_slots
@@ -428,6 +438,7 @@ class Inkling2Cache:
         new.kv_len, new.kv_start, new.kv_cap = list(self.kv_len), list(self.kv_start), list(self.kv_cap)
         new.kv_is_sliding = list(self.kv_is_sliding)
         new.conv_states = [[cp(a) for a in row] for row in self.conv_states]
+        new.l18_state = None if self.l18_state is None else self.l18_state.clone()
         new._spec_base_kv_len = list(self._spec_base_kv_len)
         new._spec_kv_full = [None] * n_slots
         new._spec_conv_full = [[None, None, None, None] for _ in range(n_slots)]
@@ -1250,7 +1261,7 @@ class PackedLMHead:
         self.cap = cap
         self.hidden_size = int(hidden_size)
         self._fast = self.hidden_size == 2304 and fast_luts is not None
-        npz = np.load(packed_dir / "head_packed.npz")
+        npz = load_packed_arrays(packed_dir, "head_packed")
         order = np.array(npz["order"], dtype=np.int32)
         inv = np.empty_like(order)
         inv[order] = np.arange(len(order), dtype=np.int32)
@@ -1635,6 +1646,7 @@ class PackedDecoderLayer:
         luts: dict[str, mx.array],
         fast_luts: dict[str, mx.array] | None,
         st: dict[str, mx.array],
+        split: SplitStore | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -1645,8 +1657,7 @@ class PackedDecoderLayer:
 
         p = f"model.layers.{layer_idx}."
         meta = json.loads((packed_dir / f"layer_{layer_idx:02d}_meta.json").read_text())
-        npz = np.load(packed_dir / f"layer_{layer_idx:02d}_packed.npz")
-        arrays = {k: npz[k] for k in npz.files}
+        arrays = load_packed_arrays(packed_dir, f"layer_{layer_idx:02d}_packed")
 
         lin_meta = meta["linears"]
         if self._fast:
@@ -1745,12 +1756,20 @@ class PackedDecoderLayer:
                 self.qkv_dm3 = mx.stack(qkv_dm, axis=0)
                 self.qkv_fm3 = mx.stack(qkv_fm, axis=0)
 
-        self.moe = PackedMoE(
-            arrays, luts, fast_luts,
-            st[p + "mlp.gate.weight"],
-            st[p + "mlp.gate.e_score_correction_bias"],
-            cfg,
-        )
+        if split is not None:
+            self.moe = SplitPackedMoE(
+                layer_idx, arrays, luts,
+                st[p + "mlp.gate.weight"],
+                st[p + "mlp.gate.e_score_correction_bias"],
+                cfg, split,
+            )
+        else:
+            self.moe = PackedMoE(
+                arrays, luts, fast_luts,
+                st[p + "mlp.gate.weight"],
+                st[p + "mlp.gate.e_score_correction_bias"],
+                cfg,
+            )
 
     def forward_fast(
         self,
@@ -2028,8 +2047,7 @@ class Inkling2LoopPackedMLX:
         self.packed_dir = Path(packed_dir)
         self.cfg = Inkling2Config.from_json(self.packed_dir / "config.json")
         self._fast = self.cfg.use_fast_metal
-        lut_npz = np.load(self.packed_dir / "luts.npz")
-        self.luts = {k: mx.array(lut_npz[k]) for k in lut_npz.files}
+        self.luts = load_luts(self.packed_dir)
         self.fast_luts = build_fast_luts(self.luts) if self._fast else None
 
         st_raw = mx.load(str(self.packed_dir / "steering.safetensors"))
@@ -2038,15 +2056,34 @@ class Inkling2LoopPackedMLX:
             st_raw.update(ov)
         self.st = st_raw
 
-        self.embed = PackedEmbed(self.packed_dir, self.luts, self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps)
+        self.split: SplitStore | None = SplitStore(self.packed_dir) if (self.packed_dir / "split.json").exists() else None
+        if self.split is not None:
+            self.embed = SplitInt8Embed(
+                self.packed_dir, self.split.manifest["embed"],
+                self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps,
+            )
+            l18_cfg = self.split.manifest.get("l18")
+            self.l18_memory: L18FlashMemory | None = (
+                L18FlashMemory(self.packed_dir, l18_cfg, self.cfg.hidden_size, store=self.split)
+                if l18_cfg is not None else None
+            )
+        else:
+            self.embed = PackedEmbed(self.packed_dir, self.luts, self.st["model.embed_tokens.embed_norm.weight"], self.cfg.rms_norm_eps)
+            self.l18_memory = None
         self.final_in_q = self.st["model.final_input.query"].astype(mx.float32)
         self.final_norm_w = self.st["model.norm.weight"].astype(mx.float32)
         self.message_in_q = self.st["model.message_input.query"].astype(mx.float32)
-        self.layers = [PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st) for i in range(self.cfg.num_hidden_layers)]
+        self.layers = [
+            PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st, split=self.split)
+            for i in range(self.cfg.num_hidden_layers)
+        ]
         self.lm_head = PackedLMHead(self.packed_dir, self.luts, self.fast_luts, self.cfg.final_logit_softcapping, self.cfg.hidden_size)
 
     def make_cache(self) -> Inkling2Cache:
-        return Inkling2Cache(self.cfg)
+        c = Inkling2Cache(self.cfg)
+        if self.l18_memory is not None:
+            c.l18_state = L18State(self.cfg.hidden_size)
+        return c
 
     def _forward_core_fast(
         self,
@@ -2157,6 +2194,8 @@ class Inkling2LoopPackedMLX:
                 captured[visit] = h
             L = self.layers[i]
             new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec)
+            if self.l18_memory is not None and i == self.l18_memory.layer_idx:
+                new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
                 n_blocks += 1
@@ -2277,6 +2316,8 @@ class Inkling2LoopPackedMLX:
                 captured[visit] = h[0].astype(mx.float32)
             L = self.layers[i]
             new_h = L(h, block_states, position_ids, cache, i, messages=None)
+            if self.l18_memory is not None and i == self.l18_memory.layer_idx:
+                new_h = self.l18_memory(new_h, input_ids, cache)
             if L.is_block_boundary:
                 block_states = block_states + [h.astype(mx.float32)]
             h = new_h
