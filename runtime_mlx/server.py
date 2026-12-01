@@ -1742,8 +1742,11 @@ def serve(args: argparse.Namespace) -> int:
             raise SystemExit("--no-thinking requires a CUDA device")
         engine_class = Engine
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
+        from runtime_cuda import qwen35
         from runtime_cuda.server import Engine as CudaEngine
 
+        if qwen35.is_pack(args.model):  # a packed Qwen3.5 / Qwen3.8 model, not Inkling
+            CudaEngine = qwen35.Engine
         if args.prefill_chunk != -1:
             raise SystemExit("--prefill-chunk is an MLX option")
         if args.top_p != 1.0:
