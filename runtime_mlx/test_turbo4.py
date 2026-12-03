@@ -170,6 +170,22 @@ def test_mlx_metal4_and_dynamic_tree_parity():
                 assert (int(am_np[ch]) & (1 << u)) != 0 and (int(am_np[ch]) & (1 << ch)) != 0
 
 
+def test_linux_cuda_imports_without_mlx():
+    """Verify runtime_mlx.turbo4.tree and runtime_mlx.cli never require mlx on Linux CUDA hosts."""
+    import subprocess
+    import sys
+
+    root = str(Path(__file__).resolve().parents[1])
+    code = (
+        "import sys; sys.modules['mlx'] = None; sys.modules['mlx.core'] = None; "
+        "from runtime_mlx.turbo4.tree import preset_trees; "
+        "from runtime_mlx.cli import build_parser; "
+        "assert 'chain_L31' in preset_trees(); "
+        "build_parser()"
+    )
+    subprocess.check_call([sys.executable, "-c", code], env={"PYTHONPATH": root})
+
+
 def test_cuda_nvrtc_static_guards():
     """Verify CUDA NVRTC kernels avoid undeclared <stdint.h> types and S_reg partial-unroll spills."""
     cuda_dir = Path(__file__).resolve().parents[1] / "runtime_cuda" / "turbo4"
