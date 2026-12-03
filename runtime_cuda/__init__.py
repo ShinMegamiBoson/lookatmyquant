@@ -31,7 +31,10 @@ class LoadedModel:
             return int(self.target.max_seq)
         config = json.loads((self.path / "config.json").read_text())
         text = config.get("text_config", config)
-        return int(text.get("max_position_embeddings", 32768))
+        # Inkling-2 configs carry no max_position_embeddings; positions are relative (rel_extent) with log-length
+        # attention scaling, and the config's own bound is model_max_length (1,048,576). The KV cache is sized by
+        # --context, so the caller still chooses the memory; recall is only measured to 16k (README).
+        return int(text.get("max_position_embeddings") or text.get("model_max_length") or 32768)
 
 
 def _ordinal(device):
