@@ -630,6 +630,83 @@ class DSparkDrafterMLX:
         a4 = head_topk_fn(hp4, 1)[0, :1]
         return mx.concatenate([anc_mx, top2_d1[:1], top2_d2[:1], t3[:1], a4, top2_d2[1:2], t3[1:2], top2_d1[1:2]], axis=0)
 
+    def propose_eagle2_forest_gpu(
+        self,
+        anchor_tok: int,
+        embed_fn,
+        head_topk_probs_fn,
+        *,
+        max_depth: int = 7,
+        conf_gamma: float = 1.0,
+        conf_scale: float = 0.92,
+        alt_discount: float = 0.65,
+        widths: tuple[int, ...] = (3, 3, 3, 2, 2, 1),
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Zero-intermediate-sync GPU dynamic multi-depth EAGLE-2 candidate forest builder.
+
+        Runs the 3-layer DSpark backbone once and expands the highest cumulative-probability frontier
+        at each depth `1..max_depth` on GPU in one command buffer, returning
+        `(cand_toks[N], cand_parents[N], cand_path_probs[N])` (1-indexed; root = 0).
+        """
+        eff_depth = max(1, min(int(max_depth), self.block_size - 1))
+        anc_mx = mx.array([int(anchor_tok)], dtype=mx.int32)
+        anc_emb = embed_fn(anc_mx)[0, 0, :]
+        h = self._run_3layers(anc_emb)
+        z0 = self._zero_state[None, :]
+
+        def _cal(p: mx.array) -> mx.array:
+            if conf_gamma == 1.0 and conf_scale == 1.0:
+                return p
+            return mx.minimum(conf_scale * mx.power(mx.maximum(p, 1e-7), conf_gamma), 1.0)
+
+        k1 = int(widths[0])
+        st1, hp1 = self._markov_step(z0, anc_mx, h[1])
+        t1, p1 = head_topk_probs_fn(hp1, k1)
+        t1_flat = t1[0]
+        alt1 = mx.array([1.0] + [float(alt_discount)] * (k1 - 1), dtype=mx.float32)
+        pp1 = _cal(p1[0]) * alt1
+
+        all_toks = [t1_flat]
+        all_pars = [mx.zeros((k1,), dtype=mx.int32)]
+        all_pp = [pp1]
+
+        front_toks = t1_flat
+        front_st = mx.broadcast_to(st1, (k1, self.markov_rank))
+        front_ids = mx.arange(1, k1 + 1, dtype=mx.int32)
+        front_pp = pp1
+        next_id_base = 1 + k1
+        alt2 = mx.array([1.0, float(alt_discount)], dtype=mx.float32)[None, :]
+
+        for d in range(2, eff_depth + 1):
+            B_cur = int(front_toks.shape[0])
+            k_child = 2 if d <= 5 else 1
+            new_st, hp_d = self._markov_step(front_st, front_toks, h[d])
+            td, pd = head_topk_probs_fn(hp_d, k_child)
+            p_cal = _cal(pd) * (alt2 if k_child == 2 else 1.0)
+            pp_d = (front_pp[:, None] * p_cal).reshape(-1)
+            tok_d = td.reshape(-1)
+            par_d = mx.repeat(front_ids, k_child)
+
+            all_toks.append(tok_d)
+            all_pars.append(par_d)
+            all_pp.append(pp_d)
+
+            n_new = B_cur * k_child
+            if d < eff_depth:
+                b_next = min(int(widths[d - 1]) if (d - 1) < len(widths) else 1, n_new)
+                sel = mx.argpartition(-pp_d, b_next - 1)[:b_next] if b_next < n_new else mx.arange(n_new, dtype=mx.int32)
+                front_toks = tok_d[sel]
+                front_st = mx.repeat(new_st, k_child, axis=0)[sel]
+                front_ids = sel.astype(mx.int32) + next_id_base
+                front_pp = pp_d[sel]
+            next_id_base += n_new
+
+        return (
+            mx.concatenate(all_toks, axis=0),
+            mx.concatenate(all_pars, axis=0),
+            mx.concatenate(all_pp, axis=0),
+        )
+
     def propose_dynbeam_gpu(
         self,
         anchor_tok: int | mx.array,

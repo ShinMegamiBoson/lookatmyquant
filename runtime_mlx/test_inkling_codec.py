@@ -10,9 +10,12 @@ from runtime_mlx.cli import build_parser, _validate_generate
 from runtime_mlx.inkling_codec import (
     CODEC_NAMES,
     DYNBEAM_TOPOLOGIES,
+    SuffixCopyIndex,
     build_latin_codec_mask,
     choose_dynbeam_topology,
+    m5_verify_ms_for_ctx,
     resolve_codec,
+    select_optimal_eagle2_subtree,
 )
 
 
@@ -120,6 +123,136 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
         p3 = idx2.propose(span[28], max_draft=32, min_cont=5, min_n=5, adaptive_wide=True)
         self.assertIsNotNone(p3)
         self.assertEqual(len(p3), 32)
+
+    def test_eagle2_subtree_selector_and_suffix_copy_index(self):
+        v_short = m5_verify_ms_for_ctx(40, max_T=16)
+        v_long = m5_verify_ms_for_ctx(1000, max_T=16)
+        self.assertEqual(len(v_short), 16)
+        self.assertGreater(v_long[16], v_short[16])
+
+        # Low-confidence step 1 skips to serial (T=1)
+        toks_lo, pars_lo = select_optimal_eagle2_subtree(
+            99, [10, 11, 12], [0, 1, 0], [0.05, 0.01, 0.04], verify_ms=v_short, max_T=16, allow_serial=True
+        )
+        self.assertEqual(toks_lo, [99])
+        self.assertIsNone(pars_lo)
+
+        # High-confidence branching candidates produce a valid causal prefix-closed tree
+        toks_hi, pars_hi = select_optimal_eagle2_subtree(
+            99,
+            [10, 20, 11, 12, 21],
+            [0, 0, 1, 3, 2],
+            [0.90, 0.40, 0.85, 0.80, 0.35],
+            verify_ms=v_short,
+            max_T=16,
+            allow_serial=True,
+        )
+        self.assertGreaterEqual(len(toks_hi), 4)
+        self.assertEqual(toks_hi[0], 99)
+        if pars_hi is not None:
+            self.assertEqual(pars_hi[0], -1)
+            for i in range(1, len(pars_hi)):
+                self.assertGreaterEqual(pars_hi[i], 0)
+                self.assertLess(pars_hi[i], i)
+
+        # SuffixCopyIndex escalates 8 -> 16 -> 32 cleanly on consecutive matches and cools down on miss
+        span = list(range(200, 260))
+        idx = SuffixCopyIndex(min_ngram=7)
+        idx.ingest(span + span[:7])
+        p1 = idx.propose(span[6], 64, enable_wide_16=True, enable_wide_32=True)
+        self.assertIsNotNone(p1)
+        self.assertEqual(len(p1), 8)
+        idx.record_outcome(7, 8)
+        idx.ingest(span[7:14])
+        p2 = idx.propose(span[13], 64, enable_wide_16=True, enable_wide_32=True)
+        self.assertIsNotNone(p2)
+        self.assertEqual(len(p2), 16)
+        idx.record_outcome(15, 16)
+        idx.ingest(span[14:29])
+        p3 = idx.propose(span[28], 64, enable_wide_16=True, enable_wide_32=True)
+        self.assertIsNotNone(p3)
+        self.assertEqual(len(p3), 32)
+        idx.record_outcome(0, 32)
+        self.assertEqual(idx.consec_hits, 0)
+        self.assertIsNone(idx.propose(span[28], 64))
+
+    def test_stream_dspark_defaults_to_lossless_eagle2_exact_parity(self):
+        try:
+            import json
+            import tempfile
+            import mlx.core as mx
+            import numpy as np
+            from safetensors.numpy import save_file as save_st_np
+            from runtime_mlx.inkling.drafter import DSparkDrafterMLX
+            from runtime_mlx.inkling.generate import generate_dspark, generate_serial
+            from runtime_mlx.inkling.model import Inkling2LoopPackedMLX
+            from runtime_mlx.test_inkling import build_mini_packed_dir
+        except ImportError:
+            self.skipTest("mlx not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            build_mini_packed_dir(pdir)
+            model = Inkling2LoopPackedMLX(pdir)
+            rng = np.random.default_rng(7)
+            H, V, nh, hd, mr = 256, 512, 4, 64, 64
+            st_d: dict[str, np.ndarray] = {
+                "fuse_weight": np.zeros((3, 4), dtype=np.float32),
+                "mask_embed": rng.standard_normal((H,)).astype(np.float16) * 0.02,
+                "norm.weight": np.ones((H,), dtype=np.float32),
+                "markov_head.markov_w1.weight": rng.standard_normal((V, mr)).astype(np.float16) * 0.02,
+                "markov_head.rnn_proj.weight": rng.standard_normal((3 * mr, 2 * mr + 2 * H)).astype(np.float16) * 0.02,
+                "markov_head.rnn_proj.bias": np.zeros((3 * mr,), dtype=np.float32),
+                "markov_head.hidden_out.weight": rng.standard_normal((H, mr)).astype(np.float16) * 0.02,
+                "markov_head.hidden_out.bias": np.zeros((H,), dtype=np.float32),
+                "markov_head.dflare_norm.weight": np.ones((H,), dtype=np.float32),
+            }
+            for li in range(2):
+                p = f"layers.{li}."
+                st_d[p + "dflare_norm.weight"] = np.ones((H,), dtype=np.float32)
+                st_d[p + "input_layernorm.weight"] = np.ones((H,), dtype=np.float16)
+                st_d[p + "post_attention_layernorm.weight"] = np.ones((H,), dtype=np.float16)
+                st_d[p + "self_attn.q_norm.weight"] = np.ones((hd,), dtype=np.float16)
+                st_d[p + "self_attn.k_norm.weight"] = np.ones((hd,), dtype=np.float16)
+                st_d[p + "self_attn.k_norm_ctx.weight"] = np.ones((hd,), dtype=np.float16)
+                st_d[p + "self_attn.q_proj.weight"] = rng.standard_normal((nh * hd, H)).astype(np.float16) * 0.02
+                st_d[p + "self_attn.k_proj.weight"] = rng.standard_normal((nh * hd, H)).astype(np.float16) * 0.02
+                st_d[p + "self_attn.v_proj.weight"] = rng.standard_normal((nh * hd, H)).astype(np.float16) * 0.02
+                st_d[p + "self_attn.k_proj_ctx.weight"] = rng.standard_normal((nh * hd, H)).astype(np.float16) * 0.02
+                st_d[p + "self_attn.v_proj_ctx.weight"] = rng.standard_normal((nh * hd, H)).astype(np.float16) * 0.02
+                st_d[p + "self_attn.o_proj.weight"] = rng.standard_normal((H, nh * hd)).astype(np.float16) * 0.02
+                st_d[p + "mlp.gate_proj.weight"] = rng.standard_normal((512, H)).astype(np.float16) * 0.02
+                st_d[p + "mlp.up_proj.weight"] = rng.standard_normal((512, H)).astype(np.float16) * 0.02
+                st_d[p + "mlp.down_proj.weight"] = rng.standard_normal((H, 512)).astype(np.float16) * 0.02
+            d_cfg = {
+                "text_config": {"final_logit_softcapping": 30.0},
+                "mtp_config": {
+                    "hidden_size": H,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": nh,
+                    "num_key_value_heads": nh,
+                    "head_dim": hd,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000.0,
+                    "local_layer_ids": [0],
+                    "sliding_window_size": 16,
+                    "block_size": 6,
+                    "markov_rank": mr,
+                    "target_layer_ids": [1, 5, 7, 10],
+                },
+            }
+            (pdir / "d_cfg.json").write_text(json.dumps(d_cfg))
+            mtp_path = pdir / "d_mini.safetensors"
+            save_st_np(st_d, str(mtp_path))
+            drafter = DSparkDrafterMLX(mtp_path, pdir / "d_cfg.json")
+            out_s, _ = generate_serial(model, [1, 2, 3, 4], max_tokens=16, eos_ids=())
+            out_d, st_d_run = generate_dspark(model, drafter, [1, 2, 3, 4], max_tokens=16, eos_ids=())
+            self.assertEqual(st_d_run["mode"], "dspark_eagle2")
+            self.assertEqual(out_d, out_s)
+            out_lin, st_lin = generate_dspark(model, drafter, [1, 2, 3, 4], max_tokens=16, eos_ids=(), tree="linear")
+            self.assertEqual(st_lin["mode"], "dspark_adaptive")
+            self.assertEqual(out_lin, out_s)
+            mx.clear_cache()
 
     def test_cli_codec_flag_mlx_and_cuda(self):
         parser = build_parser()

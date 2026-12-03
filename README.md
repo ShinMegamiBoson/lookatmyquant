@@ -22,7 +22,7 @@ All six builds were evaluated directly on the shipped packed artifacts against t
 | **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1179 / 0.3731 | 0.1668 | 90.5% → 94.5% | 67.1% → 78.0% |
 | **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2189 / 0.6058 | 0.2329 | 86.5% → 88.5% | 59.2% → 70.7% |
 
-All six keep the untouched 637 MB BF16 vision tower (4/4 Vision VQA) and run through `lamq` with unified Metal kernels and optional lossless speculative decoding using the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter). Measured on an Apple M5 Max with the drafter loaded:
+All six keep the untouched 637 MB BF16 vision tower (4/4 Vision VQA) and run through `lamq` with unified Metal kernels and optional lossless speculative decoding using the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) (defaulting to Bayes-optimal EAGLE-2 adaptive trees up to `T=16` with 32-token suffix copy and the empirical 32K shortlist). Measured on an Apple M5 Max with the drafter loaded:
 
 | Build | Active / peak RAM | Prefill (T=512) | Serial | Drafted (math / code) | Notes |
 |---|---:|---:|---:|---:|---|
