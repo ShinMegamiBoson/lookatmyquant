@@ -177,9 +177,12 @@ def _kv_conv_write_kernel(
     tl.store(PREV + 2 * C + c, p2)
 
 
-KV_MODE_IDS = {"fp16": 0, "q8_0": 1, "q4_0": 2, "lm4": 3, "lm3": 4, "lm2": 5}
+KV_MODE_IDS = {"fp16": 0, "q8_0": 1, "q4_0": 2, "lm4": 3, "lm3": 4, "lm2": 5, "lm2_1": 6, "k2v1": 7}
 
-# Exact unit-Gaussian Lloyd-Max levels and midpoints
+# Exact unit-Gaussian Lloyd-Max levels and midpoints (plus L1-optimal 1-bit sign levels)
+LM1_LEVELS = (-1.0, 1.0)
+LM1_MIDS = (0.0,)
+
 LM2_LEVELS = (-1.5104176, -0.4527800, 0.4527800, 1.5104176)
 LM2_MIDS = (-0.9815988, 0.0, 0.9815988)
 
@@ -195,8 +198,8 @@ LM4_MIDS = (
     0.2582217, 0.5224037, 0.7995498, 1.0992858, 1.4371388, 1.8435318, 2.4008034,
 )
 
-LM_LEVELS = {2: LM2_LEVELS, 3: LM3_LEVELS, 4: LM4_LEVELS}
-LM_MIDS = {2: LM2_MIDS, 3: LM3_MIDS, 4: LM4_MIDS}
+LM_LEVELS = {1: LM1_LEVELS, 2: LM2_LEVELS, 3: LM3_LEVELS, 4: LM4_LEVELS}
+LM_MIDS = {1: LM1_MIDS, 2: LM2_MIDS, 3: LM3_MIDS, 4: LM4_MIDS}
 
 _RHT_SIGN_CACHE: dict[tuple[int, str, int], torch.Tensor] = {}
 _LM_LUT_CACHE: dict[tuple[int, str], torch.Tensor] = {}
@@ -204,7 +207,7 @@ _LM_MID_CACHE: dict[tuple[int, str], torch.Tensor] = {}
 
 
 def lm_bytes_per_head(head_dim: int, bits: int) -> int:
-    """Packed byte width per KV head for Hadamard Lloyd-Max at 2, 3, or 4 bits."""
+    """Packed byte width per KV head for Hadamard Lloyd-Max at 1, 2, 3, or 4 bits."""
     if head_dim < 8 or (head_dim & (head_dim - 1)) != 0:
         raise ValueError(f"Hadamard Lloyd-Max requires power-of-2 head_dim >= 8, got {head_dim}")
     if bits == 4:
@@ -213,7 +216,9 @@ def lm_bytes_per_head(head_dim: int, bits: int) -> int:
         return 3 * (head_dim // 8)
     if bits == 2:
         return head_dim // 4
-    raise ValueError(f"Unsupported LM KV bitwidth: {bits} (expected 2, 3, or 4)")
+    if bits == 1:
+        return head_dim // 8
+    raise ValueError(f"Unsupported LM KV bitwidth: {bits} (expected 1, 2, 3, or 4)")
 
 
 def parse_kv_mode(mode: str) -> tuple[str, int, int]:
@@ -225,6 +230,8 @@ def parse_kv_mode(mode: str) -> tuple[str, int, int]:
         return ("q8_0", 8, 8)
     if m in ("q4_0", "q4"):
         return ("q4_0", 4, 4)
+    if m == "k2v1":
+        return ("k2v1", 2, 1)
     if m in ("lm2", "lm3", "lm4"):
         b = int(m[2:])
         return ("lm", b, b)
@@ -232,10 +239,10 @@ def parse_kv_mode(mode: str) -> tuple[str, int, int]:
         parts = m[2:].split("_", 1)
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             kb, vb = int(parts[0]), int(parts[1])
-            if kb in (2, 3, 4) and vb in (2, 3, 4):
+            if kb in (2, 3, 4) and vb in (1, 2, 3, 4):
                 return ("lm", kb, vb)
     raise ValueError(
-        f"Unsupported KV mode {mode!r}; expected fp16, q8_0, q4_0, lm4, lm4_3, lm4_2, lm3, lm3_2, or lm2"
+        f"Unsupported KV mode {mode!r}; expected fp16, q8_0, q4_0, lm4, lm4_3, lm4_2, lm3, lm3_2, lm2, lm2_1, or k2v1"
     )
 
 
@@ -360,7 +367,12 @@ def rht_inv(y: torch.Tensor, signs: torch.Tensor | None = None) -> torch.Tensor:
 
 @triton.jit
 def _quantize_lm(y_rot, HD: tl.constexpr, BITS: tl.constexpr):
-    """Scale by head RMS (FP16) and quantize normalized rotated vector to exact Lloyd-Max indices."""
+    """Scale by head RMS (2/3/4-bit) or L1 mean-abs (1-bit) and quantize to exact Lloyd-Max indices."""
+    if BITS == 1:
+        l1 = tl.sum(tl.abs(y_rot), axis=0) / HD
+        sc_h = tl.maximum(l1, 1e-6).to(tl.float16)
+        q_idx = (y_rot >= tl.full((), 0.0, tl.float32)).to(tl.int32)
+        return q_idx, sc_h
     rms = tl.sqrt(tl.sum(y_rot * y_rot, axis=0) / HD)
     sc_h = tl.maximum(rms, 1e-6).to(tl.float16)
     inv_sc = 1.0 / sc_h.to(tl.float32)
@@ -426,6 +438,13 @@ def _store_lm_vec(
         p_lo, p_hi = tl.split(tl.reshape(pairs, (HD // 4, 2)))
         packed = (p_lo | (p_hi << 4)).to(tl.uint8)
         tl.store(b_base + tl.arange(0, HD // 4), packed)
+    elif BITS == 1:
+        n_oct: tl.constexpr = HD // 8
+        d_oct = tl.arange(0, n_oct)
+        q_g = tl.reshape(q_idx, (n_oct, 8))
+        bw = (1 << tl.arange(0, 8))[None, :]
+        p0 = tl.sum((q_g & 1) * bw, axis=1).to(tl.uint8)
+        tl.store(b_base + d_oct, p0)
     else:  # BITS == 3: 3 bit-planes of HD // 8 bytes each
         n_oct: tl.constexpr = HD // 8
         d_oct = tl.arange(0, n_oct)
@@ -543,8 +562,8 @@ def kv_conv_write_lm_(
     """
     T, C = k_raw.shape
     HD = C // n_kv
-    if k_bits not in (2, 3, 4) or v_bits not in (2, 3, 4):
-        raise ValueError(f"k_bits and v_bits must be in (2, 3, 4), got ({k_bits}, {v_bits})")
+    if k_bits not in (2, 3, 4) or v_bits not in (1, 2, 3, 4):
+        raise ValueError(f"k_bits must be in (2, 3, 4) and v_bits in (1, 2, 3, 4), got ({k_bits}, {v_bits})")
     if dyn is not None:
         k_in, v_in, (st_k, pr_k), (st_v, pr_v) = dyn
         dk = (k_in.float() @ pr_k.T).contiguous()
@@ -629,3 +648,282 @@ def kv_conv_write_(
             DYNAMIC=dyn is not None, HD=HD,
             RING=ring, KV_MODE=mode_id, HAS_HOST=has_host,
         )
+
+
+@triton.jit
+def _kv_conv_quant_k2v1_kernel(
+    KR, VR, PK, PV, HK, HV, WK, WV, DK, DV, RHT_S,
+    Q8_KV, Q8_SC, K2_BUF, K2_SC, V1_BUF, V1_SC, TREE_LAG,
+    T, C, thr, eps,
+    stride_q8_t, stride_q8_s, stride_q8_h,
+    stride_sc_t, stride_sc_s, stride_sc_h,
+    stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+    stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+    DYNAMIC: tl.constexpr, SPEC_VERIFY: tl.constexpr, HAS_TREE: tl.constexpr, HD: tl.constexpr,
+):
+    """Single-pass fused conv + clip/norm -> outputs BOTH token-major `q8_0` AND RHT-128 `K2V1` chunks."""
+    head = tl.program_id(0)
+    is_v = tl.program_id(1)
+    thr = thr.to(tl.float32)
+    eps = eps.to(tl.float32)
+    d = tl.arange(0, HD)
+    c = head * HD + d
+    rht_s = tl.load(RHT_S + d).to(tl.float32)
+    X = VR if is_v == 1 else KR
+    PREV = PV if is_v == 1 else PK
+    HIST = HV if is_v == 1 else HK
+    W = WV if is_v == 1 else WK
+    D = DV if is_v == 1 else DK
+    p0 = tl.load(PREV + c)
+    p1 = tl.load(PREV + C + c)
+    p2 = tl.load(PREV + 2 * C + c)
+    if DYNAMIC:
+        s0 = tl.load(W + c * 4 + 0)
+        s1 = tl.load(W + c * 4 + 1)
+        s2 = tl.load(W + c * 4 + 2)
+        s3 = tl.load(W + c * 4 + 3)
+    else:
+        w0 = tl.load(W + c)
+        w1 = tl.load(W + C + c)
+        w2 = tl.load(W + 2 * C + c)
+        w3 = tl.load(W + 3 * C + c)
+    nh = C // HD
+    n_groups: tl.constexpr = HD // 32
+    g_idx = tl.arange(0, n_groups)
+    for t in range(T):
+        x = tl.load(X + t * C + c).to(tl.float32)
+        if SPEC_VERIFY:
+            tl.store(HIST + t * C + c, x)
+        if SPEC_VERIFY and HAS_TREE:
+            l3 = tl.load(TREE_LAG + t * 3 + 0).to(tl.int32)
+            l2 = tl.load(TREE_LAG + t * 3 + 1).to(tl.int32)
+            l1 = tl.load(TREE_LAG + t * 3 + 2).to(tl.int32)
+            q0 = tl.where(l3 < 3, tl.load(PREV + tl.minimum(l3, 2) * C + c),
+                          tl.load(X + tl.maximum(l3 - 3, 0) * C + c).to(tl.float32))
+            q1 = tl.where(l2 < 3, tl.load(PREV + tl.minimum(l2, 2) * C + c),
+                          tl.load(X + tl.maximum(l2 - 3, 0) * C + c).to(tl.float32))
+            q2 = tl.where(l1 < 3, tl.load(PREV + tl.minimum(l1, 2) * C + c),
+                          tl.load(X + tl.maximum(l1 - 3, 0) * C + c).to(tl.float32))
+        else:
+            q0, q1, q2 = p0, p1, p2
+        if DYNAMIC:
+            dd = D + (t * nh + head) * 4
+            y = (x * (s0 + tl.load(dd)) + q2 * (s1 + tl.load(dd + 1)) + q1 * (s2 + tl.load(dd + 2)) + q0 * (s3 + tl.load(dd + 3)) + x) * (1.0 / 3.0)
+        else:
+            y = (q0 * w0 + q1 * w1 + q2 * w2 + x * w3 + x) * 0.4472135954999579
+        if is_v == 1:
+            y = y * tl.rsqrt(tl.sum(y * y, axis=0) / HD + eps)
+        else:
+            y = y * tl.minimum(thr / (tl.sqrt(tl.sum(y * y, axis=0)) + 1e-6), 1.0)
+
+        # 1. Exact block-32 q8_0 -> token-major [T, 2, n_kv, HD]
+        y_blk = tl.reshape(y, (n_groups, 32))
+        amax = tl.max(tl.abs(y_blk), axis=1)
+        sc_q8 = tl.maximum(amax * (1.0 / 127.0), 1e-6).to(tl.float16)
+        inv_q8 = 1.0 / sc_q8.to(tl.float32)
+        q_i8 = tl.clamp(tl.extra.cuda.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
+        tl.store(Q8_KV + t * stride_q8_t + is_v * stride_q8_s + head * stride_q8_h + d, tl.reshape(q_i8, (HD,)))
+        tl.store(Q8_SC + t * stride_sc_t + is_v * stride_sc_s + head * stride_sc_h + g_idx, sc_q8)
+
+        # 2. Compressed RHT-128 K2 (2-bit LM2) / V1 (1-bit L1-optimal)
+        y_rot = _fwht(y * rht_s, HD)
+        if is_v == 1:
+            q1_idx, sc1 = _quantize_lm(y_rot, HD=HD, BITS=1)
+            _store_lm_vec(
+                V1_BUF, V1_SC, V1_BUF, V1_SC,
+                head, t, False, q1_idx, sc1,
+                stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+                stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+                0, HD=HD, BITS=1, HAS_HOST=False,
+            )
+        else:
+            q2_idx, sc2 = _quantize_lm(y_rot, HD=HD, BITS=2)
+            _store_lm_vec(
+                K2_BUF, K2_SC, K2_BUF, K2_SC,
+                head, t, False, q2_idx, sc2,
+                stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+                stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+                0, HD=HD, BITS=2, HAS_HOST=False,
+            )
+
+        if not (SPEC_VERIFY and HAS_TREE):
+            p0 = p1
+            p1 = p2
+            p2 = x
+    if not SPEC_VERIFY:
+        tl.store(PREV + c, p0)
+        tl.store(PREV + C + c, p1)
+        tl.store(PREV + 2 * C + c, p2)
+
+
+@triton.jit
+def _kv_conv_only_kernel(
+    KR, VR, PK, PV, WK, WV, DK, DV, Y_OUT,
+    T, C, thr, eps,
+    stride_y_t, stride_y_s, stride_y_h,
+    DYNAMIC: tl.constexpr, HD: tl.constexpr,
+):
+    """Fast sequential conv + clip/norm -> `[T, 2, n_kv, HD]` fp32/fp16 staging for parallel prefill quant."""
+    head = tl.program_id(0)
+    is_v = tl.program_id(1)
+    thr = thr.to(tl.float32)
+    eps = eps.to(tl.float32)
+    d = tl.arange(0, HD)
+    c = head * HD + d
+    X = VR if is_v == 1 else KR
+    PREV = PV if is_v == 1 else PK
+    W = WV if is_v == 1 else WK
+    D = DV if is_v == 1 else DK
+    p0 = tl.load(PREV + c)
+    p1 = tl.load(PREV + C + c)
+    p2 = tl.load(PREV + 2 * C + c)
+    if DYNAMIC:
+        s0 = tl.load(W + c * 4 + 0)
+        s1 = tl.load(W + c * 4 + 1)
+        s2 = tl.load(W + c * 4 + 2)
+        s3 = tl.load(W + c * 4 + 3)
+    else:
+        w0 = tl.load(W + c)
+        w1 = tl.load(W + C + c)
+        w2 = tl.load(W + 2 * C + c)
+        w3 = tl.load(W + 3 * C + c)
+    nh = C // HD
+    for t in range(T):
+        x = tl.load(X + t * C + c).to(tl.float32)
+        if DYNAMIC:
+            dd = D + (t * nh + head) * 4
+            y = (x * (s0 + tl.load(dd)) + p2 * (s1 + tl.load(dd + 1)) + p1 * (s2 + tl.load(dd + 2)) + p0 * (s3 + tl.load(dd + 3)) + x) * (1.0 / 3.0)
+        else:
+            y = (p0 * w0 + p1 * w1 + p2 * w2 + x * w3 + x) * 0.4472135954999579
+        if is_v == 1:
+            y = y * tl.rsqrt(tl.sum(y * y, axis=0) / HD + eps)
+        else:
+            y = y * tl.minimum(thr / (tl.sqrt(tl.sum(y * y, axis=0)) + 1e-6), 1.0)
+        tl.store(Y_OUT + t * stride_y_t + is_v * stride_y_s + head * stride_y_h + d, y)
+        p0 = p1
+        p1 = p2
+        p2 = x
+    tl.store(PREV + c, p0)
+    tl.store(PREV + C + c, p1)
+    tl.store(PREV + 2 * C + c, p2)
+
+
+@triton.jit
+def _quant_q8_k2v1_parallel_kernel(
+    Y_IN, RHT_S,
+    Q8_KV, Q8_SC, K2_BUF, K2_SC, V1_BUF, V1_SC,
+    stride_y_t, stride_y_s, stride_y_h,
+    stride_q8_t, stride_q8_s, stride_q8_h,
+    stride_sc_t, stride_sc_s, stride_sc_h,
+    stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+    stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+    HD: tl.constexpr,
+):
+    """Massively parallel `(T, n_kv, 2)` quantizer emitting both `q8_0` and `RHT-128 K2V1` (100x faster on prefill)."""
+    t = tl.program_id(0)
+    head = tl.program_id(1)
+    is_v = tl.program_id(2)
+    d = tl.arange(0, HD)
+    n_groups: tl.constexpr = HD // 32
+    g_idx = tl.arange(0, n_groups)
+
+    y = tl.load(Y_IN + t * stride_y_t + is_v * stride_y_s + head * stride_y_h + d).to(tl.float32)
+    rht_s = tl.load(RHT_S + d).to(tl.float32)
+
+    # 1. Exact block-32 q8_0
+    y_blk = tl.reshape(y, (n_groups, 32))
+    amax = tl.max(tl.abs(y_blk), axis=1)
+    sc_q8 = tl.maximum(amax * (1.0 / 127.0), 1e-6).to(tl.float16)
+    inv_q8 = 1.0 / sc_q8.to(tl.float32)
+    q_i8 = tl.clamp(tl.extra.cuda.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
+    tl.store(Q8_KV + t * stride_q8_t + is_v * stride_q8_s + head * stride_q8_h + d, tl.reshape(q_i8, (HD,)))
+    tl.store(Q8_SC + t * stride_sc_t + is_v * stride_sc_s + head * stride_sc_h + g_idx, sc_q8)
+
+    # 2. Compressed RHT-128 K2 / V1
+    y_rot = _fwht(y * rht_s, HD)
+    if is_v == 1:
+        q1_idx, sc1 = _quantize_lm(y_rot, HD=HD, BITS=1)
+        _store_lm_vec(
+            V1_BUF, V1_SC, V1_BUF, V1_SC,
+            head, t, False, q1_idx, sc1,
+            stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+            stride_v1_h, stride_v1_t, stride_v1s_h, stride_v1s_t,
+            0, HD=HD, BITS=1, HAS_HOST=False,
+        )
+    else:
+        q2_idx, sc2 = _quantize_lm(y_rot, HD=HD, BITS=2)
+        _store_lm_vec(
+            K2_BUF, K2_SC, K2_BUF, K2_SC,
+            head, t, False, q2_idx, sc2,
+            stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+            stride_k2_h, stride_k2_t, stride_k2s_h, stride_k2s_t,
+            0, HD=HD, BITS=2, HAS_HOST=False,
+        )
+
+
+def kv_conv_quant_k2v1_(
+    k_raw, v_raw, prev_k, prev_v,
+    thr: float, eps: float, n_kv: int,
+    w_k=None, w_v=None, dyn=None,
+    *,
+    rht_signs=None,
+    spec_verify: bool = False,
+    hist_k=None,
+    hist_v=None,
+    tree_lag: torch.Tensor | None = None,
+):
+    """Fused conv + clip/norm returning `(q8_kv, q8_sc, k2_buf, k2_sc, v1_buf, v1_sc)` on GPU."""
+    T, C = k_raw.shape
+    HD = C // n_kv
+    dev = k_raw.device
+    if dyn is not None:
+        k_in, v_in, (st_k, pr_k), (st_v, pr_v) = dyn
+        dk = (k_in.float() @ pr_k.T).contiguous()
+        dv = (v_in.float() @ pr_v.T).contiguous()
+        wk, wv = st_k.reshape(C, 4), st_v.reshape(C, 4)
+    else:
+        dk = dv = k_raw
+        wk, wv = w_k, w_v
+    signs = default_rht_signs(HD, dev) if rht_signs is None else rht_signs.float().contiguous()
+    q8_kv = torch.empty((T, 2, n_kv, HD), dtype=torch.int8, device=dev)
+    q8_sc = torch.empty((T, 2, n_kv, HD // 32), dtype=torch.float16, device=dev)
+    k2_buf = torch.empty((n_kv, T, HD // 4), dtype=torch.uint8, device=dev)
+    k2_sc = torch.empty((n_kv, T), dtype=torch.float16, device=dev)
+    v1_buf = torch.empty((n_kv, T, HD // 8), dtype=torch.uint8, device=dev)
+    v1_sc = torch.empty((n_kv, T), dtype=torch.float16, device=dev)
+    if (not spec_verify) and T > 16:
+        y_tmp = torch.empty((T, 2, n_kv, HD), dtype=torch.float32, device=dev)
+        with torch.cuda.device(dev):
+            _kv_conv_only_kernel[(n_kv, 2)](
+                k_raw, v_raw, prev_k, prev_v, wk, wv, dk, dv, y_tmp,
+                T, C, thr, eps,
+                y_tmp.stride(0), y_tmp.stride(1), y_tmp.stride(2),
+                DYNAMIC=dyn is not None, HD=HD,
+            )
+            _quant_q8_k2v1_parallel_kernel[(T, n_kv, 2)](
+                y_tmp, signs,
+                q8_kv, q8_sc, k2_buf, k2_sc, v1_buf, v1_sc,
+                y_tmp.stride(0), y_tmp.stride(1), y_tmp.stride(2),
+                q8_kv.stride(0), q8_kv.stride(1), q8_kv.stride(2),
+                q8_sc.stride(0), q8_sc.stride(1), q8_sc.stride(2),
+                k2_buf.stride(0), k2_buf.stride(1), k2_sc.stride(0), k2_sc.stride(1),
+                v1_buf.stride(0), v1_buf.stride(1), v1_sc.stride(0), v1_sc.stride(1),
+                HD=HD, num_warps=2,
+            )
+        return q8_kv, q8_sc, k2_buf, k2_sc, v1_buf, v1_sc
+    hk = hist_k if (spec_verify and hist_k is not None) else prev_k
+    hv = hist_v if (spec_verify and hist_v is not None) else prev_v
+    has_tree = spec_verify and (tree_lag is not None)
+    tlag = tree_lag.contiguous() if has_tree else prev_k
+    with torch.cuda.device(dev):
+        _kv_conv_quant_k2v1_kernel[(n_kv, 2)](
+            k_raw.contiguous(), v_raw.contiguous(), prev_k, prev_v, hk, hv, wk, wv, dk, dv, signs,
+            q8_kv, q8_sc, k2_buf, k2_sc, v1_buf, v1_sc, tlag,
+            T, C, thr, eps,
+            q8_kv.stride(0), q8_kv.stride(1), q8_kv.stride(2),
+            q8_sc.stride(0), q8_sc.stride(1), q8_sc.stride(2),
+            k2_buf.stride(0), k2_buf.stride(1), k2_sc.stride(0), k2_sc.stride(1),
+            v1_buf.stride(0), v1_buf.stride(1), v1_sc.stride(0), v1_sc.stride(1),
+            DYNAMIC=dyn is not None, SPEC_VERIFY=spec_verify, HAS_TREE=has_tree, HD=HD,
+        )
+    return q8_kv, q8_sc, k2_buf, k2_sc, v1_buf, v1_sc

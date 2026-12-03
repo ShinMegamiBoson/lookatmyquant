@@ -118,6 +118,14 @@ def _serialize_mlx_snapshot(
                     tensors[f"kv_u8.{s}"] = mx.contiguous(cache.kv_u8[s][:, :, prev:cur, :])
                 if cache.kv_q4_sc[s] is not None:
                     tensors[f"kv_q4_sc.{s}"] = mx.contiguous(cache.kv_q4_sc[s][:, :, prev:cur, :])
+                if getattr(cache, "kv_q8_i8", None) is not None and cache.kv_q8_i8[s] is not None:
+                    tensors[f"kv_q8_i8.{s}"] = mx.contiguous(cache.kv_q8_i8[s][:, :, prev:cur, :])
+                if getattr(cache, "kv_q8_sc", None) is not None and cache.kv_q8_sc[s] is not None:
+                    tensors[f"kv_q8_sc.{s}"] = mx.contiguous(cache.kv_q8_sc[s][:, :, prev:cur, :])
+                if getattr(cache, "kv_disk_lru", None) is not None and cache.kv_disk_lru[s] is not None:
+                    si8, ssc = cache.kv_disk_lru[s].read_slab_mx(prev, cur - prev)
+                    tensors[f"kv_disk_q8_i8.{s}"] = mx.contiguous(si8)
+                    tensors[f"kv_disk_q8_sc.{s}"] = mx.contiguous(ssc)
                 for key_prefix, arr_list in (
                     ("kv_k_u8", getattr(cache, "kv_k_u8", None)),
                     ("kv_v_u8", getattr(cache, "kv_v_u8", None)),
@@ -221,6 +229,8 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
                 ("kv_f16", cache.kv_f16, 2),
                 ("kv_u8", cache.kv_u8, 2),
                 ("kv_q4_sc", cache.kv_q4_sc, 2),
+                ("kv_q8_i8", cache.kv_q8_i8, 2),
+                ("kv_q8_sc", cache.kv_q8_sc, 2),
                 ("kv_k_u8", cache.kv_k_u8, 1),
                 ("kv_v_u8", cache.kv_v_u8, 1),
                 ("kv_k_sc", cache.kv_k_sc, 1),
@@ -256,6 +266,21 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
                             for start, arr in parts:
                                 buf[:, start : start + arr.shape[1], :] = arr
                         target_list[s] = buf
+            if not is_sw and any(f"kv_disk_q8_i8.{s}" in t_step for t_step in loaded):
+                from .inkling.k2v1_disk import DiskQ8LRUSlot
+
+                dslot = DiskQ8LRUSlot(
+                    lru_slots=cache.lru_slots,
+                    n_sinks=4,
+                    recent_protect=cache.recent_exact,
+                    temp_dir=cache.disk_temp_dir,
+                )
+                for (m_step, _), t_step in zip(chain, loaded):
+                    di8 = t_step.get(f"kv_disk_q8_i8.{s}")
+                    dsc = t_step.get(f"kv_disk_q8_sc.{s}")
+                    if di8 is not None and dsc is not None:
+                        dslot.append_chunk(int(m_step["delta_starts"][s]), di8, dsc, commit=True)
+                cache.kv_disk_lru[s] = dslot
         if leaf_meta.get("kv_k_bits") is not None:
             cache.kv_k_bits = [int(x) for x in leaf_meta["kv_k_bits"]]
         else:

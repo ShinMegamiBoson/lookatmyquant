@@ -130,6 +130,11 @@ def _prefill(
     if n == 0:
         raise ValueError("prompt must contain at least one token")
     step = _prefill_step(n, prefill_chunk)
+    if prefill_chunk == PREFILL_CHUNK:
+        if getattr(cache, "has_disk_kv", False):
+            step = min(step, _PREFILL_DEFAULT_STEP)
+        elif getattr(cache, "global_kv_mode", "fp16") in ("k2v1", "q8", "lm2_1"):
+            step = min(step, _PREFILL_DEFAULT_STEP * 2)
     state_only = getattr(m, "forward_prefill_chunk", m.forward_argmax)
     start = 0
     while True:
@@ -181,6 +186,10 @@ class PromptCache:
         return len(self._entries)
 
     def clear(self) -> None:
+        for e in self._entries:
+            c = e.get("cache")
+            if c is not None and hasattr(c, "close"):
+                c.close()
         self._entries.clear()
         self._owner = None
 
@@ -197,13 +206,25 @@ class PromptCache:
         if self.max_entries <= 0 or len(tokens) < self.min_tokens:
             return
         n = len(tokens)
-        self._entries = [e for e in self._entries if not (len(e["tokens"]) <= n and tokens[: len(e["tokens"])] == e["tokens"])]
+        kept = []
+        for e in self._entries:
+            if len(e["tokens"]) <= n and tokens[: len(e["tokens"])] == e["tokens"]:
+                c = e.get("cache")
+                if c is not None and hasattr(c, "close"):
+                    c.close()
+            else:
+                kept.append(e)
+        self._entries = kept
         self._clock += 1
         self._entries.append(
             {"tokens": list(tokens), "cache": cache.clone(), "drafter": drafter.context_state() if drafter is not None else None,
              "used": self._clock}
         )
         self._entries.sort(key=lambda e: e["used"], reverse=True)
+        for e in self._entries[self.max_entries :]:
+            c = e.get("cache")
+            if c is not None and hasattr(c, "close"):
+                c.close()
         del self._entries[self.max_entries :]
 
     def prefill(
@@ -654,6 +675,7 @@ def stream_serial(
     step_ms: list[float] = []
     next_pending: mx.array | None = None
     reused = 0
+    cache = None
     try:
         t0 = time.perf_counter()
         if greedy:
@@ -687,7 +709,7 @@ def stream_serial(
                 mx.async_eval(pending_mx)
                 ts = time.perf_counter()
                 while emitted < max_tokens:
-                    if th_state is not None and th_state.in_check_zone():
+                    if getattr(cache, "has_disk_kv", False) or (th_state is not None and th_state.in_check_zone()):
                         nxt = int(pending_mx)
                         now = time.perf_counter()
                         step_ms.append((now - ts) * 1e3)
@@ -755,6 +777,8 @@ def stream_serial(
     finally:
         if next_pending is not None:
             mx.eval(next_pending)
+        if cache is not None and hasattr(cache, "close"):
+            cache.close()
         if stats_out is not None and t0 is not None and t1 is not None:
             t2 = time.perf_counter()
             decode_s = max(t2 - t1, 1e-9)
@@ -862,6 +886,7 @@ def stream_dspark(
     ngram_accepted = 0
     ngram_first_rejects = 0
     reused = 0
+    cache = None
     try:
         t0 = time.perf_counter()
         if stochastic:
@@ -1352,6 +1377,8 @@ def stream_dspark(
                     "peak_gb": round(mx.get_peak_memory() / 1e9, 3),
                 }
             )
+        if cache is not None and hasattr(cache, "close"):
+            cache.close()
         mx.set_wired_limit(old_wire)
 
 

@@ -753,6 +753,7 @@ class Engine:
             drafter=args.drafter,
             verify=not args.no_verify,
             codec=getattr(args, "codec", "full"),
+            global_kv=getattr(args, "global_kv", None),
         )
         self.tok = self.rt.tokenizer
         self.hf = getattr(self.tok, "_tokenizer", self.tok)
@@ -766,8 +767,11 @@ class Engine:
             self.ids[k] = i
         cache_dir = getattr(args, "prompt_cache_dir", None)
         req_max_batch = max(1, int(getattr(args, "max_batch", 32)))
-        if req_max_batch > 1 and cache_dir:
-            log("note: falling back to --max-batch 1 because --prompt-cache-dir is active")
+        kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
+        kv_single_only = kv_mode_active not in ("fp16", "fp8", "q4", "nested")
+        if req_max_batch > 1 and (cache_dir or kv_single_only):
+            why = f"--global-kv {kv_mode_active}" if kv_single_only else "--prompt-cache-dir"
+            log(f"note: falling back to --max-batch 1 because {why} is active")
             req_max_batch = 1
         if req_max_batch > 1 and self.m.cfg.use_fast_metal:
             self.prompt_cache = None
@@ -1722,6 +1726,11 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
     p.add_argument("--prefill-chunk", type=int, default=-1, help="tokens per prefill chunk (-1 automatic, 0 one pass)")
+    p.add_argument(
+        "--global-kv",
+        default=None,
+        help="Inkling global KV cache mode: fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1 (two-tier K2V1+Q8), k2v1_disk (Mac NVMe Q8 + 4K RAM LRU), or nested",
+    )
     p.add_argument("--max-batch", type=int, default=32,
                    help="max concurrent batched Inkling MLX requests (default 32; 1 = legacy single-stream)")
     p.add_argument("--prefill-step", type=int, default=512,

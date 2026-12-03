@@ -368,7 +368,7 @@ class TestInklingLMKV(unittest.TestCase):
         for bad_mode in ("fp4", "lm5", "bogus"):
             with self.assertRaises(ValueError):
                 Inkling2Config(global_kv_mode=bad_mode)
-        for bad_plan in ("5", "5:5,3", "5:4,1", "-1:4,3", "5:4,3,2"):
+        for bad_plan in ("5", "5:5,3", "5:1,4", "5:4,0", "-1:4,3", "5:4,3,2"):
             with self.assertRaises(ValueError):
                 parse_global_kv_plan(bad_plan)
 

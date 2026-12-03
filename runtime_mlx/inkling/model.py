@@ -66,6 +66,16 @@ from .fast_kernels import (
     sigmoid_top8_norm_fast,
     swiglu_rht_1152_fast,
 )
+from .k2v1_disk import DiskQ8LRUSlot
+from .k2v1_kernels import (
+    gqa_flash_sdpa_q8_slab,
+    gqa_k2v1_lru_sdpa_fast,
+    gqa_k2v1_twotier_sdpa_fast,
+    gqa_relpos_sdpa_q8,
+    k2_lookahead_prob_score_fast,
+    kv_q8_quantize,
+    merge_q8_prefill_slabs,
+)
 from .kernels import (
     HASH_MULT_U32,
     lm_dense_matmul,
@@ -99,7 +109,23 @@ FMT_PARAMS = {
 }
 
 
-GLOBAL_KV_MODES = ("fp16", "fp8", "q4", "lm4", "lm4_3", "lm4_2", "lm3", "lm3_2", "lm2", "nested")
+GLOBAL_KV_MODES = (
+    "fp16",
+    "fp8",
+    "q8",
+    "q8_0",
+    "q4",
+    "lm4",
+    "lm4_3",
+    "lm4_2",
+    "lm3",
+    "lm3_2",
+    "lm2",
+    "lm2_1",
+    "k2v1",
+    "k2v1_disk",
+    "nested",
+)
 _LM_MODE_BITS: dict[str, tuple[int, int]] = {
     "lm4": (4, 4),
     "lm4_3": (4, 3),
@@ -107,6 +133,7 @@ _LM_MODE_BITS: dict[str, tuple[int, int]] = {
     "lm3": (3, 3),
     "lm3_2": (3, 2),
     "lm2": (2, 2),
+    "lm2_1": (2, 1),
 }
 
 
@@ -121,8 +148,8 @@ def parse_global_kv_plan(spec: str | dict[int, tuple[int, int]] | None) -> dict[
             if not isinstance(raw_v, (tuple, list)) or len(raw_v) != 2:
                 raise ValueError(f"global_kv_plan entry {raw_k!r} must be (k_bits, v_bits), got {raw_v!r}")
             kb, vb = int(raw_v[0]), int(raw_v[1])
-            if kb not in (2, 3, 4) or vb not in (2, 3, 4):
-                raise ValueError(f"global_kv_plan bits must be in (2, 3, 4), got {(kb, vb)!r}")
+            if kb not in (2, 3, 4) or vb not in (1, 2, 3, 4):
+                raise ValueError(f"global_kv_plan bits must have k in (2, 3, 4) and v in (1, 2, 3, 4), got {(kb, vb)!r}")
             out[idx] = (kb, vb)
         return dict(sorted(out.items())) if out else None
     text = str(spec).strip()
@@ -145,8 +172,8 @@ def parse_global_kv_plan(spec: str | dict[int, tuple[int, int]] | None) -> dict[
             kb, vb = int(b_parts[0]), int(b_parts[1])
         else:
             raise ValueError(f"Invalid bit spec {bits_s!r} in LAMQ_GLOBAL_KV_PLAN")
-        if kb not in (2, 3, 4) or vb not in (2, 3, 4):
-            raise ValueError(f"LAMQ_GLOBAL_KV_PLAN bits must be in (2, 3, 4), got {(kb, vb)!r}")
+        if kb not in (2, 3, 4) or vb not in (1, 2, 3, 4):
+            raise ValueError(f"LAMQ_GLOBAL_KV_PLAN bits must have k in (2, 3, 4) and v in (1, 2, 3, 4), got {(kb, vb)!r}")
         out[idx] = (kb, vb)
     return dict(sorted(out.items())) if out else None
 
@@ -211,6 +238,8 @@ class Inkling2Config:
 
     def __post_init__(self):
         self.global_kv_mode = str(self.global_kv_mode).strip().lower()
+        if self.global_kv_mode == "q8_0":
+            self.global_kv_mode = "q8"
         if self.global_kv_mode not in GLOBAL_KV_MODES:
             raise ValueError(f"LAMQ_GLOBAL_KV must be one of {GLOBAL_KV_MODES}, got {self.global_kv_mode!r}")
         if self.global_kv_plan is not None:
@@ -389,10 +418,13 @@ class Inkling2Cache:
         # Generic fallback KV
         self.keys: list[mx.array | None] = [None] * n_slots
         self.values: list[mx.array | None] = [None] * n_slots
-        # Fast pre-allocated unified FP16 / FP8-E4M3 / H128-Q4 / RHT128-LM global KV
+        # Fast pre-allocated unified FP16 / FP8-E4M3 / Q8_0 / H128-Q4 / RHT128-LM / K2V1 Two-Tier global KV
         self.kv_f16: list[mx.array | None] = [None] * n_slots
         self.kv_u8: list[mx.array | None] = [None] * n_slots
         self.kv_q4_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_q8_i8: list[mx.array | None] = [None] * n_slots
+        self.kv_q8_sc: list[mx.array | None] = [None] * n_slots
+        self.kv_disk_lru: list[DiskQ8LRUSlot | None] = [None] * n_slots
         self.kv_k_u8: list[mx.array | None] = [None] * n_slots
         self.kv_v_u8: list[mx.array | None] = [None] * n_slots
         self.kv_k_sc: list[mx.array | None] = [None] * n_slots
@@ -403,6 +435,12 @@ class Inkling2Cache:
         self.kv_start: list[int] = [0] * n_slots
         self.kv_cap: list[int] = [0] * n_slots
         self.kv_is_sliding: list[bool] = [False] * n_slots
+        # Configurable K2V1 two-tier knobs (JetBrains defaults)
+        self.lru_slots: int = max(128, int(os.environ.get("LAMQ_KV_LRU_SLOTS", "4096")))
+        self.prefetch_topk: int = max(64, int(os.environ.get("LAMQ_KV_PREFETCH_TOPK", "1024")))
+        self.recent_exact: int = max(16, int(os.environ.get("LAMQ_KV_RECENT_EXACT", "64")))
+        self.prefill_slab: int = max(1024, int(os.environ.get("LAMQ_KV_PREFILL_SLAB", "32768")))
+        self.disk_temp_dir: str | None = os.environ.get("LAMQ_KV_DISK_DIR") or None
 
         self.conv_states: list[list[mx.array | None]] = [[None, None, None, None] for _ in range(n_slots)]
         self.seq_len: int = 0
@@ -434,6 +472,9 @@ class Inkling2Cache:
         new.kv_f16 = [cp(a) for a in self.kv_f16]
         new.kv_u8 = [cp(a) for a in self.kv_u8]
         new.kv_q4_sc = [cp(a) for a in self.kv_q4_sc]
+        new.kv_q8_i8 = [cp(a) for a in self.kv_q8_i8]
+        new.kv_q8_sc = [cp(a) for a in self.kv_q8_sc]
+        new.kv_disk_lru = [None if d is None else d.clone() for d in self.kv_disk_lru]
         new.kv_k_u8 = [cp(a) for a in self.kv_k_u8]
         new.kv_v_u8 = [cp(a) for a in self.kv_v_u8]
         new.kv_k_sc = [cp(a) for a in self.kv_k_sc]
@@ -492,6 +533,8 @@ class Inkling2Cache:
             if self._fast:
                 new_len = self._spec_base_kv_len[slot] + k_accept
                 self.kv_len[slot] = new_len
+                if self.kv_disk_lru[slot] is not None:
+                    self.kv_disk_lru[slot].rollback(new_len)
                 self._compact_sliding_slot(slot, new_len)
             else:
                 kv = self._spec_kv_full[slot]
@@ -537,7 +580,7 @@ class Inkling2Cache:
         for slot in range(len(self.keys)):
             if self._fast:
                 base = self._spec_base_kv_len[slot]
-                for buffers in (self.kv_f16, self.kv_u8, self.kv_q4_sc):
+                for buffers in (self.kv_f16, self.kv_u8, self.kv_q4_sc, self.kv_q8_i8, self.kv_q8_sc):
                     buffer = buffers[slot]
                     if buffer is not None:
                         gathered = buffer[:, :, base : base + block_len, :][:, :, idx_mx, :]
@@ -547,6 +590,8 @@ class Inkling2Cache:
                     if buffer is not None:
                         gathered = buffer[:, base : base + block_len, :][:, idx_mx, :]
                         buffer[:, base : base + k_accept, :] = gathered
+                if self.kv_disk_lru[slot] is not None:
+                    self.kv_disk_lru[slot].commit_tree(base, accepted_path, block_len)
                 new_len = base + k_accept
                 self.kv_len[slot] = new_len
                 self._compact_sliding_slot(slot, new_len)
@@ -608,14 +653,25 @@ class Inkling2Cache:
             self.kv_v_bits[slot],
         )
 
+    @staticmethod
+    def _grow_cap(cur_cap: int, need: int) -> int:
+        aligned = ((need + 255) // 256) * 256
+        if cur_cap <= 0:
+            return aligned
+        if cur_cap < 16384:
+            return max(aligned, cur_cap * 2)
+        return max(aligned, ((cur_cap + max(16384, cur_cap // 2) + 255) // 256) * 256)
+
     def kv_bytes(self) -> int:
-        """Exact allocated KV buffer bytes across all active slots (deduplicating aliased arrays)."""
+        """Exact allocated RAM KV buffer bytes across all active slots (deduplicating aliased arrays)."""
         seen: set[int] = set()
         total = 0
         for buffers in (
             self.kv_f16,
             self.kv_u8,
             self.kv_q4_sc,
+            self.kv_q8_i8,
+            self.kv_q8_sc,
             self.kv_k_u8,
             self.kv_v_u8,
             self.kv_k_sc,
@@ -627,7 +683,27 @@ class Inkling2Cache:
                 if buf is not None and id(buf) not in seen:
                     seen.add(id(buf))
                     total += int(buf.nbytes)
+        for d in self.kv_disk_lru:
+            if d is not None and id(d) not in seen:
+                seen.add(id(d))
+                total += d.ram_bytes()
         return total
+
+    def kv_disk_bytes(self) -> int:
+        """Total bytes stored in NVMe-backed Q8 temp files (`k2v1_disk` mode)."""
+        seen: set[int] = set()
+        total = 0
+        for d in self.kv_disk_lru:
+            if d is not None and id(d) not in seen:
+                seen.add(id(d))
+                total += d.disk_bytes()
+        return total
+
+    def close(self) -> None:
+        """Release any open NVMe temp files held by `k2v1_disk` slots."""
+        for d in self.kv_disk_lru:
+            if d is not None:
+                d.close()
 
     def update_kv_f16(
         self,
@@ -639,7 +715,7 @@ class Inkling2Cache:
         layer_idx: int | None = None,
         lm_bits: tuple[int, int] | None = None,
     ) -> tuple[mx.array | None, int, int, int, bool, mx.array | None]:
-        """Pre-allocated unified FP16 (sliding) or FP8 / H128-Q4 / RHT128-LM (global) KV append.
+        """Pre-allocated unified FP16 (sliding) or FP8 / Q8 / H128-Q4 / RHT128-LM / K2V1 Two-Tier (global) KV append.
 
         When `commit=False` (used by `shared_loop_kv` on early loop passes), writes the current
         step's `[cur : cur + T]` K/V transiently into `slot` without advancing `kv_len[slot]`,
@@ -668,7 +744,8 @@ class Inkling2Cache:
             ):
                 buffer = buffers[slot]
                 if buffer is None or need > buffer.shape[1] or buffer.shape[-1] != new.shape[-1]:
-                    capacity = ((need + 255) // 256) * 256
+                    cur_c = 0 if (buffer is None or buffer.shape[-1] != new.shape[-1]) else int(buffer.shape[1])
+                    capacity = self._grow_cap(cur_c, need)
                     larger = mx.zeros((new.shape[0], capacity, new.shape[-1]), dtype=new.dtype)
                     if buffer is not None and cur > 0 and buffer.shape[-1] == new.shape[-1]:
                         larger[:, :cur, :] = buffer[:, :cur, :]
@@ -681,6 +758,56 @@ class Inkling2Cache:
                 self.kv_len[slot] = need
             return None, need, self.kv_start[slot], self.kv_cap[slot], False, None
         mode = "fp16" if (is_sliding or not self._fast) else self.cfg.global_kv_mode
+        if mode in ("q8", "k2v1", "k2v1_disk"):
+            need = cur + T
+            q8_i8, q8_sc = kv_q8_quantize(kv_f16)
+            if mode in ("q8", "k2v1"):
+                for new, buffers in ((q8_i8, self.kv_q8_i8), (q8_sc, self.kv_q8_sc)):
+                    buffer = buffers[slot]
+                    if buffer is None or need > buffer.shape[2]:
+                        cur_c = 0 if buffer is None else int(buffer.shape[2])
+                        capacity = self._grow_cap(cur_c, need)
+                        larger = mx.zeros((*new.shape[:2], capacity, new.shape[-1]), dtype=new.dtype)
+                        if buffer is not None and cur > 0:
+                            larger[:, :, :cur, :] = buffer[:, :, :cur, :]
+                        buffer = buffers[slot] = larger
+                    buffer[:, :, cur:need, :] = new
+            else:  # k2v1_disk: persist exact Q8_0 to NVMe + update 4K RAM LRU
+                dslot = self.kv_disk_lru[slot]
+                if dslot is None:
+                    dslot = self.kv_disk_lru[slot] = DiskQ8LRUSlot(
+                        lru_slots=self.lru_slots,
+                        n_sinks=4,
+                        recent_protect=self.recent_exact,
+                        temp_dir=self.disk_temp_dir,
+                    )
+                dslot.append_chunk(cur, q8_i8, q8_sc, commit=commit)
+            if mode in ("k2v1", "k2v1_disk"):
+                k_u8, k_sc = kv_rht128_lm_quantize(kv_f16[0], 2)
+                v_u8, v_sc = kv_rht128_lm_quantize(kv_f16[1], 1)
+                for new, buffers in (
+                    (k_u8, self.kv_k_u8),
+                    (k_sc, self.kv_k_sc),
+                    (v_u8, self.kv_v_u8),
+                    (v_sc, self.kv_v_sc),
+                ):
+                    buffer = buffers[slot]
+                    if buffer is None or need > buffer.shape[1]:
+                        cur_c = 0 if buffer is None else int(buffer.shape[1])
+                        capacity = self._grow_cap(cur_c, need)
+                        larger = mx.zeros((new.shape[0], capacity, new.shape[-1]), dtype=new.dtype)
+                        if buffer is not None and cur > 0:
+                            larger[:, :cur, :] = buffer[:, :cur, :]
+                        buffer = buffers[slot] = larger
+                    buffer[:, cur:need, :] = new
+                self.kv_k_bits[slot] = 2
+                self.kv_v_bits[slot] = 1
+                self.kv_cap[slot] = self.kv_k_u8[slot].shape[1]
+            else:
+                self.kv_cap[slot] = self.kv_q8_i8[slot].shape[2]
+            if commit:
+                self.kv_len[slot] = need
+            return None, need, self.kv_start[slot], self.kv_cap[slot], False, None
         if mode in ("fp8", "q4"):
             if mode == "q4":
                 quantized, scales = kv_h128_q4_quantize(kv_f16)
@@ -693,7 +820,8 @@ class Inkling2Cache:
                     continue
                 buffer = buffers[slot]
                 if buffer is None or need > buffer.shape[2]:
-                    capacity = ((need + 255) // 256) * 256
+                    cur_c = 0 if buffer is None else int(buffer.shape[2])
+                    capacity = self._grow_cap(cur_c, need)
                     larger = mx.zeros((*new.shape[:2], capacity, new.shape[-1]), dtype=new.dtype)
                     if buffer is not None and cur > 0:
                         larger[:, :, :cur, :] = buffer[:, :, :cur, :]
@@ -718,7 +846,7 @@ class Inkling2Cache:
             cur = W
         need = cur + T
         if self.kv_f16[slot] is None or need > self.kv_cap[slot]:
-            new_cap = ((need + 255) // 256) * 256
+            new_cap = ((need + 255) // 256) * 256 if is_sliding else self._grow_cap(self.kv_cap[slot], need)
             KV_new = mx.zeros((2, 8, new_cap, 128), dtype=mx.float16)
             if self.kv_f16[slot] is not None and cur > 0:
                 KV_new[:, :, :cur, :] = self.kv_f16[slot][:, :, :cur, :]
@@ -780,6 +908,8 @@ class Inkling2Cache:
                 self.kv_f16,
                 self.kv_u8,
                 self.kv_q4_sc,
+                self.kv_q8_i8,
+                self.kv_q8_sc,
                 self.kv_k_u8,
                 self.kv_v_u8,
                 self.kv_k_sc,
@@ -1890,6 +2020,11 @@ class PackedDecoderLayer:
                 _lin_item("self_attn.o_proj.gate_proj"),
             ]
             self.qkv_stage = DenseStage(qkv_items, 2304, fast_luts)
+            self.q_only_stage = (
+                DenseStage([qkv_items[0]], 2304, fast_luts)
+                if (not self.is_sliding and cfg.global_kv_mode == "k2v1_disk")
+                else None
+            )
             self.qkv_out_rots = [it.get("signs_out") if it["out_rot"] else None for it in qkv_items]
             self.has_qkv_out_rot = any(r is not None for r in self.qkv_out_rots[:4])
             o_item = _lin_item("self_attn.o_proj.linear")
@@ -1974,6 +2109,46 @@ class PackedDecoderLayer:
                 st[p + "mlp.gate.e_score_correction_bias"],
                 cfg,
             )
+
+    def approx_q_fast(
+        self,
+        h: mx.array,
+        blocks_cat: mx.array | None,
+        n_blocks: int,
+        q_pos0: int,
+        messages: mx.array | None = None,
+    ) -> mx.array:
+        """Compute approximate global query `[24, 128]` from residual state `h` two layers ahead."""
+        cfg = self.cfg
+        h0 = h[:1]
+        b0 = blocks_cat[:, :1, :] if (blocks_cat is not None and n_blocks > 0) else blocks_cat
+        if self.attn_in_q is None:
+            q_h = h0
+        else:
+            q_h = block_attn_res_fused(self.attn_in_q[0:1], b0, n_blocks, h0)[0]
+        if messages is not None:
+            m0 = messages[0][:1]
+            fg_mg = _msg_1x_compiled(q_h, m0, self.qkv_dh3[0], self.qkv_dm3[0], self.qkv_fm3[0])
+            fg = mx.tanh(fg_mg[:, :2304].astype(mx.float32))
+            mg = mx.tanh(fg_mg[:, 2304:].astype(mx.float32))
+            q_h = (1.0 - fg) * q_h.astype(mx.float32) + mg * m0.astype(mx.float32)
+        q_in = rms_norm(q_h, self.q_in_ln, cfg.rms_norm_eps)
+        if self.q_only_stage is not None:
+            x_rot = rht_in_2304_fast(q_in, self.q_only_stage.signs_in, n_signs=1, T=1, split_qkv=False, out_dtype=mx.float16)
+            q_raw = self.q_only_stage.matmul_rotated_f16(x_rot, 1)
+        else:
+            x_rot = rht_in_2304_fast(q_in, self.qkv_stage.signs_in[0:1], n_signs=1, T=1, split_qkv=False, out_dtype=mx.float16)
+            q_raw = self.qkv_stage.matmul_rotated_f16(mx.broadcast_to(x_rot, (5, 1, 2304)), 1)[:, 0:3072]
+        if self.qkv_out_rots[0] is not None:
+            q_raw = rht_out_3072_fast(q_raw, self.qkv_out_rots[0]) if q_raw.shape[-1] == 3072 else rht_apply_out(q_raw, self.qkv_out_rots[0])
+        rel_zero = mx.zeros((1, 384), dtype=mx.float32)
+        q, _ = q_rel_clip_fused(
+            q_raw, self.q_scale, rel_zero, self.rel_scale,
+            q_pos0, 1, False,
+            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+            cfg.log_scaling_alpha, cfg.log_scaling_n_floor,
+        )
+        return q[0]
 
     def forward_fast(
         self,
@@ -2096,15 +2271,60 @@ class PackedDecoderLayer:
         KV_buf, kv_len, kv_start, kv_cap, kv_is_fp8, kv_q4_sc = cache.update_kv_f16(
             use_kv_slot, kv_f16, self.is_sliding, commit=kv_commit, layer_idx=self.layer_idx,
         )
-        kv_lm_spec = None if KV_buf is not None else cache.lm_spec(use_kv_slot)
+        eff_mode = "fp16" if self.is_sliding else cfg.global_kv_mode
+        if KV_buf is None and eff_mode == "k2v1" and cache.kv_q8_i8[use_kv_slot] is not None:
+            attn_out = gqa_k2v1_twotier_sdpa_fast(
+                q,
+                cache.kv_k_u8[use_kv_slot], cache.kv_k_sc[use_kv_slot],
+                cache.kv_v_u8[use_kv_slot], cache.kv_v_sc[use_kv_slot],
+                cache.kv_q8_i8[use_kv_slot], cache.kv_q8_sc[use_kv_slot],
+                rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+                recent_exact=cache.recent_exact,
+            )
+        elif KV_buf is None and eff_mode == "k2v1_disk" and cache.kv_disk_lru[use_kv_slot] is not None:
+            dslot = cache.kv_disk_lru[use_kv_slot]
+            if T > 8 and tree_depth is None:
+                slab_sz = cache.prefill_slab
+                slab_outs = []
+                for s0 in range(0, kv_len, slab_sz):
+                    slen = min(slab_sz, kv_len - s0)
+                    si8, ssc = dslot.read_slab_mx(s0, slen)
+                    slab_outs.append(
+                        gqa_flash_sdpa_q8_slab(
+                            q, si8, ssc, rel_st, self.rel_proj_t_f16, T, slen, s0, q_pos0, slen,
+                        )
+                    )
+                attn_out = merge_q8_prefill_slabs(slab_outs, q_in, self.sink_w_f16, T)
+            else:
+                lru_kv, lru_sc, lru_pos, pos_to_lru, n_lru = dslot.get_mlx_lru()
+                attn_out = gqa_k2v1_lru_sdpa_fast(
+                    q,
+                    cache.kv_k_u8[use_kv_slot], cache.kv_k_sc[use_kv_slot],
+                    cache.kv_v_u8[use_kv_slot], cache.kv_v_sc[use_kv_slot],
+                    lru_kv, lru_sc, lru_pos, n_lru, pos_to_lru,
+                    rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                    T, kv_len, kv_start, q_pos0, kv_cap, dslot.lru_slots,
+                    tree_depth=tree_depth, tree_mask=tree_mask,
+                )
+        elif KV_buf is None and eff_mode == "q8" and cache.kv_q8_i8[use_kv_slot] is not None:
+            attn_out = gqa_relpos_sdpa_q8(
+                q, cache.kv_q8_i8[use_kv_slot], cache.kv_q8_sc[use_kv_slot],
+                rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+            )
+        else:
+            kv_lm_spec = None if KV_buf is not None else cache.lm_spec(use_kv_slot)
 
-        # 4. Fused Sinks + GQA+RelPos Flash-Decoding / FlashAttention-2 SDPA (1 launch!)
-        attn_out = gqa_relpos_sinks_sdpa_fast(
-            q, KV_buf, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
-            T, kv_len, kv_start, q_pos0, kv_cap, self.is_sliding,
-            tree_depth=tree_depth, tree_mask=tree_mask,
-            kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc, kv_lm_spec=kv_lm_spec,
-        )
+            # 4. Fused Sinks + GQA+RelPos Flash-Decoding / FlashAttention-2 SDPA (1 launch!)
+            attn_out = gqa_relpos_sinks_sdpa_fast(
+                q, KV_buf, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                T, kv_len, kv_start, q_pos0, kv_cap, self.is_sliding,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+                kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc, kv_lm_spec=kv_lm_spec,
+            )
 
         # 5. Fused Gate*Attn + RHT-3072 -> O projection -> Post-Attn ShortConv4 (+ Residual)
         o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
@@ -2254,10 +2474,14 @@ class Inkling2LoopPackedMLX:
         *,
         codec: str = "full",
         tokenizer: Any | None = None,
+        global_kv_mode: str | None = None,
     ):
         self.packed_dir = Path(packed_dir)
         self.codec = resolve_codec(codec)
         self.cfg = Inkling2Config.from_json(self.packed_dir / "config.json")
+        if global_kv_mode is not None:
+            self.cfg.global_kv_mode = str(global_kv_mode).strip().lower()
+            self.cfg.__post_init__()
         self._fast = self.cfg.use_fast_metal
         self.luts = load_luts(self.packed_dir)
         self.fast_luts = build_fast_luts(self.luts) if self._fast else None
@@ -2365,9 +2589,27 @@ class Inkling2LoopPackedMLX:
         tap_set = set(tap_visits)
         captured: dict[int, mx.array] = {}
         visit = 0
+        disk_lookahead = (cfg.global_kv_mode == "k2v1_disk") and (T <= 8)
+
+        def _maybe_disk_prefetch(target_phys: int, target_kv_slot: int, h_in: mx.array, b_cat, n_b: int, target_msgs=None) -> None:
+            dslot = cache.kv_disk_lru[target_kv_slot]
+            kv_len_t = cache.kv_len[target_kv_slot]
+            if dslot is None or kv_len_t <= dslot.lru_slots or cache.kv_k_u8[target_kv_slot] is None:
+                return
+            q_ap = self.layers[target_phys].approx_q_fast(h_in, b_cat, n_b, q_pos0, messages=target_msgs)
+            probs = k2_lookahead_prob_score_fast(
+                q_ap, cache.kv_k_u8[target_kv_slot], cache.kv_k_sc[target_kv_slot],
+                kv_len_t, cache.kv_cap[target_kv_slot],
+            )
+            k_sel = min(cache.prefetch_topk, kv_len_t)
+            top_mx = mx.argpartition(-probs, k_sel - 1)[:k_sel] if k_sel < kv_len_t else mx.arange(kv_len_t, dtype=mx.uint32)
+            mx.eval(top_mx)
+            dslot.start_prefetch(np.asarray(top_mx, dtype=np.int32), cur_len=kv_len_t)
 
         # 1. Pre-loop layers (L0..5)
         for i in range(cfg.loop_start):
+            if disk_lookahead and i + 2 < cfg.loop_start and not self.layers[i + 2].is_sliding:
+                _maybe_disk_prefetch(i + 2, i + 2, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
@@ -2393,6 +2635,9 @@ class Inkling2LoopPackedMLX:
 
         # 2. Pass 0 over loop layers (L6..17)
         for i in range(cfg.loop_start, cfg.loop_end):
+            if disk_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                t_slot = (i + 2 + final_loop_offset) if share_loop_kv else (i + 2)
+                _maybe_disk_prefetch(i + 2, t_slot, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
@@ -2427,6 +2672,10 @@ class Inkling2LoopPackedMLX:
             cache_offset = cfg.num_hidden_layers + (loop_idx - 1) * num_loop - cfg.loop_start
             is_last_pass = loop_idx == (cfg.loop_passes - 1)
             for loop_layer_idx, i in enumerate(range(cfg.loop_start, cfg.loop_end)):
+                if disk_lookahead and i + 2 < cfg.loop_end and not self.layers[i + 2].is_sliding:
+                    t_slot = (i + 2 + final_loop_offset) if (share_loop_kv and not is_last_pass) else (i + 2 + cache_offset)
+                    t_msgs = block_attn_res_fused(self.message_in_q[loop_layer_idx + 2], prev_blocks, prev_n, prev_h)
+                    _maybe_disk_prefetch(i + 2, t_slot, h, blocks_cat, n_blocks, target_msgs=t_msgs)
                 if visit in tap_set:
                     captured[visit] = h
                 L = self.layers[i]
@@ -2450,6 +2699,8 @@ class Inkling2LoopPackedMLX:
 
         # 4. Post-loop layers (L18..23)
         for i in range(cfg.loop_end, cfg.num_hidden_layers):
+            if disk_lookahead and i + 2 < cfg.num_hidden_layers and not self.layers[i + 2].is_sliding:
+                _maybe_disk_prefetch(i + 2, i + 2, h, blocks_cat, n_blocks)
             if visit in tap_set:
                 captured[visit] = h
             L = self.layers[i]
@@ -2655,6 +2906,7 @@ def load_inkling(
     steering_override: str | Path | None = None,
     *,
     codec: str = "full",
+    global_kv_mode: str | None = None,
 ):
     """Load packed Inkling-2-Mini as an `(mlx_lm-compatible model, tokenizer)` pair."""
     from mlx_lm.utils import load_tokenizer
@@ -2666,5 +2918,6 @@ def load_inkling(
         steering_override=steering_override,
         codec=codec,
         tokenizer=getattr(tok, "_tokenizer", tok),
+        global_kv_mode=global_kv_mode,
     )
     return Inkling2MLXModel(inner), tok

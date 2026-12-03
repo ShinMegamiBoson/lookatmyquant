@@ -58,6 +58,8 @@ def benchmark_result(args):
     }
     if getattr(args, "codec", "full") != "full":
         open_kw["codec"] = args.codec
+    if getattr(args, "global_kv", None) is not None:
+        open_kw["global_kv"] = args.global_kv
     with open_model(args.model, **open_kw) as (model, tokenizer):
         load_seconds = time.perf_counter() - started
         if args.tokens is not None:
@@ -160,6 +162,7 @@ def main(argv=None):
     bench.add_argument("--seed", type=int)
     bench.add_argument("--drafter")
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
+    bench.add_argument("--global-kv", default=None, help="global KV cache mode (e.g. fp16, q8_0, k2v1, lm4_3)")
     bench.add_argument("--draft-block-size", type=int, default=2)
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)

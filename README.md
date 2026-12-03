@@ -97,7 +97,10 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB \
 
 For English, code, math, and structured-data workloads on Inkling-2-Mini (MLX and CUDA), pass `--codec latin` (default `full`) across `lamq generate`, `lamq chat`, `lamq serve`, and `Runtime.load(..., codec="latin")` to slice out `81,562` non-Latin output-head rows (`-40.8%`, leaving `118,496` Latin/ASCII/math/symbol/special rows bit-exact with zero retraining) for `48–79 MB` less memory and `+3–4%` faster decoding.
 
-Inkling prefill runs in one pass when the prompt fits the estimated MLX memory budget and chunks automatically under pressure. To shrink global attention cache memory on long prompts, set `LAMQ_GLOBAL_KV=fp8` or `LAMQ_GLOBAL_KV=q4` (default `fp16`; sliding-window attention stays FP16; either option can change generated tokens).
+Inkling prefill runs in one pass when the prompt fits the estimated MLX memory budget and chunks automatically under pressure. For long contexts (64K–500K tokens), pass `--global-kv` (or set `LAMQ_GLOBAL_KV`) across `lamq generate`, `lamq chat`, `lamq serve`, and `Runtime.load(..., global_kv=...)` (default `fp16`; sliding-window attention always stays FP16):
+- `--global-kv k2v1` (recommended on 32 GB+ Macs): keeps both exact 8-bit (`Q8_0`) and compressed 2-bit key / 1-bit value (`K2V1`) global caches in unified memory; exact `Q8_0` prefill plus a single-pass interleaved `K2V1` Metal scan with exact `Q8_0` refinement on the top 512 peaks per head (`2.11×` faster than `fp16` at 500K on M5 Max — `29.4` vs `13.9 tok/s` on 12.8 GB, `100%` top-1 agreement and exact needle recall).
+- `--global-kv k2v1_disk` (recommended on 16–24 GB Macs at 128K–500K): spills exact `Q8_0` global KV to an unlinked temporary NVMe file (`8.1 GiB` disk at 500K), keeping only `K2V1` + a 4,096-slot `Q8_0` RAM cache (`1.82 GiB` KV RAM at 500K, `-88%` vs `fp16`), with 2-layer-ahead async NVMe prefetch — fits `5.4 GB` + 500K in `6.9 GiB` active RAM (`12.8 GB` + 500K in `13.8 GiB`).
+- Also supports `q8` (`q8_0`), `fp8`, `q4`, `lm4`, `lm4_3`, `lm4_2`, `lm3`, `lm3_2`, `lm2`, and `lm2_1`.
 
 **Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `turbo4-packed-1`, and `lamq.json` exports):
 
@@ -148,7 +151,7 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cud
     --stats
 ```
 
-For Inkling-2-Mini, Triton handles ordinary generation and `NVFP4` experts while the native CUDA engine adds DSpark speculative decoding on trellis packs; set `LAMQ_CUDA_GLOBAL_KV=q8_0` or `q4_0` to compress global KV caches, and `LAMQ_CUDA_KV_VRAM_CELLS` to spill older cache cells to pinned host memory. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
+For Inkling-2-Mini, Triton handles ordinary generation, `NVFP4` experts, and compressed/offloaded global KV caches; the native CUDA engine adds DSpark speculative decoding on trellis packs. Pass `--global-kv k2v1` (or `LAMQ_CUDA_GLOBAL_KV=k2v1`) for two-tier long-context serving up to 500K tokens on 16 GB GPUs: keeps compressed `K2V1` (`~1.55 GiB` at 500K) and a 4,096-slot `Q8_0` LRU cache (`68 MiB`, 4 pinned sinks) in VRAM, stores full exact `Q8_0` (`8.1 GiB` at 500K) in pinned host RAM, streams exact `Q8_0` slabs overlapped with compute during prefill (temporarily offloading `K2V1` when VRAM is tight), and prefetches misses two layers ahead on a dedicated copy stream. Also supports `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, `lm2_1`, and `LAMQ_CUDA_KV_VRAM_CELLS`. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
 
 ### iOS and macOS Swift (`runtime_swift`)
 

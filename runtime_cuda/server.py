@@ -26,6 +26,8 @@ class Engine:
             }
             if getattr(args, "codec", "full") != "full":
                 open_kw["codec"] = args.codec
+            if getattr(args, "global_kv", None) is not None:
+                open_kw["global_kv"] = args.global_kv
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **open_kw))
             if not 1 <= args.context <= self.model.context_limit:
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")

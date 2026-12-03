@@ -56,6 +56,15 @@ def _add_runtime_args(
         "--prefill-chunk", type=int, default=None if allow_cuda else -1,
         help="Inkling prompt tokens per prefill chunk (-1 automatic, 0 one pass)",
     )
+    parser.add_argument(
+        "--global-kv",
+        default=None,
+        help=(
+            "Inkling global-attention KV cache mode: fp16 (default), q8, fp8, q4, lm4, lm4_3, lm2_1, "
+            "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
+            "or k2v1_disk (Mac NVMe-offloaded Q8 + 4K RAM LRU for 16-24 GB Macs)"
+        ),
+    )
     parser.add_argument("--system", default=None, help="optional system message")
     parser.add_argument(
         "--thinking",
@@ -109,6 +118,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         drafter_int8=not args.dense_drafter,
         full_vocab=args.full_vocab,
         codec=getattr(args, "codec", "full"),
+        global_kv=getattr(args, "global_kv", None),
     )
 
 
@@ -165,7 +175,7 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
 
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
-    open_kw: dict[str, Any] = {
+    open_kw: dict = {
         "device": args.device,
         "engine": args.engine or "auto",
         "revision": args.revision,
@@ -173,6 +183,8 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
     }
     if getattr(args, "codec", "full") != "full":
         open_kw["codec"] = args.codec
+    if getattr(args, "global_kv", None) is not None:
+        open_kw["global_kv"] = args.global_kv
     with open_model(args.model, **open_kw) as (model, tokenizer):
         if args.raw:
             ids = tokenizer.encode(prompt, add_special_tokens=False)

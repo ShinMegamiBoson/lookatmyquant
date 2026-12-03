@@ -25,6 +25,10 @@ class GreedyDecodeGraph:
         self.tok = torch.zeros(1, dtype=torch.long, device=dev)
         self.out = torch.zeros(max_steps + 1, dtype=torch.long, device=dev)
         self.step = torch.zeros(1, dtype=torch.long, device=dev)
+        if cache.uses_two_tier_kv:
+            # Two-tier K2V1 uses dynamic host LRU + async copy_stream prefetch, so run eagerly.
+            self.graph: torch.cuda.CUDAGraph | None = None
+            return
         # warm up on a scratch cache: Triton compiles, rotation factors and block tables get created outside capture
         scratch = model.make_cache(
             cache.capacity,
@@ -48,7 +52,13 @@ class GreedyDecodeGraph:
                 self.step.add_(1)
 
     def replay(self):
-        self.graph.replay()
+        if self.graph is not None:
+            self.graph.replay()
+            return
+        nxt = self.model.argmax(self.model.decode_step(self.tok, self.cache), self.cols)
+        self.tok.copy_(nxt)
+        self.out.index_copy_(0, self.step, nxt)
+        self.step.add_(1)
 
 
 def stream_serial(
@@ -90,13 +100,15 @@ def stream_serial(
             cache.restore_from_snapshot(snap)
             reused = len(saved_toks)
         if reused < len(ids) - 1:
-            model.prefill(ids[reused : len(ids) - 1], cache)
+            p_chunk = 2048 if cache.uses_two_tier_kv else 1024
+            model.prefill(ids[reused : len(ids) - 1], cache, chunk=p_chunk)
             prompt_cache.store(ids[: len(ids) - 1], cache.snapshot_cpu(), model_key=mkey)
-            logits = model.prefill(ids[len(ids) - 1 :], cache)
+            logits = model.prefill(ids[len(ids) - 1 :], cache, chunk=p_chunk)
         else:
             logits = model.prefill(ids[reused:], cache)
     else:
-        logits = model.prefill(ids, cache)
+        p_chunk = 2048 if cache.uses_two_tier_kv else 1024
+        logits = model.prefill(ids, cache, chunk=p_chunk)
     if blocked:
         logits[-1, sorted(blocked)] = float("-inf")
     first = int(logits[-1].argmax())

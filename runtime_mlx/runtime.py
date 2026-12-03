@@ -177,6 +177,7 @@ def load(
     fuse: bool | None = None,
     fastpath: bool = True,
     codec: str = "full",
+    global_kv: str | None = None,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
@@ -189,7 +190,7 @@ def load(
     if fmt == "inkling2-packed":
         from .inkling import load_inkling
 
-        return load_inkling(directory, codec=codec)
+        return load_inkling(directory, codec=codec, global_kv_mode=global_kv)
 
     if fmt == "turbo4-packed-1":
         from .turbo4 import load_turbo4
@@ -356,6 +357,7 @@ class Runtime:
         select: bool = False,
         full_vocab: bool = False,
         codec: str = "full",
+        global_kv: str | None = None,
     ) -> Runtime:
         """Load a quantized model and, optionally, a paired DSpine drafter."""
         model_path = resolve_path(model)
@@ -381,6 +383,7 @@ class Runtime:
                 fuse=fuse,
                 fastpath=fastpath,
                 codec=codec,
+                global_kv=global_kv,
             )
             return cls(m, tok, model_path=model_path, format_name=fmt)
 
@@ -388,7 +391,7 @@ class Runtime:
             from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
 
             drafter_path = resolve_path(drafter)
-            m, tok = load_inkling(model_path, codec=codec)
+            m, tok = load_inkling(model_path, codec=codec, global_kv_mode=global_kv)
             w_path, cfg_path = resolve_drafter_files(
                 drafter_path, fallback_config=model_path / "config.json"
             )

@@ -4435,6 +4435,10 @@ def _build_lm_kv_header() -> str:
         parts.append(f"constant float LM{bits}_MID[{(1 << bits) - 1}] = {{{md_s}}};")
     parts.append(
         """
+inline uint lm_quant_b1(float val) {
+    return uint(val >= 0.0f);
+}
+
 inline uint lm_quant_b2(float val) {
     return uint(val >= LM2_MID[0]) + uint(val >= LM2_MID[1]) + uint(val >= LM2_MID[2]);
 }
@@ -4451,6 +4455,13 @@ inline uint lm_quant_b4(float val) {
     #pragma unroll
     for (uint i = 0u; i < 15u; i++) c += uint(val >= LM4_MID[i]);
     return c;
+}
+
+inline float4 lm_deq4_f32_b1(const device uchar* row, uint lane, half sc) {
+    const uchar p = row[lane >> 1];
+    const uint b4 = (p >> ((lane & 1u) * 4u)) & 0xFu;
+    const float sf = float(sc);
+    return float4((b4 & 1u) ? sf : -sf, (b4 & 2u) ? sf : -sf, (b4 & 4u) ? sf : -sf, (b4 & 8u) ? sf : -sf);
 }
 
 inline float4 lm_deq4_f32_b2(const device uchar* row, uint lane, half sc) {
@@ -4472,6 +4483,7 @@ inline float4 lm_deq4_f32_b4(const device uchar* row, uint lane, half sc) {
     return float4(LM4_LUT[p.x & 0xFu], LM4_LUT[p.x >> 4], LM4_LUT[p.y & 0xFu], LM4_LUT[p.y >> 4]) * sf;
 }
 
+inline half4 lm_deq4_b1(const device uchar* row, uint lane, half sc) { return half4(lm_deq4_f32_b1(row, lane, sc)); }
 inline half4 lm_deq4_b2(const device uchar* row, uint lane, half sc) { return half4(lm_deq4_f32_b2(row, lane, sc)); }
 inline half4 lm_deq4_b3(const device uchar* row, uint lane, half sc) { return half4(lm_deq4_f32_b3(row, lane, sc)); }
 inline half4 lm_deq4_b4(const device uchar* row, uint lane, half sc) { return half4(lm_deq4_f32_b4(row, lane, sc)); }
@@ -4531,12 +4543,14 @@ def irht128_rows_f32(x: mx.array) -> mx.array:
     )[0]
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _make_kv_rht128_lm_quantize_kernel(bits: int):
-    assert bits in (2, 3, 4)
+    assert bits in (1, 2, 3, 4)
     if bits == 4:
+        sc_src = "const half sc = half(max(metal::precise::sqrt(simd_sum(dot(hv, hv)) * (1.0f / 128.0f)), 1e-6f));"
         pack_src = "*((device uchar2*)(q_out + (ulong)row * 64u) + lane) = uchar2(uchar(c0 | (c1 << 4)), uchar(c2 | (c3 << 4)));"
     elif bits == 3:
+        sc_src = "const half sc = half(max(metal::precise::sqrt(simd_sum(dot(hv, hv)) * (1.0f / 128.0f)), 1e-6f));"
         pack_src = """
     const uint p12 = c0 | (c1 << 3) | (c2 << 6) | (c3 << 9);
     const uint p_next = simd_shuffle_down(p12, 1u);
@@ -4549,14 +4563,24 @@ def _make_kv_rht128_lm_quantize_kernel(bits: int):
         else u16[2] = ushort((p12 >> 8) | ((p_next & 0xFFFu) << 4));
     }
 """
-    else:
+    elif bits == 2:
+        sc_src = "const half sc = half(max(metal::precise::sqrt(simd_sum(dot(hv, hv)) * (1.0f / 128.0f)), 1e-6f));"
         pack_src = "q_out[(ulong)row * 32u + lane] = uchar(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));"
+    else:
+        sc_src = "const half sc = half(max(simd_sum(fabs(hv.x) + fabs(hv.y) + fabs(hv.z) + fabs(hv.w)) * (1.0f / 128.0f), 1e-6f));"
+        pack_src = """
+    const uint b4 = c0 | (c1 << 1) | (c2 << 2) | (c3 << 3);
+    const uint b_next = simd_shuffle_down(b4, 1u);
+    if ((lane & 1u) == 0u) {
+        q_out[(ulong)row * 16u + (lane >> 1)] = uchar(b4 | (b_next << 4));
+    }
+"""
     src = f"""
     const uint row = threadgroup_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
     const float4 v = float4(*((const device half4*)(x + (ulong)row * 128u) + lane));
     const float4 hv = rht128_vec(v, lane);
-    const half sc = half(max(metal::precise::sqrt(simd_sum(dot(hv, hv)) * (1.0f / 128.0f)), 1e-6f));
+    {sc_src}
     if (lane == 0u) sc_out[row] = sc;
     const float4 z = hv / float(sc);
     const uint c0 = lm_quant_b{bits}(z.x);
@@ -4574,9 +4598,9 @@ def _make_kv_rht128_lm_quantize_kernel(bits: int):
     )
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _make_kv_rht128_lm_dequantize_kernel(bits: int):
-    assert bits in (2, 3, 4)
+    assert bits in (1, 2, 3, 4)
     row_bytes = 16 * bits
     src = f"""
     const uint row = threadgroup_position_in_grid.y;
@@ -4595,8 +4619,8 @@ def _make_kv_rht128_lm_dequantize_kernel(bits: int):
 
 
 def kv_rht128_lm_quantize(x_f16: mx.array, bits: int) -> tuple[mx.array, mx.array]:
-    if bits not in (2, 3, 4):
-        raise ValueError(f"LM KV bits must be 2, 3, or 4, got {bits!r}")
+    if bits not in (1, 2, 3, 4):
+        raise ValueError(f"LM KV bits must be 1, 2, 3, or 4, got {bits!r}")
     xc = mx.contiguous(x_f16.astype(mx.float16))
     assert xc.shape[-1] == 128
     prefix = xc.shape[:-1]
@@ -4614,8 +4638,8 @@ def kv_rht128_lm_quantize(x_f16: mx.array, bits: int) -> tuple[mx.array, mx.arra
 
 
 def kv_rht128_lm_dequantize(codes: mx.array, scales: mx.array, bits: int) -> mx.array:
-    if bits not in (2, 3, 4):
-        raise ValueError(f"LM KV bits must be 2, 3, or 4, got {bits!r}")
+    if bits not in (1, 2, 3, 4):
+        raise ValueError(f"LM KV bits must be 1, 2, 3, or 4, got {bits!r}")
     row_bytes = 16 * bits
     cc = mx.contiguous(codes.astype(mx.uint8))
     sc = mx.contiguous(scales.astype(mx.float16))
@@ -5115,10 +5139,10 @@ def _make_gqa_relpos_flash_sdpa_kernel(kv_fp8: bool = False, kv_q4: bool = False
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=24)
 def _make_gqa_relpos_flash_sdpa_lm_kernel(k_bits: int, v_bits: int):
     """FlashAttention-2 prefill kernel for asymmetric RHT-128 Lloyd-Max K/V buffers."""
-    assert k_bits in (2, 3, 4) and v_bits in (2, 3, 4)
+    assert k_bits in (1, 2, 3, 4) and v_bits in (1, 2, 3, 4)
     k_bytes = 16 * k_bits
     v_bytes = 16 * v_bits
     kv_decls = (
@@ -5575,7 +5599,7 @@ def _make_gqa_fused_sdpa_kernel(tree_mode: bool = False, kv_mode: str = "fp16", 
     )
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=160)
 def _make_gqa_fused_sdpa_lm_kernel(
     k_bits: int,
     v_bits: int,
@@ -5584,7 +5608,7 @@ def _make_gqa_fused_sdpa_lm_kernel(
     split_k: bool = False,
 ):
     """GQA+T fused Flash-Decoding kernel for asymmetric RHT-128 Lloyd-Max K/V buffers."""
-    assert k_bits in (2, 3, 4) and v_bits in (2, 3, 4)
+    assert k_bits in (1, 2, 3, 4) and v_bits in (1, 2, 3, 4)
     in_names = ["q", "K_buf", "K_sc", "V_buf", "V_sc", "rel_st", "rel_proj_t"]
     if not split_k:
         in_names.extend(["q_in", "sink_w"])

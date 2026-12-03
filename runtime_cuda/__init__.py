@@ -31,7 +31,7 @@ class LoadedModel:
             return int(self.target.max_seq)
         config = json.loads((self.path / "config.json").read_text())
         text = config.get("text_config", config)
-        return int(text.get("max_position_embeddings", 32768))
+        return int(text.get("max_position_embeddings") or text.get("model_max_length") or 32768)
 
 
 def _ordinal(device):
@@ -44,13 +44,16 @@ def _ordinal(device):
 
 
 @contextmanager
-def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full"):
+def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full", global_kv=None):
     """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
+    import os
+
     if engine not in ("auto", "native", "triton"):
         raise ValueError(f"Unknown CUDA engine {engine!r}")
     from runtime_mlx.inkling_codec import resolve_codec
 
     eff_codec = resolve_codec(codec)
+    eff_kv = (global_kv or os.environ.get("LAMQ_CUDA_GLOBAL_KV") or os.environ.get("LAMQ_GLOBAL_KV") or "fp16").strip().lower()
     ordinal = _ordinal(device)
     path = resolve_path(path_or_repo, revision=revision)
     from transformers import AutoTokenizer
@@ -78,46 +81,58 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     from .inkling.schema import validate_packed_dir
 
     formats = validate_packed_dir(path, deep=False)
-    needs_triton = "experts:nvfp4" in formats
+    needs_triton = ("experts:nvfp4" in formats) or (eff_kv != "fp16")
     if engine == "auto":
         engine = "native" if drafter is not None and not needs_triton else "triton"
-    if engine == "native" and needs_triton:
+    if engine == "native" and "experts:nvfp4" in formats:
         raise ValueError("NVFP4 packs require the Triton CUDA engine")
+    if engine == "native" and eff_kv != "fp16":
+        raise ValueError(f"--global-kv {eff_kv} requires the Triton CUDA engine (--engine triton)")
     if engine == "triton" and drafter is not None:
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    if engine == "native":
-        if eff_codec != "full":
-            raise ValueError("--codec latin requires the Triton CUDA engine")
-        from .inkling_cuda.device_model import DeviceModel
-        from .inkling_cuda.driver import Cuda
+    prev_cuda_kv = os.environ.get("LAMQ_CUDA_GLOBAL_KV")
+    if global_kv is not None:
+        os.environ["LAMQ_CUDA_GLOBAL_KV"] = eff_kv
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        if engine == "native":
+            if eff_codec != "full":
+                raise ValueError("--codec latin requires the Triton CUDA engine")
+            from .inkling_cuda.device_model import DeviceModel
+            from .inkling_cuda.driver import Cuda
 
-        with Cuda(ordinal) as cuda:
-            model = DeviceModel(path, cuda)
+            with Cuda(ordinal) as cuda:
+                model = DeviceModel(path, cuda)
+                try:
+                    loaded = LoadedModel(model, path, path_or_repo, engine, ordinal)
+                    yield loaded, tokenizer
+                finally:
+                    loaded.target = None
+                    model.close()
+        else:
+            import torch
+
+            from .inkling.model import Inkling2LoopPacked
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+            loaded = LoadedModel(
+                Inkling2LoopPacked(path, f"cuda:{ordinal}", codec=eff_codec, tokenizer=tokenizer),
+                path,
+                path_or_repo,
+                engine,
+                ordinal,
+            )
             try:
-                loaded = LoadedModel(model, path, path_or_repo, engine, ordinal)
                 yield loaded, tokenizer
             finally:
                 loaded.target = None
-                model.close()
-    else:
-        import torch
-
-        from .inkling.model import Inkling2LoopPacked
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
-        loaded = LoadedModel(
-            Inkling2LoopPacked(path, f"cuda:{ordinal}", codec=eff_codec, tokenizer=tokenizer),
-            path,
-            path_or_repo,
-            engine,
-            ordinal,
-        )
-        try:
-            yield loaded, tokenizer
-        finally:
-            loaded.target = None
+    finally:
+        if global_kv is not None:
+            if prev_cuda_kv is None:
+                os.environ.pop("LAMQ_CUDA_GLOBAL_KV", None)
+            else:
+                os.environ["LAMQ_CUDA_GLOBAL_KV"] = prev_cuda_kv
 
 
 def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
@@ -206,6 +221,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
     generator.seed() if seed is None else generator.manual_seed(seed)
     draws = torch.rand(limit, generator=generator, device=target.device)
     cache = target.make_cache(len(ids) + limit - 1)
+    pf_chunk = 2048 if cache.uses_two_tier_kv else 1024
     reused = 0
     if prompt_cache is not None and len(ids) > 1:
         mkey = f"{target.packed_dir.resolve()}|kv={cache.global_kv_mode}"
@@ -215,13 +231,13 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
             cache.restore_from_snapshot(snap)
             reused = len(saved_toks)
         if reused < len(ids) - 1:
-            target.prefill(ids[reused : len(ids) - 1], cache)
+            target.prefill(ids[reused : len(ids) - 1], cache, chunk=pf_chunk)
             prompt_cache.store(ids[: len(ids) - 1], cache.snapshot_cpu(), model_key=mkey)
-            logits = target.prefill(ids[len(ids) - 1 :], cache)
+            logits = target.prefill(ids[len(ids) - 1 :], cache, chunk=pf_chunk)
         else:
-            logits = target.prefill(ids[reused:], cache)
+            logits = target.prefill(ids[reused:], cache, chunk=pf_chunk)
     else:
-        logits = target.prefill(ids, cache)
+        logits = target.prefill(ids, cache, chunk=pf_chunk)
     stats["prompt_cached_tokens"] = reused
     for step in range(limit):
         token, = sample_logits(logits, draws[step:step + 1], temperature, blocked)
