@@ -21,6 +21,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..inkling_codec import DYNBEAM_TOPOLOGIES
 from .model import rms_norm
 
 
@@ -188,6 +189,13 @@ class DSparkDrafterMLX:
         self._inv_freq = mx.exp(-math.log(self.rope_theta) * mx.arange(0, half, dtype=mx.float32) / float(half))
 
         w = mx.load(str(mtp_path))
+        self.shortlist_ids: np.ndarray | None = None
+        if "shortlist_ids" in w:
+            self.shortlist_ids = np.array(w["shortlist_ids"], dtype=np.int32).reshape(-1)
+        else:
+            sib = Path(mtp_path).parent / "shortlist_freq_32k.npy"
+            if sib.exists():
+                self.shortlist_ids = np.asarray(np.load(sib), dtype=np.int32).reshape(-1)
         self.fuse_alpha = mx.softmax(w["fuse_weight"].astype(mx.float32), axis=-1)
         self.mask_embed = w["mask_embed"].astype(mx.bfloat16)
         self.final_norm = w["norm.weight"].astype(mx.float32)
@@ -622,10 +630,71 @@ class DSparkDrafterMLX:
         a4 = head_topk_fn(hp4, 1)[0, :1]
         return mx.concatenate([anc_mx, top2_d1[:1], top2_d2[:1], t3[:1], a4, top2_d2[1:2], t3[1:2], top2_d1[1:2]], axis=0)
 
+    def propose_dynbeam_gpu(
+        self,
+        anchor_tok: int | mx.array,
+        embed_fn,
+        head_topk_probs_fn,
+        *,
+        topology: str = "dyn8_bal",
+    ) -> tuple[mx.array, mx.array]:
+        """Zero-bubble GPU DynBeam (`6..16` nodes) proposal executing in ONE command buffer with zero mid-round syncs.
+
+        Supports any tree in `DYNBEAM_TOPOLOGIES` (`dyn6`, `dyn8_bal`, `dyn8_deep`, `dyn8_lin`, `dyn12`, `dyn16`)
+        or `TREE_TOPOLOGIES` with `depth <= block_size - 1`. Returns `(draft_ids: int32[T], step1_p1: float32[])`.
+        """
+        parents = DYNBEAM_TOPOLOGIES.get(topology) or TREE_TOPOLOGIES.get(topology)
+        if parents is None:
+            raise ValueError(f"Unknown DynBeam topology {topology!r}")
+        T = len(parents)
+        depths = [0] * T
+        children: list[list[int]] = [[] for _ in range(T)]
+        for i in range(1, T):
+            p = parents[i]
+            depths[i] = depths[p] + 1
+            children[p].append(i)
+        max_depth = max(depths)
+        if max_depth >= self.block_size:
+            raise ValueError(f"Topology {topology!r} depth {max_depth} >= block_size {self.block_size}")
+
+        anc_mx = (
+            anchor_tok.reshape(1).astype(mx.int32)
+            if isinstance(anchor_tok, mx.array)
+            else mx.array([int(anchor_tok)], dtype=mx.int32)
+        )
+        anc_emb = embed_fn(anc_mx)[0, 0, :]
+        h = self._run_3layers(anc_emb)
+
+        node_state: list[mx.array | None] = [None] * T
+        node_tok: list[mx.array | None] = [None] * T
+        node_state[0] = self._zero_state
+        node_tok[0] = anc_mx[0]
+        step1_p1 = mx.array(0.75, dtype=mx.float32)
+
+        for d in range(1, max_depth + 1):
+            p_nodes = [u for u in range(T) if depths[u] == d - 1 and children[u]]
+            if not p_nodes:
+                continue
+            st_in = mx.stack([node_state[u] for u in p_nodes], axis=0)
+            tok_in = mx.stack([node_tok[u] for u in p_nodes], axis=0)
+            new_st, hp = self._markov_step(st_in, tok_in, h[d])
+            m_max = max(len(children[u]) for u in p_nodes)
+            toks_bm, probs_bm = head_topk_probs_fn(hp, m_max)
+            if d == 1:
+                step1_p1 = probs_bm[0, 0]
+            for bi, u in enumerate(p_nodes):
+                st_u = new_st[bi]
+                for ci, ch in enumerate(children[u]):
+                    node_state[ch] = st_u
+                    node_tok[ch] = toks_bm[bi, ci]
+
+        draft_ids = mx.stack([node_tok[i] for i in range(T)], axis=0).astype(mx.int32)
+        return draft_ids, step1_p1
+
     def propose(self, anchor_tok: int, embed_fn, lm_head_fn) -> list[int]:
         """Propose a block of `block_size` tokens `[anchor_tok, d1, ..., d7]`."""
         if hasattr(lm_head_fn, "get_draft_head_argmax"):
-            head_argmax_fn = lm_head_fn.get_draft_head_argmax()
+            head_argmax_fn = lm_head_fn.get_draft_head_argmax(shortlist_ids=self.shortlist_ids)
         elif hasattr(lm_head_fn, "argmax"):
             head_argmax_fn = lambda h1: lm_head_fn.argmax(h1[None, None, :])[0, 0]
         else:

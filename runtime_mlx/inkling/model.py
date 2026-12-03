@@ -14,9 +14,11 @@ Matches Hugging Face PR #51050 `modeling_inkling2_loop.py` line-for-line:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +26,8 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
+
+from ..inkling_codec import build_latin_codec_mask, resolve_codec
 
 from .fast_kernels import (
     FMT_ID,
@@ -1255,32 +1259,77 @@ class PackedEmbed:
 
 
 class PackedLMHead:
-    """Executes unpadded `[200058, 2304]` lm_head in ONE fused DenseStage launch + lazy 32K MLX4 draft shortlist."""
+    """Executes unpadded `[200058, 2304]` (or Latin-filtered `[~118.5K, 2304]`) lm_head in ONE fused DenseStage launch + lazy 32K MLX4 draft shortlist."""
 
-    def __init__(self, packed_dir: Path, luts: dict[str, mx.array], fast_luts: dict[str, mx.array] | None, cap: float, hidden_size: int):
+    def __init__(
+        self,
+        packed_dir: Path,
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array] | None,
+        cap: float,
+        hidden_size: int,
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+    ):
         self.meta = json.loads((packed_dir / "head_meta.json").read_text())
         self.cap = cap
         self.hidden_size = int(hidden_size)
+        self.codec = resolve_codec(codec)
         self._fast = self.hidden_size == 2304 and fast_luts is not None
         npz = load_packed_arrays(packed_dir, "head_packed")
-        order = np.array(npz["order"], dtype=np.int32)
-        inv = np.empty_like(order)
-        inv[order] = np.arange(len(order), dtype=np.int32)
+        order_full = np.array(npz["order"], dtype=np.int32)
+        self.vocab_size = int(len(order_full))
+
+        keep_mask: np.ndarray | None = None
+        if self.codec == "latin":
+            tok = tokenizer
+            if tok is None:
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(str(packed_dir), local_files_only=True)
+            keep_mask = np.asarray(build_latin_codec_mask(tok, order_full.tolist()), dtype=np.bool_)
+            order = order_full[keep_mask]
+        else:
+            order = order_full
+
+        self.active_vocab_size = int(len(order))
         self.order_np = order
         self.order_mx = mx.array(order)
+        v2o = np.full(self.vocab_size, -1, dtype=np.int32)
+        v2o[order] = np.arange(len(order), dtype=np.int32)
+        self._vocab_to_ord_np = v2o
+        inv = np.where(v2o >= 0, v2o, self.active_vocab_size).astype(np.int32)
         self.inv_order = mx.array(inv)
-        self._draft_cache: dict[tuple[int, int], tuple[mx.array, mx.array, mx.array, mx.array, int]] = {}
+        self._draft_cache: dict[tuple, tuple[mx.array, mx.array, mx.array, mx.array, int]] = {}
 
         if self._fast:
             items = []
+            row_off = 0
             for bm in self.meta:
                 kb = bm["kb"]
                 opt = bm["opt"]
+                b_rows = int(bm["rows"])
+                raw_codes = npz[f"b{kb}_codes"]
+                raw_scales = npz[f"b{kb}_scales"]
+                if keep_mask is not None:
+                    km_b = keep_mask[row_off : row_off + b_rows]
+                    row_off += b_rows
+                    kept_rows = int(km_b.sum())
+                    if kept_rows == 0:
+                        continue
+                    codes_sel = np.ascontiguousarray(raw_codes.reshape(b_rows, -1)[km_b])
+                    scales_sel = np.ascontiguousarray(raw_scales.reshape(b_rows)[km_b])
+                else:
+                    row_off += b_rows
+                    kept_rows = b_rows
+                    codes_sel = raw_codes
+                    scales_sel = raw_scales
                 it: dict[str, Any] = {
                     "fmt": opt,
-                    "m": int(bm["rows"]),
-                    "codes": npz[f"b{kb}_codes"],
-                    "scales": npz[f"b{kb}_scales"],
+                    "m": kept_rows,
+                    "codes": codes_sel,
+                    "scales": scales_sel,
                     "signs_in": npz[f"b{kb}_signs_in"].astype(np.float32),
                 }
                 if opt.startswith("lm"):
@@ -1294,15 +1343,34 @@ class PackedLMHead:
         else:
             self.stage = None
             self.buckets: list[dict[str, Any]] = []
+            row_off = 0
             for bm in self.meta:
                 kb = bm["kb"]
                 opt = bm["opt"]
+                b_rows = int(bm["rows"])
+                raw_codes = npz[f"b{kb}_codes"]
+                raw_scales = npz[f"b{kb}_scales"]
+                if keep_mask is not None:
+                    km_b = keep_mask[row_off : row_off + b_rows]
+                    row_off += b_rows
+                    kept_rows = int(km_b.sum())
+                    if kept_rows == 0:
+                        continue
+                    codes_sel = np.ascontiguousarray(raw_codes.reshape(b_rows, -1)[km_b])
+                    if opt.startswith("lm"):
+                        codes_sel = codes_sel.reshape(-1)
+                    scales_sel = np.ascontiguousarray(raw_scales.reshape(b_rows)[km_b])
+                else:
+                    row_off += b_rows
+                    kept_rows = b_rows
+                    codes_sel = raw_codes
+                    scales_sel = raw_scales
                 b: dict[str, Any] = {
                     "opt": opt,
-                    "rows": int(bm["rows"]),
+                    "rows": kept_rows,
                     "k": int(bm["k"]),
-                    "codes": mx.array(npz[f"b{kb}_codes"]),
-                    "scales": mx.array(npz[f"b{kb}_scales"]),
+                    "codes": mx.array(codes_sel),
+                    "scales": mx.array(scales_sel),
                     "signs_in": mx.array(npz[f"b{kb}_signs_in"].astype(np.float32)),
                 }
                 if opt.startswith("lm"):
@@ -1313,6 +1381,7 @@ class PackedLMHead:
                     b["hash_mult"] = int(bm["hash_mult"])
                     b["lut"] = luts[opt]
                 self.buckets.append(b)
+            self.nb = len(self.buckets)
 
     def _ordered_logits(self, x2: mx.array) -> mx.array:
         T = int(x2.shape[0])
@@ -1335,14 +1404,23 @@ class PackedLMHead:
             parts.append(y)
         return mx.concatenate(parts, axis=-1)
 
+    def scatter_to_vocab(self, z_ordered: mx.array) -> mx.array:
+        """Scatter active-codec logits `[..., V_active]` back to full `[..., vocab_size]` with `-inf` on masked tokens."""
+        if self.active_vocab_size < self.vocab_size:
+            neg_inf = mx.full((*z_ordered.shape[:-1], 1), -float("inf"), dtype=z_ordered.dtype)
+            return mx.concatenate([z_ordered, neg_inf], axis=-1)[..., self.inv_order]
+        return z_ordered[..., self.inv_order]
+
     def __call__(self, h: mx.array) -> mx.array:
         B, T, H = h.shape
         ordered = self._ordered_logits(h.reshape(B * T, H))
+        if self.active_vocab_size < self.vocab_size:
+            return self.scatter_to_vocab(softcap(ordered, self.cap)).reshape(B, T, -1)
         logits = ordered[:, self.inv_order]
         return softcap(logits, self.cap).reshape(B, T, -1)
 
     def ordered_logits(self, h: mx.array) -> mx.array:
-        """Raw pre-softcap logits `[B, T, V]` in bucket-ordered layout (`col o <-> order_mx[o]`), skipping 200K `inv_order` gather."""
+        """Raw pre-softcap logits `[B, T, V_active]` in bucket-ordered layout (`col o <-> order_mx[o]`), skipping 200K `inv_order` gather."""
         B, T, H = h.shape
         return self._ordered_logits(h.reshape(B * T, H)).reshape(B, T, -1)
 
@@ -1353,42 +1431,90 @@ class PackedLMHead:
         best_ord = mx.argmax(ordered, axis=-1)
         return self.order_mx[best_ord].reshape(B, T)
 
-    def _ensure_draft_head(self, max_buckets: int = 5, bits: int = 4):
-        key = (max_buckets, bits)
+    def _shortlist_key(self, max_buckets: int, bits: int, shortlist_ids: np.ndarray | Sequence[int] | None) -> tuple:
+        if shortlist_ids is None:
+            return ("buckets", int(max_buckets), int(bits))
+        arr = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=8).hexdigest()
+        return ("custom", digest, int(arr.size), int(bits))
+
+    def _ensure_draft_head(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        key = self._shortlist_key(max_buckets, bits, shortlist_ids)
         if key not in self._draft_cache:
-            nb = min(max_buckets, self.nb)
-            W_full = self.stage.dequant_f16()
-            wqs, scs, bis = [], [], []
-            total_rows = 0
-            for bi in range(nb):
-                lo, hi = self.stage.slices[bi]
-                rows_b = hi - lo
-                total_rows += rows_b
-                Q_b = W_full[lo:hi].astype(mx.float32)  # [rows_b, 2304]
-                W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
-                wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
-                mx.eval(wq, sc, bi_q)
-                wqs.append(wq)
-                scs.append(sc)
-                bis.append(bi_q)
-            del W_full
-            wq_all = mx.concatenate(wqs, axis=0)
-            sc_all = mx.concatenate(scs, axis=0)
-            bi_all = mx.concatenate(bis, axis=0)
-            order_sub = self.order_mx[:total_rows]
-            mx.eval(wq_all, sc_all, bi_all, order_sub)
-            mx.clear_cache()
-            self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
+            if shortlist_ids is None:
+                nb = min(max_buckets, self.nb)
+                W_full = self.stage.dequant_f16()
+                wqs, scs, bis = [], [], []
+                total_rows = 0
+                for bi in range(nb):
+                    lo, hi = self.stage.slices[bi]
+                    rows_b = hi - lo
+                    total_rows += rows_b
+                    Q_b = W_full[lo:hi].astype(mx.float32)  # [rows_b, 2304]
+                    W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
+                    wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
+                    mx.eval(wq, sc, bi_q)
+                    wqs.append(wq)
+                    scs.append(sc)
+                    bis.append(bi_q)
+                del W_full
+                wq_all = mx.concatenate(wqs, axis=0)
+                sc_all = mx.concatenate(scs, axis=0)
+                bi_all = mx.concatenate(bis, axis=0)
+                order_sub = self.order_mx[:total_rows]
+                mx.eval(wq_all, sc_all, bi_all, order_sub)
+                mx.clear_cache()
+                self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
+            else:
+                raw_ids = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
+                valid_mask = (raw_ids >= 0) & (raw_ids < self.vocab_size)
+                ords_raw = self._vocab_to_ord_np[raw_ids[valid_mask]]
+                ords_kept = ords_raw[ords_raw >= 0]
+                ords_unique = np.unique(ords_kept)
+                W_full = self.stage.dequant_f16()
+                wqs, scs, bis, vid_parts = [], [], [], []
+                for bi in range(self.nb):
+                    lo, hi = self.stage.slices[bi]
+                    sel = ords_unique[(ords_unique >= lo) & (ords_unique < hi)]
+                    if sel.size == 0:
+                        continue
+                    rows_b = int(sel.size)
+                    Q_b = W_full[mx.array(sel, dtype=mx.int32)].astype(mx.float32)
+                    W_b = rht_out_2304_fast(Q_b, self.stage.signs_in[bi : bi + 1], mx.zeros((rows_b,), dtype=mx.uint32))
+                    wq, sc, bi_q = mx.quantize(W_b.astype(mx.float16), group_size=64, bits=bits)
+                    mx.eval(wq, sc, bi_q)
+                    wqs.append(wq)
+                    scs.append(sc)
+                    bis.append(bi_q)
+                    vid_parts.append(self.order_np[sel])
+                del W_full
+                wq_all = mx.concatenate(wqs, axis=0)
+                sc_all = mx.concatenate(scs, axis=0)
+                bi_all = mx.concatenate(bis, axis=0)
+                order_sub = mx.array(np.concatenate(vid_parts).astype(np.int32))
+                mx.eval(wq_all, sc_all, bi_all, order_sub)
+                mx.clear_cache()
+                self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
         return self._draft_cache[key]
 
-    def get_draft_head_argmax(self, max_buckets: int = 5, bits: int = 4):
-        """Lazily build a compact MLX 4-bit shortlist head over the top Fisher/frequency buckets (`b0..4` = 32,768 rows, ~38 MB).
+    def get_draft_head_argmax(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        """Lazily build a compact MLX 4-bit shortlist head (~32,768 rows, ~38 MB) from custom `shortlist_ids` or `b0..4`.
 
-        Only used by DSpark's 7-step drafter RNN; the target always verifies against the full 200,058-row packed head.
+        Only used by DSpark's 7-step drafter RNN; the target always verifies against the full active packed head.
         """
         if not self._fast:
             return lambda h_1d: self.argmax(h_1d[None, None, :])[0, 0]
-        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
 
         def _draft_argmax(h_1d: mx.array) -> mx.array:
             scores = mx.quantized_matmul(
@@ -1399,7 +1525,12 @@ class PackedLMHead:
 
         return _draft_argmax
 
-    def get_draft_head_topk(self, max_buckets: int = 5, bits: int = 4):
+    def get_draft_head_topk(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
         """Batched top-k shortlist scorer sharing the cached 32K MLX 4-bit head. Input `[B, 2304]` or `[2304]`, returns `int32[B, k]`."""
         if not self._fast:
             def _fallback_topk(h: mx.array, k: int = 1) -> mx.array:
@@ -1413,13 +1544,13 @@ class PackedLMHead:
                 return mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
             return _fallback_topk
 
-        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
 
         def _draft_topk(h: mx.array, k: int = 1) -> mx.array:
             scores = mx.quantized_matmul(
                 h.reshape(-1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
                 transpose=True, group_size=64, bits=qbits,
-            )  # [B, 32768]
+            )  # [B, S]
             if k == 1:
                 return order_sub[mx.argmax(scores, axis=-1, keepdims=True)].astype(mx.int32)
             part = mx.argpartition(-scores, k - 1, axis=-1)[:, :k]
@@ -1429,6 +1560,78 @@ class PackedLMHead:
             return order_sub[top_idx].astype(mx.int32)
 
         return _draft_topk
+
+    def get_draft_head_batched_topk_probs(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        """Compiled batched shortlist scorer returning `(vocab_toks: int32[B, k], probs: float32[B, k])` for DynBeam trees."""
+        cache_key = self._shortlist_key(max_buckets, bits, shortlist_ids)
+        cached = getattr(self, "_draft_head_batched_topk_cache", None)
+        if cached is None:
+            cached = {}
+            self._draft_head_batched_topk_cache = cached
+        if cache_key in cached:
+            return cached[cache_key]
+
+        cap = float(self.cap or 0.0)
+        if not self._fast:
+            def _fallback_btp(h_bh: mx.array, k: int) -> tuple[mx.array, mx.array]:
+                h2 = h_bh.reshape(-1, self.hidden_size)
+                z = self(h2[None, :, :])[0].astype(mx.float32)
+                lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                if k <= 1:
+                    idx = mx.argmax(z, axis=-1, keepdims=True).astype(mx.int32)
+                    return idx, mx.exp(mx.take_along_axis(z, idx, axis=-1) - lse)
+                kk = min(int(k), int(z.shape[-1]))
+                part = mx.argpartition(-z, kk - 1, axis=-1)[:, :kk]
+                pv = mx.take_along_axis(z, part, axis=-1)
+                ord_k = mx.argsort(-pv, axis=-1)
+                idx = mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
+                return idx, mx.exp(mx.take_along_axis(pv, ord_k, axis=-1) - lse)
+            cached[cache_key] = _fallback_btp
+            return _fallback_btp
+
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
+
+        def _make_compiled_post(k_val: int):
+            if k_val == 1:
+                @mx.compile
+                def _post1(scores: mx.array):
+                    z = mx.tanh(scores / cap) * cap if cap > 0.0 else scores
+                    lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                    idx = mx.argmax(z, axis=-1, keepdims=True).astype(mx.int32)
+                    return order_sub[idx].astype(mx.int32), mx.exp(mx.take_along_axis(z, idx, axis=-1) - lse)
+                return _post1
+
+            @mx.compile
+            def _postk(scores: mx.array):
+                z = mx.tanh(scores / cap) * cap if cap > 0.0 else scores
+                lse = mx.logsumexp(z, axis=-1, keepdims=True)
+                part = mx.argpartition(-z, k_val - 1, axis=-1)[:, :k_val]
+                pv = mx.take_along_axis(z, part, axis=-1)
+                ord_k = mx.argsort(-pv, axis=-1)
+                idx = mx.take_along_axis(part, ord_k, axis=-1).astype(mx.int32)
+                return order_sub[idx].astype(mx.int32), mx.exp(mx.take_along_axis(pv, ord_k, axis=-1) - lse)
+            return _postk
+
+        post_by_k = {1: _make_compiled_post(1), 2: _make_compiled_post(2), 3: _make_compiled_post(3)}
+
+        def _batched_topk_probs(h_bh: mx.array, k: int) -> tuple[mx.array, mx.array]:
+            scores = mx.quantized_matmul(
+                h_bh.reshape(-1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
+                transpose=True, group_size=64, bits=qbits,
+            ).astype(mx.float32)
+            fn = post_by_k.get(k)
+            if fn is None:
+                fn = _make_compiled_post(int(k))
+                post_by_k[k] = fn
+            return fn(scores)
+
+        cached[cache_key] = _batched_topk_probs
+        return _batched_topk_probs
 
     def get_draft_head_sampler(
         self,
@@ -2044,8 +2247,16 @@ class PackedDecoderLayer:
 class Inkling2LoopPackedMLX:
     """Complete standalone Inkling-2-Mini text model running directly from packed artifacts on Apple Silicon."""
 
-    def __init__(self, packed_dir: str | Path, steering_override: str | Path | None = None):
+    def __init__(
+        self,
+        packed_dir: str | Path,
+        steering_override: str | Path | None = None,
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+    ):
         self.packed_dir = Path(packed_dir)
+        self.codec = resolve_codec(codec)
         self.cfg = Inkling2Config.from_json(self.packed_dir / "config.json")
         self._fast = self.cfg.use_fast_metal
         self.luts = load_luts(self.packed_dir)
@@ -2078,7 +2289,15 @@ class Inkling2LoopPackedMLX:
             PackedDecoderLayer(i, self.cfg, self.packed_dir, self.luts, self.fast_luts, self.st, split=self.split)
             for i in range(self.cfg.num_hidden_layers)
         ]
-        self.lm_head = PackedLMHead(self.packed_dir, self.luts, self.fast_luts, self.cfg.final_logit_softcapping, self.cfg.hidden_size)
+        self.lm_head = PackedLMHead(
+            self.packed_dir,
+            self.luts,
+            self.fast_luts,
+            self.cfg.final_logit_softcapping,
+            self.cfg.hidden_size,
+            codec=self.codec,
+            tokenizer=tokenizer,
+        )
         self._active_router_mode: str = "he"
         if self.split is not None and self.split.dual_routers is not None and self.split.router_mode_override == "effort0":
             self.set_router_mode("effort0")
@@ -2165,8 +2384,8 @@ class Inkling2LoopPackedMLX:
         pre_loop_blocks = blocks_cat
         num_pre = n_blocks
 
-        # For T >= 16, reuse dequantized FP16 QKV & O weights across the 3 loop passes of L6..17
-        cache_loop_w = (T >= 16) and (cfg.loop_passes > 1)
+        # On Metal 4 (M5 MPP), keep fused dense_stage_matmul_evolved active through T <= 32 instead of dequantizing FP16 weights
+        cache_loop_w = (T >= (64 if _has_mpp() else 16)) and (cfg.loop_passes > 1)
         loop_w_cache: dict[int, tuple[mx.array, mx.array]] = {}
         num_loop = cfg.loop_end - cfg.loop_start
         share_loop_kv = cfg.shared_loop_kv and (cfg.loop_passes > 1)
@@ -2431,11 +2650,21 @@ class Inkling2MLXModel:
         return logits
 
 
-def load_inkling(packed_dir: str | Path, steering_override: str | Path | None = None):
+def load_inkling(
+    packed_dir: str | Path,
+    steering_override: str | Path | None = None,
+    *,
+    codec: str = "full",
+):
     """Load packed Inkling-2-Mini as an `(mlx_lm-compatible model, tokenizer)` pair."""
     from mlx_lm.utils import load_tokenizer
 
     path = Path(packed_dir)
-    inner = Inkling2LoopPackedMLX(path, steering_override=steering_override)
     tok = load_tokenizer(path)
+    inner = Inkling2LoopPackedMLX(
+        path,
+        steering_override=steering_override,
+        codec=codec,
+        tokenizer=getattr(tok, "_tokenizer", tok),
+    )
     return Inkling2MLXModel(inner), tok

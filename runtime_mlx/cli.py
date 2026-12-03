@@ -79,6 +79,12 @@ def _add_runtime_args(
         help="score the full vocabulary for drafter proposals",
     )
     parser.add_argument(
+        "--codec",
+        choices=("full", "latin"),
+        default="full",
+        help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
+    )
+    parser.add_argument(
         "--dense-drafter",
         action="store_true",
         help="keep drafter weights dense float16 instead of 8-bit rows",
@@ -102,6 +108,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         verify=not args.no_verify,
         drafter_int8=not args.dense_drafter,
         full_vocab=args.full_vocab,
+        codec=getattr(args, "codec", "full"),
     )
 
 
@@ -158,10 +165,15 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
 
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
-    with open_model(
-        args.model, device=args.device, engine=args.engine or "auto", revision=args.revision,
-        drafter=args.drafter,
-    ) as (model, tokenizer):
+    open_kw: dict[str, Any] = {
+        "device": args.device,
+        "engine": args.engine or "auto",
+        "revision": args.revision,
+        "drafter": args.drafter,
+    }
+    if getattr(args, "codec", "full") != "full":
+        open_kw["codec"] = args.codec
+    with open_model(args.model, **open_kw) as (model, tokenizer):
         if args.raw:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
         else:

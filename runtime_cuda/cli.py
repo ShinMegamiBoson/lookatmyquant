@@ -50,7 +50,15 @@ def benchmark_result(args):
     from . import eos_ids, load_drafter, open_model, stream_tokens
 
     started = time.perf_counter()
-    with open_model(args.model, device=args.device, engine=args.engine, revision=args.revision, drafter=args.drafter) as (model, tokenizer):
+    open_kw = {
+        "device": args.device,
+        "engine": args.engine,
+        "revision": args.revision,
+        "drafter": args.drafter,
+    }
+    if getattr(args, "codec", "full") != "full":
+        open_kw["codec"] = args.codec
+    with open_model(args.model, **open_kw) as (model, tokenizer):
         load_seconds = time.perf_counter() - started
         if args.tokens is not None:
             inputs = args.tokens
@@ -151,6 +159,7 @@ def main(argv=None):
     bench.add_argument("--temperature", type=float, default=0.)
     bench.add_argument("--seed", type=int)
     bench.add_argument("--drafter")
+    bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--draft-block-size", type=int, default=2)
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)

@@ -18,10 +18,15 @@ class Engine:
         self.lock = threading.Lock()
         self.stack = ExitStack()
         try:
-            self.model, self.tokenizer = self.stack.enter_context(
-                open_model(args.model, device=args.device, engine=getattr(args, "engine", "auto"),
-                           revision=getattr(args, "revision", None), drafter=args.drafter)
-            )
+            open_kw = {
+                "device": args.device,
+                "engine": getattr(args, "engine", "auto"),
+                "revision": getattr(args, "revision", None),
+                "drafter": args.drafter,
+            }
+            if getattr(args, "codec", "full") != "full":
+                open_kw["codec"] = args.codec
+            self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **open_kw))
             if not 1 <= args.context <= self.model.context_limit:
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")
             self.ids = {}

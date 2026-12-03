@@ -93,7 +93,9 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB \
     -p "What is 17 times 23? Show the steps." --stats
 ```
 
-`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N` (`-1` auto, `0` single pass), and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--codec full|latin`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N` (`-1` auto, `0` single pass), and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+
+For English, code, math, and structured-data workloads on Inkling-2-Mini (MLX and CUDA), pass `--codec latin` (default `full`) across `lamq generate`, `lamq chat`, `lamq serve`, and `Runtime.load(..., codec="latin")` to slice out `81,562` non-Latin output-head rows (`-40.8%`, leaving `118,496` Latin/ASCII/math/symbol/special rows bit-exact with zero retraining) for `48–79 MB` less memory and `+3–4%` faster decoding.
 
 Inkling prefill runs in one pass when the prompt fits the estimated MLX memory budget and chunks automatically under pressure. To shrink global attention cache memory on long prompts, set `LAMQ_GLOBAL_KV=fp8` or `LAMQ_GLOBAL_KV=q4` (default `fp16`; sliding-window attention stays FP16; either option can change generated tokens).
 

@@ -3467,11 +3467,11 @@ def block_attn_res_fused(
     )[0]
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=256)
 def make_tree_spec(parents: tuple[int, ...]) -> dict:
-    """Precompute GPU arrays & traversal tables for an arbitrary causal speculation tree (T <= 8, parents[0] == -1)."""
+    """Precompute GPU arrays & traversal tables for an arbitrary causal speculation tree (T <= 16, parents[0] == -1)."""
     T = len(parents)
-    assert 1 <= T <= 8 and parents[0] == -1
+    assert 1 <= T <= 16 and parents[0] == -1
     depth = [0] * T
     mask = [0] * T
     lags = [0] * (T * 4)
@@ -5928,7 +5928,7 @@ def _make_moe_wsum_sconv4_res_kernel(tree_mode: bool = False):
         const uint c = thread_position_in_grid.x;
         const uint T = meta[0];
         if (c >= 2304u) return;
-        float hist[11];
+        float hist[19];
         hist[0] = prev[c]; hist[1] = prev[2304u + c]; hist[2] = prev[4608u + c];
         const float w0 = conv_w[c], w1 = conv_w[2304u + c], w2 = conv_w[4608u + c], w3 = conv_w[6912u + c];
         constexpr float INV_SQRT5 = 0.4472135954999579f;

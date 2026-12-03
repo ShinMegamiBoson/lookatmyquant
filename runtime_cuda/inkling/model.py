@@ -18,6 +18,7 @@ import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -985,9 +986,19 @@ class PackedDecoderLayer:
 class Inkling2LoopPacked:
     """The packed Inkling-2-Mini text model on one CUDA device."""
 
-    def __init__(self, packed_dir: str | Path, device: str | torch.device = "cuda"):
+    def __init__(
+        self,
+        packed_dir: str | Path,
+        device: str | torch.device = "cuda",
+        *,
+        codec: str = "full",
+        tokenizer: Any | None = None,
+    ):
+        from runtime_mlx.inkling_codec import build_latin_codec_mask, resolve_codec
+
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
+        self.codec = resolve_codec(codec)
         validate_packed_dir(self.packed_dir)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -996,6 +1007,16 @@ class Inkling2LoopPacked:
         luts = {k: torch.from_numpy(v).to(dev) for k, v in np.load(self.packed_dir / "luts.npz").items()}
         st = load_file(str(self.packed_dir / "steering.safetensors"), device=str(dev))
 
+        keep_mask: np.ndarray | None = None
+        if self.codec == "latin":
+            tok = tokenizer
+            if tok is None:
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(str(self.packed_dir), local_files_only=True)
+            order_full = np.asarray(np.load(self.packed_dir / "head_packed.npz")["order"], dtype=np.int64)
+            keep_mask = np.asarray(build_latin_codec_mask(tok, order_full.tolist()), dtype=np.bool_)
+
         self.embed_norm_w = st["model.embed_tokens.embed_norm.weight"].float()
         self.embed = self._build_embedding(luts)
         self.final_in_q = st["model.final_input.query"].float().reshape(1, -1)
@@ -1003,8 +1024,9 @@ class Inkling2LoopPacked:
         self.message_in_q = st["model.message_input.query"].float()  # [loop layers, 4, H]
         with torch.cuda.device(dev):
             self.layers = [PackedDecoderLayer(i, cfg, self.packed_dir, luts, st, dev) for i in range(cfg.num_hidden_layers)]
-            self.lm_head = FastPackedLMHead(self.packed_dir, luts, dev, cfg.hidden_size)
-        self.order = torch.from_numpy(np.load(self.packed_dir / "head_packed.npz")["order"].astype(np.int64)).to(dev)
+            self.lm_head = FastPackedLMHead(self.packed_dir, luts, dev, cfg.hidden_size, keep_mask=keep_mask)
+        self.order = self.lm_head.order
+        self._head_keep_mask_np = keep_mask
         self.head_signs = torch.stack(self.lm_head.signs)
         self.head_dense = DenseStageGEMV([_mat_spec(mat) for mat in self.lm_head.mats], cfg.hidden_size,
                                          x_rows=list(range(len(self.lm_head.mats))))

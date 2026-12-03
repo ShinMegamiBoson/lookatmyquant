@@ -748,7 +748,12 @@ class Engine:
         if fmt != "inkling2-packed":
             raise SystemExit(f"lamq serve currently supports packed Inkling-2-Mini models (inkling2-packed); {args.model} is {fmt}")
         t = time.perf_counter()
-        self.rt = Runtime.load(path, drafter=args.drafter, verify=not args.no_verify)
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            verify=not args.no_verify,
+            codec=getattr(args, "codec", "full"),
+        )
         self.tok = self.rt.tokenizer
         self.hf = getattr(self.tok, "_tokenizer", self.tok)
         self.m = _unwrap_model(self.rt.model)
@@ -1696,6 +1701,12 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("model", help="packed Inkling-2-Mini directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
     p.add_argument("--drafter", default=None, help="DSpark drafter directory, .safetensors file or Hugging Face repo ID")
+    p.add_argument(
+        "--codec",
+        choices=("full", "latin"),
+        default="full",
+        help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
+    )
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")

@@ -1654,7 +1654,7 @@ def _step_dspark_batched(
     flat_tokens: list[int] = []
     proposals: list[list[int]] = []
 
-    head_argmax_fn = model.lm_head.get_draft_head_argmax()
+    head_argmax_fn = model.lm_head.get_draft_head_argmax(shortlist_ids=getattr(drafter, "shortlist_ids", None))
     prop_mxs: list[mx.array] = []
     for s in seqs:
         if s.drafter_state is not None:

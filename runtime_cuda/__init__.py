@@ -44,10 +44,13 @@ def _ordinal(device):
 
 
 @contextmanager
-def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None):
+def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full"):
     """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
     if engine not in ("auto", "native", "triton"):
         raise ValueError(f"Unknown CUDA engine {engine!r}")
+    from runtime_mlx.inkling_codec import resolve_codec
+
+    eff_codec = resolve_codec(codec)
     ordinal = _ordinal(device)
     path = resolve_path(path_or_repo, revision=revision)
     from transformers import AutoTokenizer
@@ -84,6 +87,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     if engine == "native":
+        if eff_codec != "full":
+            raise ValueError("--codec latin requires the Triton CUDA engine")
         from .inkling_cuda.device_model import DeviceModel
         from .inkling_cuda.driver import Cuda
 
@@ -102,7 +107,13 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
         if not torch.cuda.is_available():
             raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
-        loaded = LoadedModel(Inkling2LoopPacked(path, f"cuda:{ordinal}"), path, path_or_repo, engine, ordinal)
+        loaded = LoadedModel(
+            Inkling2LoopPacked(path, f"cuda:{ordinal}", codec=eff_codec, tokenizer=tokenizer),
+            path,
+            path_or_repo,
+            engine,
+            ordinal,
+        )
         try:
             yield loaded, tokenizer
         finally:
