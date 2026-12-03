@@ -30,9 +30,9 @@ def _add_runtime_args(
     )
     parser.add_argument(
         "--mode",
-        choices=("linear", "chat-fork", "copy-wide"),
+        choices=("linear", "chat-fork", "copy-wide", "autodyn16", "autospec", "dense"),
         default=None if allow_cuda else "linear",
-        help="MLX speculative verifier strategy when --drafter is set",
+        help="MLX speculative verifier strategy (e.g. linear/chat-fork/copy-wide, or autodyn16/autospec/dense for Turbo4)",
     )
     parser.add_argument(
         "--block-size", type=int, default=None if allow_cuda else 8, help="MLX draft block size (8 or 16)"

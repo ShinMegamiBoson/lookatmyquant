@@ -27,6 +27,8 @@ class LoadedModel:
 
     @property
     def context_limit(self):
+        if self.engine == "turbo4" and self.target is not None:
+            return int(self.target.max_seq)
         config = json.loads((self.path / "config.json").read_text())
         text = config.get("text_config", config)
         return int(text.get("max_position_embeddings", 32768))
@@ -49,6 +51,26 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     ordinal = _ordinal(device)
     path = resolve_path(path_or_repo, revision=revision)
     from transformers import AutoTokenizer
+
+    manifest_path = path / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            import torch
+
+            from .turbo4 import Turbo4CUDAEngine
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+            tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+            mtp_var = str(drafter) if drafter in ("eagle3_v4", "eagle3_v5", "none") else "auto"
+            eng = Turbo4CUDAEngine(path, device=f"cuda:{ordinal}", mtp_variant=mtp_var)
+            loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal)
+            try:
+                yield loaded, tokenizer
+            finally:
+                loaded.target = None
+            return
 
     from .inkling.schema import validate_packed_dir
 
@@ -92,10 +114,20 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     configured = json.loads(generation.read_text()).get("eos_token_id") if generation.exists() else None
     if configured is None:
         configured = tokenizer.eos_token_id
-    return {configured} if isinstance(configured, int) else set(configured or ())
+    out = {configured} if isinstance(configured, int) else set(configured or ())
+    if model.engine == "turbo4" and (model.path / "config.json").exists():
+        cfg = json.loads((model.path / "config.json").read_text())
+        cfg_eos = cfg.get("text_config", cfg).get("eos_token_id")
+        if isinstance(cfg_eos, int):
+            out.add(cfg_eos)
+        elif isinstance(cfg_eos, list):
+            out.update(int(x) for x in cfg_eos)
+    return out
 
 
 def load_drafter(model, spec, *, context, revision=None):
+    if model.engine == "turbo4":
+        return None
     if model.engine != "native":
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     from .inkling_cuda.drafter import Drafter
@@ -197,7 +229,11 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     ids = list(ids)
     if not ids or type(max_tokens) is not int or max_tokens < 1 or len(ids) + max_tokens - 1 > model.context_limit:
         raise ValueError("Prompt and generation exceed the context limit or are empty")
-    size = model.target.head.size if model.engine == "native" else model.target.order.numel()
+    size = (
+        model.target.vocab_size
+        if model.engine == "turbo4"
+        else (model.target.head.size if model.engine == "native" else model.target.order.numel())
+    )
     if any(not 0 <= token < size for token in ids) or blocked_token is not None and not 0 <= blocked_token < size:
         raise ValueError("Token ID outside the model vocabulary")
     if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
@@ -210,7 +246,12 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("DSpark currently requires the native CUDA engine")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
-    if model.engine == "native":
+    if model.engine == "turbo4":
+        tokens = model.target.stream_tokens(
+            ids, max_tokens=max_tokens, eos_ids=eos,
+            temperature=temperature, seed=seed, stats_out=stats,
+        )
+    elif model.engine == "native":
         tokens = _native_tokens(model, ids, max_tokens, eos, blocked_token, drafter, draft_block_size,
                                 temperature, seed, stats)
     else:

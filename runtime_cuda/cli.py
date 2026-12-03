@@ -18,9 +18,24 @@ def _download(args):
 
 
 def _info(args):
+    path = resolve_path(args.model, revision=args.revision)
+    manifest_path = path / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            print(json.dumps({
+                "path": str(path),
+                "format": manifest.get("format"),
+                "base_model": manifest.get("base_model"),
+                "bits_per_weight": manifest.get("bits_per_weight"),
+                "mtp_drafters": sorted(manifest.get("mtp_drafters", {}).keys()),
+                "default_mtp_cuda": manifest.get("default_mtp_cuda"),
+                "default_mode_cuda": manifest.get("default_mode_cuda"),
+            }, indent=2, sort_keys=True))
+            return 0
+
     from .inkling.schema import validate_packed_dir
 
-    path = resolve_path(args.model, revision=args.revision)
     print(json.dumps({"path": str(path), "formats": validate_packed_dir(path)}, indent=2, sort_keys=True))
     if args.device:
         import torch
@@ -40,9 +55,19 @@ def benchmark_result(args):
         if args.tokens is not None:
             inputs = args.tokens
         else:
-            inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
-                                                   tokenize=False, add_generation_prompt=True,
-                                                   reasoning_effort=args.reasoning_effort)
+            tpl = getattr(tokenizer, "chat_template", "") or ""
+            if "reasoning_effort" in tpl:
+                inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                       tokenize=False, add_generation_prompt=True,
+                                                       reasoning_effort=args.reasoning_effort)
+            else:
+                try:
+                    inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                           tokenize=False, add_generation_prompt=True,
+                                                           enable_thinking=(args.reasoning_effort != "none"))
+                except TypeError:
+                    inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                           tokenize=False, add_generation_prompt=True)
             inputs = tokenizer.encode(inputs, add_special_tokens=False)
         context = len(inputs) + args.max_tokens - 1
         drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None

@@ -85,12 +85,15 @@ def detect_format(path: str | Path) -> str:
         return "opgraph-packed-1"
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
-        if str(manifest.get("format", "")).startswith("inkling2-packed"):
+        mfmt = str(manifest.get("format", ""))
+        if mfmt.startswith("inkling2-packed"):
             return "inkling2-packed"
+        if mfmt.startswith("turbo4-packed"):
+            return "turbo4-packed-1"
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed), or lamq.json found in {directory}"
+        f"no artifact.json, manifest.json (inkling2-packed or turbo4-packed-1), or lamq.json found in {directory}"
     )
 
 
@@ -140,6 +143,22 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
             info["cold_bytes"] = sp.get("cold_bytes")
             info["has_l18_memory"] = sp.get("l18") is not None
             info["has_dual_routers"] = sp.get("dual_routers") is not None
+    elif fmt == "turbo4-packed-1":
+        manifest = json.loads((directory / "manifest.json").read_text())
+        info["manifest_format"] = manifest.get("format")
+        info["base_model"] = manifest.get("base_model")
+        info["bits_per_weight"] = manifest.get("bits_per_weight")
+        info["packed_bytes"] = sum(
+            f.stat().st_size
+            for f in directory.iterdir()
+            if f.is_file() and f.name != "README.md"
+        )
+        info["mtp_drafters"] = sorted(manifest.get("mtp_drafters", {}).keys())
+        info["default_mtp_mlx"] = manifest.get("default_mtp_mlx")
+        info["default_mtp_cuda"] = manifest.get("default_mtp_cuda")
+        info["default_mode_mlx"] = manifest.get("default_mode_mlx")
+        info["default_mode_cuda"] = manifest.get("default_mode_cuda")
+        info["separate_lm_head"] = True
     else:
         meta = json.loads((directory / "lamq.json").read_text())
         weights = directory / "model.safetensors"
@@ -169,6 +188,11 @@ def load(
         from .inkling import load_inkling
 
         return load_inkling(directory)
+
+    if fmt == "turbo4-packed-1":
+        from .turbo4 import load_turbo4
+
+        return load_turbo4(directory, verify=verify)
 
     from . import model as lamq_model
 
@@ -333,6 +357,19 @@ class Runtime:
         """Load a quantized model and, optionally, a paired DSpine drafter."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
+        if fmt == "turbo4-packed-1":
+            from .turbo4 import load_turbo4
+
+            mtp_var = str(drafter) if drafter is not None else "auto"
+            m, tok = load_turbo4(model_path, verify=verify, mtp_variant=mtp_var)
+            return cls(
+                m,
+                tok,
+                drafter=m.mtp_variant if m.mtp is not None else None,
+                model_path=model_path,
+                format_name=fmt,
+            )
+
         if drafter is None:
             m, tok = load(
                 model_path,
@@ -443,6 +480,75 @@ class Runtime:
             return
 
         eos = _eos_ids(self.tokenizer)
+        if self.format == "turbo4-packed-1":
+            from .turbo4 import stream_turbo4
+
+            cfg_eos = None
+            if self.model_path is not None and (self.model_path / "config.json").exists():
+                cfg_json = json.loads((self.model_path / "config.json").read_text())
+                cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+            if isinstance(cfg_eos, int):
+                eos = set(eos) | {cfg_eos}
+            elif isinstance(cfg_eos, list):
+                eos = set(eos) | {int(x) for x in cfg_eos}
+
+            decoder = _IncrementalDecoder(self.tokenizer)
+            stats: dict[str, Any] = {}
+            emitted_total = 0
+            stopped = False
+            t_start = time.perf_counter()
+            gen_t4 = stream_turbo4(
+                self.model,
+                ids,
+                max_tokens=max_tokens,
+                eos_ids=eos,
+                mode=mode,
+                use_drafter=use_drafter and adaptive,
+                temp=temp,
+                top_p=top_p,
+                stats_out=stats,
+            )
+            try:
+                for raw_chunk in gen_t4:
+                    kept: list[int] = []
+                    for tid in raw_chunk:
+                        tid = int(tid)
+                        if tid in eos:
+                            stopped = True
+                            break
+                        kept.append(tid)
+                    emitted_total += len(kept)
+                    text = decoder.push(kept)
+                    if kept or text:
+                        yield Chunk(
+                            text=text,
+                            token_ids=kept,
+                            prompt_tokens=len(ids),
+                            generation_tokens=emitted_total,
+                        )
+                    if stopped:
+                        break
+            finally:
+                gen_t4.close()
+            tail = decoder.finalize()
+            prompt_s = float(stats.get("prompt_s", 0.0))
+            rounds_s = float(stats.get("rounds_s", 0.0))
+            if rounds_s <= 0.0:
+                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
+            yield Chunk(
+                text=tail,
+                token_ids=[],
+                finish_reason="stop" if stopped else "length",
+                prompt_tokens=len(ids),
+                generation_tokens=emitted_total,
+                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
+                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
+                tokens_per_check=stats.get("tokens_per_check"),
+                stats=stats,
+            )
+            return
+
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
