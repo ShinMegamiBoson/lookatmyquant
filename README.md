@@ -49,6 +49,15 @@ The recipe is trellis post-training quantization calibrated on the model's own w
 
 The 1.23 GB file is on [Hugging Face](https://huggingface.co/shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB) and in the [`lm2-qwen35-4b-1.2gb` release](https://github.com/ShinMegamiBoson/lookatmyquant/releases/tag/lm2-qwen35-4b-1.2gb). Its 464 MB 4-bit DSpine drafter ([Hugging Face](https://huggingface.co/shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB-drafter) / [`lm2-drafter-4bit` release](https://github.com/ShinMegamiBoson/lookatmyquant/releases/tag/lm2-drafter-4bit)) runs 1.5–2.0× faster on Apple silicon with identical greedy output (176 vs. 88 tok/s on an M5 Max across 30 held-out prompts).
 
+### LookAtMyQuant 4-Bit Turbo4: Qwen3.5-4B in 3.6 GB
+
+[Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB](https://huggingface.co/shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB) is a self-contained 4-bit LookAtMyQuant quantization of `Qwen/Qwen3.5-4B` (4.125 bits per weight with block-128 Randomized Hadamard Transforms: 2.17 GB quantized weights, 1.27 GB unmodified BF16 token embeddings, two bundled 4-bit speculative drafters distilled on mixed chat and completion rollouts, and upstream tokenizer files totaling 3.60 GB). Against full-precision BF16 `Qwen/Qwen3.5-4B`, it holds 0.02988 nats next-token KL divergence, 92.43% top-1 agreement, 14.39 vs. 13.92 WikiText-2 perplexity, and 66/70 (94.3%) closed-book factual accuracy.
+
+With the bundled `turbo4-packed-1` speculative engine (read-only hybrid GatedDeltaNet + Full Attention tree verification, on-device dynamic beam trees, and zero-draft exact 4-gram suffix verification), greedy generation stays **100.00% bit-exact** against single-token dense 4-bit decode across seven benchmark domains (concurrency 1, up to 256 generated tokens):
+
+- **Apple M5 Max (Metal 4 hardware 4-bit, cool chassis):** **368.9 tok/s median (455.1 tok/s mean)** in default chat mode and **419.1 tok/s median (500.4 tok/s mean)** in raw completion mode (2.99×–3.47× median speedup over 120.8–123.3 tok/s dense 4-bit; automatic MLX fallback on M1–M4).
+- **NVIDIA H100 SXM (CUDA graphs + SM90 Machete/Marlin):** **1,175.7 tok/s median (1,422.4 tok/s mean)** in default chat mode and **1,370.5 tok/s median (1,619.4 tok/s mean)** in raw completion mode (2.98×–3.48× median speedup over 393.5–393.9 tok/s dense 4-bit).
+
 ## Quick start
 
 ### Apple Silicon (MLX)
@@ -64,6 +73,10 @@ From a local clone, `pip install -e .` installs the `lamq` command, or run `pyth
 **CLI.** Pass a local model folder or a Hugging Face repo ID:
 
 ```sh
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB \
+    -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
+    --stats
+
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB \
     --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter \
     --max-thinking-tokens 960 \
@@ -80,11 +93,11 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB \
     -p "What is 17 times 23? Show the steps." --stats
 ```
 
-`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--mode linear|chat-fork|copy-wide`, `--no-adaptive`, `--prefill-chunk N` (`-1` auto, `0` single pass), and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N` (`-1` auto, `0` single pass), and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
 
 Inkling prefill runs in one pass when the prompt fits the estimated MLX memory budget and chunks automatically under pressure. To shrink global attention cache memory on long prompts, set `LAMQ_GLOBAL_KV=fp8` or `LAMQ_GLOBAL_KV=q4` (default `fp16`; sliding-window attention stays FP16; either option can change generated tokens).
 
-**Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, and `lamq.json` exports):
+**Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `turbo4-packed-1`, and `lamq.json` exports):
 
 ```python
 from mlx_lm import generate
@@ -121,12 +134,19 @@ for chunk in rt.stream(
 Install the CUDA extra on a machine with a supported NVIDIA GPU. The model IDs and chat templates are shared with the Apple Silicon runtime:
 
 ```sh
+# Inkling-2-Mini (Triton / native PTX)
 pip install -e ".[cuda]"
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda -p "What is 17 times 23?"
 lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda
+
+# Qwen3.5-4B Turbo4 (SM90 Machete / Marlin + CUDA graphs + dynamic 32-node beam trees)
+pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cuda \
+    -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
+    --stats
 ```
 
-Triton handles ordinary generation and `NVFP4` experts; the native CUDA engine adds DSpark speculative decoding on trellis packs. Set `LAMQ_CUDA_GLOBAL_KV=q8_0` or `q4_0` to compress global KV caches, and `LAMQ_CUDA_KV_VRAM_CELLS` to spill older cache cells to pinned host memory. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
+For Inkling-2-Mini, Triton handles ordinary generation and `NVFP4` experts while the native CUDA engine adds DSpark speculative decoding on trellis packs; set `LAMQ_CUDA_GLOBAL_KV=q8_0` or `q4_0` to compress global KV caches, and `LAMQ_CUDA_KV_VRAM_CELLS` to spill older cache cells to pinned host memory. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
 
 ### iOS and macOS Swift (`runtime_swift`)
 
@@ -294,8 +314,10 @@ python run_batch.py --list
 | `runtime_mlx/fast_q35.py`, `runtime_mlx/block_q35.py`, `runtime_mlx/block_argmax_q35.py`, `runtime_mlx/pack_dense.py`, `runtime_mlx/modal_pack.py` | Packed Qwen3.5-4B / Qwen3.8-27B MLX runtime (serial, block-8/16, hot-swappable `LoRACartridgeBank`), and dense packer |
 | `runtime_mlx/sentinel.py` | Opt-in Sentinel deception/backdoor monitor (`lamq audit`, `Sentinel`, `attach_telemetry`, `onboard_target`) |
 | `runtime_mlx/inkling/` | Apple Silicon MLX Inkling-2-Mini runtime, 4 KB SRAM trellis / `NVFP4` Metal kernels, paged-KV continuous batching, and 4-bit DSpark drafter |
+| `runtime_mlx/turbo4/` | Apple Silicon MLX `turbo4-packed-1` Qwen3.5-4B 4-bit speculative engine (Metal 4 hardware 4-bit kernels on M5+ with MLX fallback on M1–M4, dynamic 16-node beam trees, exact suffix lookup) |
 | `runtime_mlx/drafter_q35.py`, `runtime_mlx/draft_vocab_q35.py`, `runtime_mlx/convert_dspine.py`, `runtime_mlx/strategies/`, `drafter/`, `modal_drafter.py`, `pack_drafter.py` | DSpine speculative decoding, fork/copy verifiers, DSpine format conversion, drafter training, and 4-bit packing |
 | `runtime_cuda/inkling/`, `runtime_cuda/inkling_cuda/` | Triton and native PTX CUDA engines for packed Inkling-2-Mini models, plus float32 Transformers reference |
+| `runtime_cuda/turbo4/` | NVIDIA CUDA `turbo4-packed-1` Qwen3.5-4B 4-bit speculative engine (fused GatedDeltaNet + Full Attention tree kernels, SM90 Machete/Marlin GEMMs, CUDA graphs, dynamic 32-node beam trees) |
 | `runtime_cuda/tune.py`, `runtime_cuda/tuning_coverage.py`, `runtime_cuda/upstream_sync.py` | Per-GPU kernel tuning and MLX/CUDA coverage checks |
 | `run_completeness.py`, `make_report.py`, `analyze_compiler.py` | Nine-method reproduction check and result tables |
 | `run_batch.py`, `modal_app.py`, `modal_gguf.py`, `modal_fetch.py` | Named batch jobs and Modal runners |
@@ -317,6 +339,7 @@ Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests
 
 - `runtime_mlx/test_fast_q35.py` and `runtime_mlx/test_block_q35.py` check Qwen3.5 kernels against float64 NumPy products with no model required. Setting `LAMQ_Q35_PACKED` or `LAMQ_Q38_PACKED` also compares block decoding against one-token decoding on a real packed checkpoint.
 - `runtime_mlx/test_inkling.py` builds a miniature packed Inkling-2-Mini model to verify Metal kernels, chunked prefill, `--max-thinking-tokens`, and `PromptCache` reuse.
+- `runtime_mlx/test_turbo4.py` verifies `turbo4-packed-1` manifest detection, tree topology compilation, SHA-256 verification, and Linux CUDA importability without `mlx`.
 - `runtime_mlx/test_server.py`, `runtime_mlx/test_sentinel.py`, and `runtime_mlx/test_cli_cuda.py` test `lamq serve` (parsing, OpenAI/Anthropic/Responses translation, HTTP layer), `runtime_mlx/sentinel.py` (telemetry taps, `LoRACartridgeBank`, fusion math, `lamq audit`), and CLI routing with no model weights.
 - `runtime_mlx/test_core.py` (after `python runtime_mlx/make_ref.py`, which writes 1.6 GB of reference tensors) and `runtime_mlx/test_trellis_gen.py` + `runtime_mlx/test_trellis.py` check `lamq.json` runtime math against the quantizer. `runtime_mlx/test_chat_browser.py` runs optional Playwright browser checks for `--ui`.
 

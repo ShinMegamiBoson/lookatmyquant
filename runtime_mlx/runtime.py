@@ -3,7 +3,8 @@
 Supports all packed formats (`opgraph-packed-1` via `artifact.json`, including
 Qwen3.5-4B and Qwen3.8-27B with or without a DSpine drafter, `inkling2-packed`
 via `manifest.json` for Inkling-2-Mini 3.9GB–12.8GB with or without a 4-bit
-DSpark drafter, and `lamq.json` exports such as Gemma 4 E2B) from either a
+DSpark drafter, `turbo4-packed-1` via `manifest.json` for 4-bit speculative
+Qwen3.5-4B Turbo4, and `lamq.json` exports such as Gemma 4 E2B) from either a
 local directory or a Hugging Face repository ID.
 
 Drop-in `mlx_lm` integration:

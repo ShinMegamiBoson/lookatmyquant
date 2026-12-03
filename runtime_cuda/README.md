@@ -1,4 +1,6 @@
-# Inkling-2-Mini on NVIDIA CUDA
+# LookAtMyQuant on NVIDIA CUDA
+
+## Inkling-2-Mini
 
 Install with `python -m pip install -e '.[cuda]'` and use the same `lamq` command as on Apple Silicon.
 
@@ -33,3 +35,16 @@ python -m runtime_cuda benchmark 8.9GB --engine triton --tokens 4 12 88 --max-to
 Benchmark JSON includes raw token IDs, load time, time to first token, and decode throughput. With `--check-telemetry`, invalid NVIDIA telemetry withholds the throughput score and exits with status 2. A fresh Triton request can compile or capture a graph before it emits the first token.
 
 Run `python -m pytest runtime_cuda` for synthetic GPU kernels, CPU-reference comparisons, downloads, and server framing. Released-pack oracle tests are optional and require the relevant weights and reference files.
+
+## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
+
+Install with `python -m pip install -e '.[turbo4-cuda]'` (or `pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`):
+
+```sh
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cuda \
+    -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
+    --stats
+python -m runtime_cuda info shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB
+```
+
+`runtime_cuda/turbo4/` loads `weights.safetensors`, `embed_tokens.safetensors`, and the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`), verifying LFS SHA-256 hashes on download. On Hopper GPUs (H100/H200, SM 90), it runs CUDA-graphed Machete/Marlin 4-bit GEMMs with fused read-only GatedDeltaNet + Full Attention tree kernels, dynamic 32-node beam trees, and exact 4-gram suffix verification (100% bit-exact against dense 4-bit greedy decode); non-zero `--temp` falls back automatically to dense 4-bit decode.
