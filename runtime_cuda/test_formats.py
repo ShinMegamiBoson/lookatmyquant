@@ -22,7 +22,9 @@ from runtime_cuda.inkling.formats import (  # noqa: E402
     effective_weight,
     hadamard_factors_np,
     rht_in,
+    rht_in_stack,
     rht_out,
+    rht_out_stack,
 )
 
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -32,6 +34,23 @@ def _t(a: np.ndarray) -> torch.Tensor:
     if a.dtype == np.uint32:
         a = a.view(np.int32)
     return torch.from_numpy(np.ascontiguousarray(a)).to(DEV)
+
+
+@pytest.mark.parametrize("rows", [3, 200])  # under and over RHT_KERNEL_MAX_ROWS: Triton kernel, then the matmul form
+@pytest.mark.parametrize("n", [5120, 6144, 17408, 2304])  # Qwen3.5/3.8 widths and Inkling's
+def test_rht_paths_match_kron(n, rows):
+    A, B = hadamard_factors_np(n)
+    rng = np.random.default_rng(n + rows)
+    s = rng.choice([-1.0, 1.0], size=(2, n))
+    x = rng.standard_normal((2, rows, n))
+    R = [np.kron(A, B) * si[None, :] / math.sqrt(n) for si in s]
+    xs, ss = _t(x.astype(np.float32)), _t(s.astype(np.float32))
+    assert np.abs(rht_in(xs[0], ss[0]).double().cpu().numpy() - x[0] @ R[0].T).max() < 1e-4
+    assert np.abs(rht_out(xs[0], ss[0]).double().cpu().numpy() - x[0] @ R[0]).max() < 1e-4
+    got = rht_in_stack(xs, ss).double().cpu().numpy()
+    assert max(np.abs(got[i] - x[i] @ R[i].T).max() for i in range(2)) < 1e-4
+    got = rht_out_stack(xs, ss).double().cpu().numpy()
+    assert max(np.abs(got[i] - x[i] @ R[i]).max() for i in range(2)) < 1e-4
 
 
 @pytest.mark.parametrize("n", [2304, 1152, 3072, 1024, 384])
