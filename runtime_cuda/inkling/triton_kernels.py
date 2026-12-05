@@ -13,10 +13,25 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.errors import OutOfResources
 
 from .formats import FMT_PARAMS
 
 KIND_TRELLIS, KIND_LM8, KIND_LM6, KIND_NVFP4 = 0, 1, 2, 3
+
+# Token rows one program shares each decoded weight tile with. 16 re-decodes every weight once per 16 tokens, which
+# made the decode the bulk of an Inkling prefill; 64 measured 453 -> 673 tok/s on 8k tokens (RTX 3090 Ti), same tokens.
+# 128 needs 120 KB of shared memory against a 99 KB limit. A format whose 64-row tile does not fit falls back to 16.
+PREFILL_BLOCK_T = 64
+_SMALL_BLOCK_ONLY: set[str] = set()
+
+
+def prefill_block_t(fmt: str) -> int:
+    return 16 if fmt in _SMALL_BLOCK_ONLY or fmt == "nvfp4" else PREFILL_BLOCK_T  # nvfp4: untested at 64
+
+
+def mark_small_block_only(fmt: str) -> None:
+    _SMALL_BLOCK_ONLY.add(fmt)
 
 
 @triton.jit
@@ -130,7 +145,7 @@ def packed_matmul(
     block_pairs: torch.Tensor | None = None,
     n_pairs: int | None = None,
     x_div: int = 1,
-    BLOCK_T: int = 16,
+    BLOCK_T: int | None = None,
     BLOCK_M: int | None = None,
     BLOCK_N: int | None = None,
     out: torch.Tensor | None = None,
@@ -138,7 +153,15 @@ def packed_matmul(
 ) -> torch.Tensor:
     """See module doc. `codes` is `[E, m, wpr]` int32 (trellis) or `[E, m*n*k/8]` uint8 (lm); `scales` `[E, m]`.
     `fmt="nvfp4"`: codes `[E, m, n/2]` uint8, `scales` the block scales `[E, m, n/16]` uint8, `levels` the outer
-    scales `[E]` float32; X is the UNROTATED activation."""
+    scales `[E]` float32; X is the UNROTATED activation. `BLOCK_T` must match the blocks of `block_pairs` when given;
+    left out, a dense call takes `prefill_block_t(fmt)` from 64 rows and 16 below."""
+    if BLOCK_T is None and block_expert is None and x.shape[0] >= PREFILL_BLOCK_T and prefill_block_t(fmt) > 16:
+        try:
+            return packed_matmul(x, codes, scales, fmt, m, n, lut, levels, None, None, None, x_div, prefill_block_t(fmt),
+                                 BLOCK_M, BLOCK_N, out, precise)
+        except OutOfResources:  # raised compiling, before the launch writes anything
+            mark_small_block_only(fmt)
+    BLOCK_T = BLOCK_T or 16
     if BLOCK_M is None or BLOCK_N is None:
         from .tuning import tuning_for
 
