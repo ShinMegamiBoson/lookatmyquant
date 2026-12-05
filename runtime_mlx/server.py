@@ -319,6 +319,7 @@ def anthropic_to_openai(req: dict) -> dict:
     if not isinstance(raw_msgs, list) or not raw_msgs:
         raise RequestError(400, "messages must be a non-empty list")
     out_msgs: list[dict[str, Any]] = []
+    extra_system: list[str] = []
     if req.get("system") is not None:
         sys_text = _anthropic_text_blocks(req["system"])
         if sys_text:
@@ -328,6 +329,13 @@ def anthropic_to_openai(req: dict) -> dict:
             raise RequestError(400, "each message must be an object")
         role = m.get("role")
         content = m.get("content")
+        if role == "system":
+            # Some Anthropic clients send system-role entries inside `messages`; chat templates accept system text
+            # only at the start, so fold them into the leading system prompt.
+            text = _anthropic_text_blocks(content)
+            if text:
+                extra_system.append(text)
+            continue
         if role not in ("user", "assistant"):
             raise RequestError(400, f"unsupported Anthropic role: {role!r}")
         if isinstance(content, str) or content is None:
@@ -386,6 +394,11 @@ def anthropic_to_openai(req: dict) -> dict:
             if user_parts or not out_msgs or out_msgs[-1]["role"] != "tool":
                 out_msgs.append({"role": "user", "content": "".join(user_parts)})
 
+    if extra_system:
+        if out_msgs and out_msgs[0]["role"] == "system":
+            out_msgs[0]["content"] = "\n\n".join([out_msgs[0]["content"], *extra_system])
+        else:
+            out_msgs.insert(0, {"role": "system", "content": "\n\n".join(extra_system)})
     oai: dict[str, Any] = {"messages": out_msgs, "_endpoint": "messages"}
     if "max_tokens" in req:
         oai["max_tokens"] = req["max_tokens"]

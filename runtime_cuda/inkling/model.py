@@ -13,6 +13,7 @@ steps (position lives on the device), so `generate.py` can capture a step in a C
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from safetensors.torch import load_file
+from triton.runtime.errors import OutOfResources
 
 from .attention import (
     decode_attention,
@@ -54,7 +56,7 @@ from .formats import FMT_PARAMS, NVFP4_FID, rht_in, rht_in_stack, rht_out, rht_o
 from .gemv import DenseStageGEMV, MoESideGEMV
 from .schema import validate_packed_dir
 from .tuning import tuning_for
-from .triton_kernels import group_by_expert, packed_matmul
+from .triton_kernels import group_by_expert, mark_small_block_only, packed_matmul, prefill_block_t
 
 
 @dataclass
@@ -142,8 +144,44 @@ _COMPILE = os.environ.get("LAMQ_CUDA_COMPILE", "1") != "0"
 torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
 
 
+@functools.lru_cache(maxsize=None)
+def _inductor_handles_bf16(device_index: int | None = None) -> bool:
+    """Inductor refuses graphs with bf16 inputs or outputs below SM 80 (Turing and older)."""
+    if not torch.cuda.is_available():
+        return True
+    idx = torch.cuda.current_device() if device_index is None else device_index
+    return torch.cuda.get_device_capability(idx)[0] >= 8
+
+
+def _cuda_device_index(args, kwargs) -> int | None:
+    for v in (*args, *kwargs.values()):
+        if isinstance(v, torch.Tensor) and v.is_cuda:
+            return v.device.index
+    return None
+
+
 def _fused(fn):
-    return torch.compile(fn, fullgraph=True, dynamic=True) if _COMPILE else fn
+    if not _COMPILE:
+        return fn
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    eager = False
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        # Below SM 80 most helpers still compile; the few with bf16 inputs or outputs are skipped by Inductor, which
+        # fullgraph=True raises before anything runs. Those few then run eagerly from their first call on.
+        nonlocal eager
+        if eager:
+            return fn(*args, **kwargs)
+        try:
+            return compiled(*args, **kwargs)
+        except RuntimeError as error:
+            if _inductor_handles_bf16(_cuda_device_index(args, kwargs)) or "found no compiled frames" not in str(error):
+                raise
+            eager = True
+            return fn(*args, **kwargs)
+
+    return run
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -865,13 +903,23 @@ class PackedMoE:
             pairs = torch.nonzero(loc >= 0).squeeze(1)
             if pairs.numel() == 0:
                 continue
-            be, bp = group_by_expert(loc[pairs].long(), n_local, self.BLOCK_T)
-            bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
-            if mat is None:
-                packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
-                              n_pairs=P, x_div=x_div, out=y)
-            else:
-                mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, out=y)
+            fmt = "nvfp4" if mat is None else mat.fmt
+            # Only step up to 64-token blocks once experts average >32 pairs; sparse short prompts are 2.5x slower at 64.
+            want_bt = prefill_block_t(fmt, x_raw.device) if pairs.numel() > n_local * 32 else self.BLOCK_T
+            for bt in dict.fromkeys((want_bt, self.BLOCK_T)):  # 64-token blocks, 16 if sparse or the tile won't fit
+                be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
+                bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
+                try:
+                    if mat is None:
+                        packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
+                                      n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+                    else:
+                        mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+                    break
+                except OutOfResources:  # raised compiling, before anything is written to y
+                    if bt == self.BLOCK_T:
+                        raise
+                    mark_small_block_only(fmt, x_raw.device)
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:

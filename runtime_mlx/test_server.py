@@ -379,6 +379,17 @@ def test_engine_keeps_a_model_thread_across_clients():
     assert not engine.model_thread.is_alive()
 
 
+def test_anthropic_system_role_messages_join_the_system_prompt() -> None:
+    """Claude Code sends system-role messages; templates take system text only first."""
+    oai = anthropic_to_openai({"system": "S0", "max_tokens": 8, "messages": [
+        {"role": "system", "content": "S1"}, {"role": "user", "content": "hi"},
+        {"role": "system", "content": [{"type": "text", "text": "S2"}]}, {"role": "user", "content": "q"}]})
+    assert [m["role"] for m in oai["messages"]] == ["system", "user", "user"]
+    assert oai["messages"][0]["content"] == "S0\n\nS1\n\nS2"
+    oai = anthropic_to_openai({"max_tokens": 8, "messages": [{"role": "system", "content": "S1"}, {"role": "user", "content": "hi"}]})
+    assert oai["messages"][0] == {"role": "system", "content": "S1"}
+
+
 def test_anthropic_messages_endpoint() -> None:
     srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "inkling-test", api_key="secret", loopback=False))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -846,6 +857,7 @@ def main() -> None:
     test_network_auth_and_generation_admission()
     test_ui_page_and_same_origin_requests()
     test_engine_keeps_a_model_thread_across_clients()
+    test_anthropic_system_role_messages_join_the_system_prompt()
     test_anthropic_messages_endpoint()
     test_openai_responses_endpoint()
     test_repetition_guard()
