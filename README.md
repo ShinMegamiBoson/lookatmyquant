@@ -440,5 +440,3 @@ Justin Bennington's post [In Search of Perfection: aci-cpp vs. llama.cpp](https:
 | [Dung Duc Huynh](https://github.com/jellydn) | Report of the Metal threadgroup crash on M1 Max |
 | [Max Ng](https://github.com/maxwindiff) | Inkling kernels that launch within M1 threadgroup limits |
 | [Amlandeep Bhadra](https://github.com/koko1123) | Browser chat page for `lamq serve` (`--ui`) |
-| [Khalil Hughes](https://github.com/khalildh) | Turing (SM 75) support in both CUDA engines, parallel native Paley Hadamard, and decode-once batched native matvecs |
-| [richovercash](https://github.com/richovercash) | 3× faster Inkling CUDA prefill (`tf32x3` flash attention, matmul RHT, `BLOCK_T=64`) and Anthropic `system`-role message folding in `lamq serve` |
