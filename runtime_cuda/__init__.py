@@ -44,7 +44,7 @@ def _ordinal(device):
 
 
 @contextmanager
-def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full", global_kv=None):
+def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full", global_kv=None, router_mode=None, ple_ram_mb=0.0):
     """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
     import os
 
@@ -76,6 +76,26 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
                 yield loaded, tokenizer
             finally:
                 loaded.target = None
+            return
+        if str(manifest.get("format", "")).startswith("qwen4-packed"):
+            import torch
+
+            from .qwen4 import Qwen4CUDAModel
+
+            dev = f"cuda:{ordinal}" if torch.cuda.is_available() else "cpu"
+            tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+            eng = Qwen4CUDAModel(
+                path,
+                device=dev,
+                router_mode=router_mode,
+                ple_ram_mb=float(ple_ram_mb or 0.0),
+            )
+            loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)
+            try:
+                yield loaded, tokenizer
+            finally:
+                loaded.target = None
+                eng.close()
             return
 
     from .inkling.schema import validate_packed_dir
@@ -141,7 +161,7 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     if configured is None:
         configured = tokenizer.eos_token_id
     out = {configured} if isinstance(configured, int) else set(configured or ())
-    if model.engine == "turbo4" and (model.path / "config.json").exists():
+    if model.engine in ("turbo4", "qwen4") and (model.path / "config.json").exists():
         cfg = json.loads((model.path / "config.json").read_text())
         cfg_eos = cfg.get("text_config", cfg).get("eos_token_id")
         if isinstance(cfg_eos, int):
@@ -154,6 +174,12 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
 def load_drafter(model, spec, *, context, revision=None):
     if model.engine == "turbo4":
         return None
+    if model.engine == "qwen4":
+        from .qwen4 import Qwen4DrafterCUDA
+
+        path = resolve_path(spec, revision=revision, drafter=True, target=model.source)
+        d_dir = path.parent if path.is_file() else path
+        return Qwen4DrafterCUDA(d_dir, device=model.target.device)
     if model.engine != "native":
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     from .inkling_cuda.drafter import Drafter
@@ -259,7 +285,11 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     size = (
         model.target.vocab_size
         if model.engine == "turbo4"
-        else (model.target.head.size if model.engine == "native" else model.target.order.numel())
+        else (
+            model.target.config.vocab_size
+            if model.engine == "qwen4"
+            else (model.target.head.size if model.engine == "native" else model.target.order.numel())
+        )
     )
     if any(not 0 <= token < size for token in ids) or blocked_token is not None and not 0 <= blocked_token < size:
         raise ValueError("Token ID outside the model vocabulary")
@@ -269,7 +299,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Seed must be a 64-bit integer")
     if drafter is not None and (type(draft_block_size) is not int or draft_block_size < 2):
         raise ValueError("DSpark block size must be at least two")
-    if drafter is not None and model.engine != "native":
+    if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
@@ -278,6 +308,17 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
             ids, max_tokens=max_tokens, eos_ids=eos,
             temperature=temperature, seed=seed, stats_out=stats,
         )
+    elif model.engine == "qwen4":
+        from .qwen4 import stream_qwen4_cuda
+
+        def _qwen4_flat():
+            for chunk in stream_qwen4_cuda(
+                model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
+                drafter=drafter, stats_out=stats,
+            ):
+                yield from chunk
+
+        tokens = _qwen4_flat()
     elif model.engine == "native":
         tokens = _native_tokens(model, ids, max_tokens, eos, blocked_token, drafter, draft_block_size,
                                 temperature, seed, stats)

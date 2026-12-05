@@ -94,6 +94,17 @@ def _add_runtime_args(
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
     parser.add_argument(
+        "--router-mode",
+        default=None,
+        help="router mode for Qwen4 RAM+Flash split models (stock, balanced, sweetspot, turbo, fast)",
+    )
+    parser.add_argument(
+        "--ple-ram-mb",
+        type=float,
+        default=0.0,
+        help="optional RAM budget in MB to pin the hottest Qwen4 Layer-1 PLE n-gram buckets in memory (0 = stream all buckets via parallel pread)",
+    )
+    parser.add_argument(
         "--dense-drafter",
         action="store_true",
         help="keep drafter weights dense float16 instead of 8-bit rows",
@@ -119,6 +130,8 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         full_vocab=args.full_vocab,
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
+        router_mode=getattr(args, "router_mode", None),
+        ple_ram_mb=getattr(args, "ple_ram_mb", 0.0),
     )
 
 
@@ -185,6 +198,10 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         open_kw["codec"] = args.codec
     if getattr(args, "global_kv", None) is not None:
         open_kw["global_kv"] = args.global_kv
+    if getattr(args, "router_mode", None) is not None:
+        open_kw["router_mode"] = args.router_mode
+    if getattr(args, "ple_ram_mb", 0.0):
+        open_kw["ple_ram_mb"] = args.ple_ram_mb
     with open_model(args.model, **open_kw) as (model, tokenizer):
         if args.raw:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -407,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .server import add_serve_args, serve
 
-    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini models)")
+    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini and Qwen4 models)")
     add_serve_args(p_serve)
     p_serve.set_defaults(func=serve)
 

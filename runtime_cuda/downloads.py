@@ -22,10 +22,8 @@ DRAFTER_WEIGHTS = {
 MODEL_FILES = (
     "*.json",
     "*.npz",
-    "steering.safetensors",
-    "weights.safetensors",
-    "embed_tokens.safetensors",
-    "mtp_*.safetensors",
+    "*.safetensors",
+    "*.bin",
     "*.jinja",
     "tokenizer*",
     "vocab.*",

@@ -2727,19 +2727,21 @@ def compute_moe_sorted_offsets(eids_flat: mx.array) -> tuple[mx.array, mx.array]
 
 
 @lru_cache(maxsize=64)
-def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
+def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64, n_experts: int = 128):
     """Single-threadgroup parallel compaction of `eids[0..n_slots-1]` -> `plan[1 + 2 * plan_cap]`."""
     max_per_exp = 8 if plan_cap == 64 else 32
+    n_tg = 128 if n_experts <= 128 else 256
+    n_simds = n_tg // 32
     L = [
         "const uint tid = thread_position_in_threadgroup.x;",
         "const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
         "const uint n_slots = meta[0];",
-        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[8][4], tg_fbase[8];",
-        "for (uint idx = tid; idx < n_slots; idx += 128u) tg_eids[idx] = expert_ids[idx];",
+        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[8][{n_simds}], tg_fbase[8];",
+        f"for (uint idx = tid; idx < n_slots; idx += {n_tg}u) tg_eids[idx] = expert_ids[idx];",
         "threadgroup_barrier(mem_flags::mem_threadgroup);",
         f"uint pk[{max_per_exp // 4}]; for (uint i = 0; i < {max_per_exp // 4}u; i++) pk[i] = 0u;",
         "uint my_cnt = 0u, my_nu = 0u, my_fid = 99u;",
-        "if (tid < 128u) {",
+        f"if (tid < {n_experts}u) {{",
         f"    for (uint s = 0; s < n_slots; s++) {{ if (tg_eids[s] == tid && my_cnt < {max_per_exp}u) {{ pk[my_cnt >> 2] |= (s << ((my_cnt & 3u) * 8u)); my_cnt++; }} }}",
         "    my_nu = (my_cnt + 3u) >> 2;",
         "    if (my_cnt > 0u) my_fid = exp_fid[tid];",
@@ -2748,14 +2750,15 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
     a = L.append
     for fi, fid in enumerate(fids):
         a(f"uint pfx_{fi} = 0u;")
-        a(f"if (tid < 128u) {{ uint u_f = (my_fid == {fid}u) ? my_nu : 0u; pfx_{fi} = simd_prefix_exclusive_sum(u_f); uint ws = simd_sum(u_f); if (lane == 0u) tg_wsum[{fi}][simd] = ws; }}")
+        a(f"if (tid < {n_experts}u) {{ uint u_f = (my_fid == {fid}u) ? my_nu : 0u; pfx_{fi} = simd_prefix_exclusive_sum(u_f); uint ws = simd_sum(u_f); if (lane == 0u) tg_wsum[{fi}][simd] = ws; }} else if (lane == 0u) {{ tg_wsum[{fi}][simd] = 0u; }}")
     a("threadgroup_barrier(mem_flags::mem_threadgroup);")
     a("if (tid == 0u) { uint acc = 0u;")
     for fi in range(len(fids)):
-        a(f"    tg_fbase[{fi}] = acc; acc += tg_wsum[{fi}][0] + tg_wsum[{fi}][1] + tg_wsum[{fi}][2] + tg_wsum[{fi}][3];")
+        ws_sum = " + ".join(f"tg_wsum[{fi}][{s}]" for s in range(n_simds))
+        a(f"    tg_fbase[{fi}] = acc; acc += {ws_sum};")
     a("    plan[0] = acc; }")
     a("threadgroup_barrier(mem_flags::mem_threadgroup);")
-    a("if (tid < 128u && my_cnt > 0u) { uint dst = 0u;")
+    a(f"if (tid < {n_experts}u && my_cnt > 0u) {{ uint dst = 0u;")
     for fi, fid in enumerate(fids):
         a(f"    if (my_fid == {fid}u) {{ uint wb = tg_fbase[{fi}]; for (uint w = 0; w < simd; w++) wb += tg_wsum[{fi}][w]; dst = wb + pfx_{fi}; }}")
     a("    for (uint ui = 0; ui < my_nu; ui++) {")
@@ -2765,8 +2768,9 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
     a("}")
     tag = "_".join(str(f) for f in fids)
     pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
+    ne_sfx = "" if n_experts == 128 else f"_e{n_experts}"
     return mx.fast.metal_kernel(
-        name=f"ink_moe_plan_only_f{tag}{pc_sfx}",
+        name=f"ink_moe_plan_only_f{tag}{pc_sfx}{ne_sfx}",
         input_names=["expert_ids", "exp_fid", "meta"],
         output_names=["plan"],
         source="\n".join(L),
@@ -2774,7 +2778,7 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
 
 
 class UnifiedMoESide:
-    """Packs all 128 experts of one MoE side (`gu` or `dn`) across ALL formats into ONE flat GPU launch."""
+    """Packs all experts (128 Inkling, 256 Qwen4, etc.) of one MoE side (`gu` or `dn`) across ALL formats into ONE flat GPU launch."""
 
     def __init__(
         self,
@@ -2796,6 +2800,8 @@ class UnifiedMoESide:
         assert rg_rows * self.n_rg == self.m_rows, f"m_rows={m_rows} not divisible by n_rg={self.n_rg}"
         mf = np.array(map_fid, dtype=np.int32)
         ml = np.array(map_loc, dtype=np.uint32)
+        n_exp = int(mf.shape[0])
+        self.n_experts = n_exp
         slab_by_fid = {int(fid): (np.array(c, dtype=np.uint32), np.array(s, dtype=np.float16)) for fid, c, s, _, _ in slabs}
         if self.has_nvfp4:
             c_nv, s_nv_u8, out_nv_f32 = nvfp4_slab
@@ -2817,11 +2823,11 @@ class UnifiedMoESide:
         scales_parts.append(np.zeros(64, dtype=np.float16))
 
         if self.n_rg > 1:
-            assert rg_map is not None and rg_map.shape == (128, self.n_rg, 2)
-            rg_fid_arr = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            exp_code_off = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            exp_scale_off = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            for e in range(128):
+            assert rg_map is not None and rg_map.shape == (n_exp, self.n_rg, 2)
+            rg_fid_arr = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            exp_code_off = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            exp_scale_off = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            for e in range(n_exp):
                 for rg in range(self.n_rg):
                     f = int(rg_map[e, rg, 0])
                     loc = int(rg_map[e, rg, 1])
@@ -2829,26 +2835,25 @@ class UnifiedMoESide:
                     rg_fid_arr[idx_rg] = f
                     exp_code_off[idx_rg] = fid_code_base[f] + loc * rg_rows * fid_wpr[f]
                     exp_scale_off[idx_rg] = fid_scale_base[f] + loc * rg_rows
-            # `self.exp_fid` stays shape (128,) for router/prefill expert planners; `self._kern_fid` is passed to MoE kernels!
             self.exp_fid = mx.array(rg_map[:, 0, 0].astype(np.uint32))
             self._kern_fid = mx.array(rg_fid_arr)
-            exp_nv_scale_off = np.zeros(128, dtype=np.uint32)
-            nv_outer_128 = np.zeros(128, dtype=np.float32)
+            exp_nv_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            nv_outer_exp = np.zeros(n_exp, dtype=np.float32)
         else:
-            exp_code_off = np.zeros(128, dtype=np.uint32)
-            exp_scale_off = np.zeros(128, dtype=np.uint32)
-            exp_nv_scale_off = np.zeros(128, dtype=np.uint32)
-            nv_outer_128 = np.zeros(128, dtype=np.float32)
+            exp_code_off = np.zeros(n_exp, dtype=np.uint32)
+            exp_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            exp_nv_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            nv_outer_exp = np.zeros(n_exp, dtype=np.float32)
             spr_nv = self.n_cols // 16
             out_nv_np = np.array(nvfp4_slab[2], dtype=np.float32).reshape(-1) if self.has_nvfp4 else None
-            for e in range(128):
+            for e in range(n_exp):
                 f = int(mf[e])
                 loc = int(ml[e])
                 exp_code_off[e] = fid_code_base[f] + loc * self.m_rows * fid_wpr[f]
                 if f == 7:
                     exp_scale_off[e] = fid_scale_base[7]
                     exp_nv_scale_off[e] = loc * self.m_rows * spr_nv
-                    nv_outer_128[e] = out_nv_np[loc]
+                    nv_outer_exp[e] = out_nv_np[loc]
                 else:
                     exp_scale_off[e] = fid_scale_base[f] + loc * self.m_rows
             self.exp_fid = mx.array(mf.astype(np.uint32))
@@ -2868,7 +2873,7 @@ class UnifiedMoESide:
             s_nv_flat = np.concatenate([np.array(nvfp4_slab[1], dtype=np.uint8).reshape(-1), np.zeros(64, dtype=np.uint8)])
             self.nv_scales = mx.array(s_nv_flat)
             self.exp_nv_scale_off = mx.array(exp_nv_scale_off)
-            self.nv_outer = mx.array(nv_outer_128)
+            self.nv_outer = mx.array(nv_outer_exp)
             self._nv_args = [
                 self.nv_scales, self.exp_nv_scale_off, self.nv_outer,
                 fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"],
@@ -2896,6 +2901,7 @@ class UnifiedMoESide:
         n_slots = int(eids_flat.shape[0])
         if (
             _has_mpp()
+            and self.n_experts == 128
             and not sorted_in
             and not sorted_out
             and (n_slots <= 8 or n_slots > 256)
@@ -2935,10 +2941,11 @@ class UnifiedMoESide:
             # T=2..32 pre-planned lean half-warp mc=4 + low-reg c3/c4 + lpr=8 (avoids 32-token MPP tile padding!)
             plan_cap = 64 if n_slots <= 64 else 256
             if plan is None:
-                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap)(
+                n_tg_p = 128 if self.n_experts <= 128 else 256
+                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
                     inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
-                    grid=(128, 1, 1),
-                    threadgroup=(128, 1, 1),
+                    grid=(n_tg_p, 1, 1),
+                    threadgroup=(n_tg_p, 1, 1),
                     output_shapes=[(1 + 2 * plan_cap,)],
                     output_dtypes=[mx.uint32],
                 )[0]

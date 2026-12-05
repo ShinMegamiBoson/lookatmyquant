@@ -137,6 +137,27 @@ class CLITests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(json.loads(out)["text"], "output")
 
+    def test_qwen4_router_and_ple_flags_forwarded(self):
+        captured = {}
+
+        class FakeRuntime:
+            def stream(self, prompt, **kwargs):
+                yield Chunk(text="391", prompt_tokens=3, generation_tokens=1, finish_reason="stop")
+
+        def fake_load(model, **kwargs):
+            captured["model"] = model
+            captured.update(kwargs)
+            return FakeRuntime()
+
+        with patch("runtime_mlx.cli.Runtime.load", side_effect=fake_load):
+            code, out, err = self.invoke(
+                "generate", "qwen4-split", "--router-mode", "fast", "--ple-ram-mb", "128", "-p", "17*23", "--json",
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["text"], "391")
+        self.assertEqual(captured["router_mode"], "fast")
+        self.assertEqual(captured["ple_ram_mb"], 128.0)
+
 
 if __name__ == "__main__":
     unittest.main()

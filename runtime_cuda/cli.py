@@ -33,6 +33,9 @@ def _info(args):
                 "default_mode_cuda": manifest.get("default_mode_cuda"),
             }, indent=2, sort_keys=True))
             return 0
+        if str(manifest.get("format", "")).startswith("qwen4-packed"):
+            print(json.dumps({"path": str(path), **manifest}, indent=2, sort_keys=True))
+            return 0
 
     from .inkling.schema import validate_packed_dir
 
@@ -60,6 +63,10 @@ def benchmark_result(args):
         open_kw["codec"] = args.codec
     if getattr(args, "global_kv", None) is not None:
         open_kw["global_kv"] = args.global_kv
+    if getattr(args, "router_mode", None) is not None:
+        open_kw["router_mode"] = args.router_mode
+    if getattr(args, "ple_ram_mb", 0.0):
+        open_kw["ple_ram_mb"] = args.ple_ram_mb
     with open_model(args.model, **open_kw) as (model, tokenizer):
         load_seconds = time.perf_counter() - started
         if args.tokens is not None:
@@ -67,9 +74,12 @@ def benchmark_result(args):
         else:
             tpl = getattr(tokenizer, "chat_template", "") or ""
             if "reasoning_effort" in tpl:
+                eff = args.reasoning_effort
+                if eff == "none" and "'off'" in tpl and "'none'" not in tpl:
+                    eff = "off"
                 inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
                                                        tokenize=False, add_generation_prompt=True,
-                                                       reasoning_effort=args.reasoning_effort)
+                                                       reasoning_effort=eff)
             else:
                 try:
                     inputs = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
@@ -163,6 +173,8 @@ def main(argv=None):
     bench.add_argument("--drafter")
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="global KV cache mode (e.g. fp16, q8_0, k2v1, lm4_3)")
+    bench.add_argument("--router-mode", default=None, help="router mode for Qwen4 RAM+Flash split packs (stock, balanced, sweetspot, turbo, fast)")
+    bench.add_argument("--ple-ram-mb", type=float, default=0.0, help="optional RAM budget in MB to pin the hottest Qwen4 PLE n-gram buckets (0 = parallel pread only)")
     bench.add_argument("--draft-block-size", type=int, default=2)
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)
