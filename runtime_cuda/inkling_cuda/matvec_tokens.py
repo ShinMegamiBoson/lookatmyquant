@@ -163,7 +163,7 @@ def _tokens():
             "    add.u64 %rd14, %rd14, %rd18;",
         ]
     lines += ["DONE:", "    ret;", "}", ""]
-    p.write_bytes((src.rstrip("\n") + "\n" + "\n".join(lines)).replace("\n", "\r\n").encode())
+    p.write_bytes((src.rstrip("\n") + "\n" + "\n".join(lines)).encode())
 
 
 def _routed():
@@ -394,7 +394,7 @@ def _routed():
     for T in (8, 4, 2, 1):
         L += emit_pass(T)
     L += ["DONE:", "    ret;", "}", ""]
-    p.write_bytes((src.rstrip("\n") + "\n" + "\n".join(L)).replace("\n", "\r\n").encode())
+    p.write_bytes((src.rstrip("\n") + "\n" + "\n".join(L)).encode())
 
 
 if __name__ == "__main__":

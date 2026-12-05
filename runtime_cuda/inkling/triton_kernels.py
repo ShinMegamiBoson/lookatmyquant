@@ -23,15 +23,45 @@ KIND_TRELLIS, KIND_LM8, KIND_LM6, KIND_NVFP4 = 0, 1, 2, 3
 # made the decode the bulk of an Inkling prefill; 64 measured 453 -> 673 tok/s on 8k tokens (RTX 3090 Ti), same tokens.
 # 128 needs 120 KB of shared memory against a 99 KB limit. A format whose 64-row tile does not fit falls back to 16.
 PREFILL_BLOCK_T = 64
-_SMALL_BLOCK_ONLY: set[str] = set()
+_SMALL_BLOCK_ONLY: set[tuple[str, str]] = set()
+_LARGE_BLOCK_CAPABLE: dict[str, bool] = {}
 
 
-def prefill_block_t(fmt: str) -> int:
-    return 16 if fmt in _SMALL_BLOCK_ONLY or fmt == "nvfp4" else PREFILL_BLOCK_T  # nvfp4: untested at 64
+def _device_key(device: torch.device | str | None) -> str:
+    if device is None:
+        return ""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(dev)
 
 
-def mark_small_block_only(fmt: str) -> None:
-    _SMALL_BLOCK_ONLY.add(fmt)
+def _supports_large_block(device: torch.device | str | None) -> bool:
+    """BLOCK_T=64 requires Ampere+ (SM 80) TF32 tensor cores; on Turing (SM 75) it spills registers and slows 6-23x."""
+    if not torch.cuda.is_available():
+        return True
+    dev = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+    if dev.type != "cuda":
+        return True
+    key = _device_key(dev)
+    if key not in _LARGE_BLOCK_CAPABLE:
+        _LARGE_BLOCK_CAPABLE[key] = torch.cuda.get_device_capability(dev)[0] >= 8
+    return _LARGE_BLOCK_CAPABLE[key]
+
+
+def prefill_block_t(fmt: str, device: torch.device | str | None = None) -> int:
+    if (
+        fmt == "nvfp4"
+        or not _supports_large_block(device)
+        or (fmt, _device_key(device)) in _SMALL_BLOCK_ONLY
+        or (fmt, "") in _SMALL_BLOCK_ONLY
+    ):
+        return 16  # nvfp4: untested at 64; SM < 80: spills registers at 64
+    return PREFILL_BLOCK_T
+
+
+def mark_small_block_only(fmt: str, device: torch.device | str | None = None) -> None:
+    _SMALL_BLOCK_ONLY.add((fmt, _device_key(device)))
 
 
 @triton.jit
@@ -155,12 +185,12 @@ def packed_matmul(
     `fmt="nvfp4"`: codes `[E, m, n/2]` uint8, `scales` the block scales `[E, m, n/16]` uint8, `levels` the outer
     scales `[E]` float32; X is the UNROTATED activation. `BLOCK_T` must match the blocks of `block_pairs` when given;
     left out, a dense call takes `prefill_block_t(fmt)` from 64 rows and 16 below."""
-    if BLOCK_T is None and block_expert is None and x.shape[0] >= PREFILL_BLOCK_T and prefill_block_t(fmt) > 16:
+    if BLOCK_T is None and block_expert is None and x.shape[0] >= PREFILL_BLOCK_T and prefill_block_t(fmt, x.device) > 16:
         try:
-            return packed_matmul(x, codes, scales, fmt, m, n, lut, levels, None, None, None, x_div, prefill_block_t(fmt),
-                                 BLOCK_M, BLOCK_N, out, precise)
+            return packed_matmul(x, codes, scales, fmt, m, n, lut, levels, None, None, None, x_div,
+                                 prefill_block_t(fmt, x.device), BLOCK_M, BLOCK_N, out, precise)
         except OutOfResources:  # raised compiling, before the launch writes anything
-            mark_small_block_only(fmt)
+            mark_small_block_only(fmt, x.device)
     BLOCK_T = BLOCK_T or 16
     if BLOCK_M is None or BLOCK_N is None:
         from .tuning import tuning_for

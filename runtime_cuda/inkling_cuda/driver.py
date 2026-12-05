@@ -169,7 +169,7 @@ class Cuda:
         )
 
     def routed_project(self, x, experts, out, slots, x_div, rows, width, descriptors, mapping, *, batch=1, stride=0, groups=1, group_rows=None, expert_count=None):
-        if batch > 1 and expert_count and MATVEC_TOKENS and batch <= ROUTED_MAX_TOKENS:
+        if batch > 1 and expert_count and MATVEC_TOKENS and batch <= ROUTED_MAX_TOKENS and slots <= 256:
             # One block per (row tile, expert): each selected expert is decoded once for every token that chose it.
             self.launch(
                 self.kernel_routed_tokens, ((rows + 3) // 4, expert_count, 1), 128,

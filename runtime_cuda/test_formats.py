@@ -36,21 +36,40 @@ def _t(a: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(a)).to(DEV)
 
 
+def _rht_ref_f64(x: np.ndarray, s: np.ndarray, A: np.ndarray, B: np.ndarray, *, out: bool) -> np.ndarray:
+    """Exact float64 Kronecker-factored RHT: equivalent to x @ R.T (in) or x @ R (out) without materializing n x n."""
+    n = x.shape[-1]
+    a, b = A.shape[0], B.shape[0]
+    inv_sqrt = 1.0 / math.sqrt(n)
+    if not out:
+        xs = (x * s).reshape(-1, a, b)
+        return (A @ xs @ B.T).reshape(x.shape) * inv_sqrt
+    z = (A.T @ x.reshape(-1, a, b) @ B).reshape(x.shape)
+    return z * (s * inv_sqrt)
+
+
 @pytest.mark.parametrize("rows", [3, 200])  # under and over RHT_KERNEL_MAX_ROWS: Triton kernel, then the matmul form
-@pytest.mark.parametrize("n", [5120, 6144, 17408, 2304])  # Qwen3.5/3.8 widths and Inkling's
+@pytest.mark.parametrize("n", [2304, 3072, 5120, 6144, 17408])  # Inkling and Qwen3.5/3.8 widths
 def test_rht_paths_match_kron(n, rows):
     A, B = hadamard_factors_np(n)
     rng = np.random.default_rng(n + rows)
     s = rng.choice([-1.0, 1.0], size=(2, n))
     x = rng.standard_normal((2, rows, n))
-    R = [np.kron(A, B) * si[None, :] / math.sqrt(n) for si in s]
+    if n <= 3072:
+        R = [np.kron(A, B) * si[None, :] / math.sqrt(n) for si in s]
+        want_in = [x[i] @ R[i].T for i in range(2)]
+        want_out = [x[i] @ R[i] for i in range(2)]
+    else:
+        # Materializing 17408x17408 float64 takes >2.4 GB per matrix; use the exact factored float64 Kronecker product.
+        want_in = [_rht_ref_f64(x[i], s[i], A, B, out=False) for i in range(2)]
+        want_out = [_rht_ref_f64(x[i], s[i], A, B, out=True) for i in range(2)]
     xs, ss = _t(x.astype(np.float32)), _t(s.astype(np.float32))
-    assert np.abs(rht_in(xs[0], ss[0]).double().cpu().numpy() - x[0] @ R[0].T).max() < 1e-4
-    assert np.abs(rht_out(xs[0], ss[0]).double().cpu().numpy() - x[0] @ R[0]).max() < 1e-4
+    assert np.abs(rht_in(xs[0], ss[0]).double().cpu().numpy() - want_in[0]).max() < 1e-4
+    assert np.abs(rht_out(xs[0], ss[0]).double().cpu().numpy() - want_out[0]).max() < 1e-4
     got = rht_in_stack(xs, ss).double().cpu().numpy()
-    assert max(np.abs(got[i] - x[i] @ R[i].T).max() for i in range(2)) < 1e-4
+    assert max(np.abs(got[i] - want_in[i]).max() for i in range(2)) < 1e-4
     got = rht_out_stack(xs, ss).double().cpu().numpy()
-    assert max(np.abs(got[i] - x[i] @ R[i]).max() for i in range(2)) < 1e-4
+    assert max(np.abs(got[i] - want_out[i]).max() for i in range(2)) < 1e-4
 
 
 @pytest.mark.parametrize("n", [2304, 1152, 3072, 1024, 384])

@@ -145,9 +145,19 @@ torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limi
 
 
 @functools.lru_cache(maxsize=None)
-def _inductor_handles_bf16() -> bool:
+def _inductor_handles_bf16(device_index: int | None = None) -> bool:
     """Inductor refuses graphs with bf16 inputs or outputs below SM 80 (Turing and older)."""
-    return not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] >= 8
+    if not torch.cuda.is_available():
+        return True
+    idx = torch.cuda.current_device() if device_index is None else device_index
+    return torch.cuda.get_device_capability(idx)[0] >= 8
+
+
+def _cuda_device_index(args, kwargs) -> int | None:
+    for v in (*args, *kwargs.values()):
+        if isinstance(v, torch.Tensor) and v.is_cuda:
+            return v.device.index
+    return None
 
 
 def _fused(fn):
@@ -166,7 +176,7 @@ def _fused(fn):
         try:
             return compiled(*args, **kwargs)
         except RuntimeError as error:
-            if _inductor_handles_bf16() or "found no compiled frames" not in str(error):
+            if _inductor_handles_bf16(_cuda_device_index(args, kwargs)) or "found no compiled frames" not in str(error):
                 raise
             eager = True
             return fn(*args, **kwargs)
@@ -894,7 +904,9 @@ class PackedMoE:
             if pairs.numel() == 0:
                 continue
             fmt = "nvfp4" if mat is None else mat.fmt
-            for bt in dict.fromkeys((prefill_block_t(fmt), self.BLOCK_T)):  # 64-token blocks, 16 if the tile won't fit
+            # Only step up to 64-token blocks once experts average >32 pairs; sparse short prompts are 2.5x slower at 64.
+            want_bt = prefill_block_t(fmt, x_raw.device) if pairs.numel() > n_local * 32 else self.BLOCK_T
+            for bt in dict.fromkeys((want_bt, self.BLOCK_T)):  # 64-token blocks, 16 if sparse or the tile won't fit
                 be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
                 bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
                 try:
@@ -907,7 +919,7 @@ class PackedMoE:
                 except OutOfResources:  # raised compiling, before anything is written to y
                     if bt == self.BLOCK_T:
                         raise
-                    mark_small_block_only(fmt)
+                    mark_small_block_only(fmt, x_raw.device)
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:

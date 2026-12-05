@@ -694,6 +694,7 @@ def main() -> None:
     test_network_auth_and_generation_admission()
     test_ui_page_and_same_origin_requests()
     test_engine_keeps_a_model_thread_across_clients()
+    test_anthropic_system_role_messages_join_the_system_prompt()
     test_anthropic_messages_endpoint()
     test_openai_responses_endpoint()
     test_repetition_guard()

@@ -303,9 +303,8 @@ def anthropic_to_openai(req: dict) -> dict:
         role = m.get("role")
         content = m.get("content")
         if role == "system":
-            # Claude Code sends some instructions as system-role messages; chat templates (Qwen3.5's raises) accept
-            # system text only first, so it joins the system prompt.
-            # ponytail: moved to the top, so a per-turn system message costs the prefix cache that turn.
+            # Some Anthropic clients send system-role entries inside `messages`; chat templates accept system text
+            # only at the start, so fold them into the leading system prompt.
             text = _anthropic_text_blocks(content)
             if text:
                 extra_system.append(text)
