@@ -116,7 +116,10 @@ def _ple_row_nbytes(fmt: str, dim: int) -> int:
     raise ValueError(fmt)
 
 
-def _make_mini_qwen4_fixture(base_dir: Path) -> tuple[Path, Path, Path]:
+def _make_mini_qwen4_fixture(
+    base_dir: Path, *,
+    expert_formats: tuple[str, ...] = ("rtr3", "rtr2", "rtr4", "lm6", "lm5", "lm4", "lm8", "nvfp4r"),
+) -> tuple[Path, Path, Path]:
     """Create tiny valid `qwen4-packed-1`, `qwen4-packed-1-split`, and `qwen4-drafter-nvfp4r-1` dirs."""
     torch.manual_seed(2026)
     rng = np.random.default_rng(2026)
@@ -323,7 +326,6 @@ def _make_mini_qwen4_fixture(base_dir: Path) -> tuple[Path, Path, Path]:
     split_steering["split.ram_mask"] = torch.from_numpy(ram_mask.astype(np.uint8))
 
     lin_fmts = ["lm8", "lm6", "lm5", "lm4", "rtr4", "rtr3", "rtr2", "nvfp4r"]
-    exp_fmts = ["rtr3", "rtr2", "rtr4", "lm6", "lm5", "lm4", "lm8", "nvfp4r"]
     fmt_i = 0
 
     for li in range(N_LAYERS):
@@ -412,8 +414,8 @@ def _make_mini_qwen4_fixture(base_dir: Path) -> tuple[Path, Path, Path]:
         dn_bkts: dict[str, list] = {}
 
         for e in range(E):
-            gf = exp_fmts[e % len(exp_fmts)]
-            df = exp_fmts[(e + 3) % len(exp_fmts)]
+            gf = expert_formats[e % len(expert_formats)]
+            df = expert_formats[(e + 3) % len(expert_formats)]
             gpd = _quant_pack(2 * I_MOE, H, gf, seed=gu_seed_in + 2 * e, in_seed=gu_seed_in, out_rot=(gf != "nvfp4r"))
             dpd = _quant_pack(H, I_MOE, df, seed=gu_seed_in + 2 * e + 1, in_seed=gu_seed_in + 2 * e + 2, out_rot=(df != "nvfp4r"))
             gu_fmt_arr[e] = FMT_TO_ID[gf]
@@ -734,12 +736,43 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
                     self.assertEqual(c.cap, 128)
                     self.assertEqual(next(iter(c.qsa_k_raw.values())).nbytes, ring_size)
                     if mode == "host_q8":
+                        self.assertFalse(c.uses_uva_host)
+                        self.assertIsNotNone(c.host_staging)
+                        self.assertFalse(c.k_ring)
                         self.assertTrue(all(x.device.type == "cpu" for x in [*c.k_cache.values(), *c.v_cache.values()]))
                         np.testing.assert_array_equal(results[mode], results["q8_0"])
 
-    def test_auto_budget_aliases_and_loader_precedence(self):
-        from runtime_cuda import open_model
+    def test_auto_kv(self):
         from runtime_cuda.qwen4 import Qwen4CUDAModel, Qwen4Config
+
+        model = object.__new__(Qwen4CUDAModel)
+        model.kv_mode, model.device = "auto", torch.device("cuda:0")
+        model.config = Qwen4Config.from_dict({})
+        n, gib = 65_535, 1 << 30
+        for batch in (1, 2):
+            # The final four-token group is allocated in full.
+            tokens = 65_536 * batch
+            bf16 = 21_120 * tokens + gib
+            q8 = 11_520 * tokens + 3 * gib // 4
+            q4 = 6_400 * tokens + 3 * gib // 4
+            for available, mode in ((bf16, "bf16"), (bf16 - 1, "q8_0"),
+                                    (q8, "q8_0"), (q8 - 1, "q4_0"),
+                                    (q4, "q4_0"), (q4 - 1, "host_q8")):
+                with (self.subTest(batch=batch, available=available),
+                      patch("torch.cuda.mem_get_info", return_value=(available - 32, 8 * gib)),
+                      patch("torch.cuda.memory_reserved", return_value=64),
+                      patch("torch.cuda.memory_allocated", return_value=32),
+                      redirect_stderr(StringIO()) as stderr):
+                    self.assertEqual(model.resolve_kv_mode(n, batch_size=batch), mode)
+                    expected = "" if mode == "bf16" else (
+                        f"[qwen4] auto global_kv -> {mode} (free VRAM {available / gib:.2f} GiB for {n} ctx)\n"
+                    )
+                    self.assertEqual(stderr.getvalue(), expected)
+        model.device = torch.device("cpu")
+        self.assertEqual(model.resolve_kv_mode(n), "bf16")
+
+    def test_kv_aliases_and_loader_precedence(self):
+        from runtime_cuda import open_model
         from runtime_cuda.qwen4.codec import normalize_qwen4_kv
         from runtime_mlx.runtime import load
 
@@ -753,19 +786,6 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
         for alias in ("host", "q8_host"):
             self.assertEqual(normalize_qwen4_kv(alias, cuda=True), "host_q8")
 
-        model = object.__new__(Qwen4CUDAModel)
-        model.kv_mode, model.device = "auto", torch.device("cuda:0")
-        model.config = Qwen4Config.from_dict({})
-        n, gib = 65536, 1 << 30
-        for available, mode in ((21120 * n + gib, "bf16"), (21120 * n + gib - 1, "q8_0"),
-                                (11520 * n + 3 * gib // 4, "q8_0"), (11520 * n + 3 * gib // 4 - 1, "host_q8")):
-            with (patch("torch.cuda.mem_get_info", return_value=(available - 32, 8 * gib)),
-                  patch("torch.cuda.memory_reserved", return_value=64), patch("torch.cuda.memory_allocated", return_value=32),
-                  redirect_stderr(StringIO()) as stderr):
-                self.assertEqual(model.resolve_kv_mode(n), mode)
-                self.assertEqual(len(stderr.getvalue().splitlines()), int(mode != "bf16"))
-        model.device = torch.device("cpu")
-        self.assertEqual(model.resolve_kv_mode(n), "bf16")
         with (patch("transformers.AutoTokenizer.from_pretrained"), patch("runtime_cuda.qwen4.Qwen4CUDAModel") as ctor,
               patch.dict(os.environ, {"LAMQ_CUDA_GLOBAL_KV": "host", "LAMQ_GLOBAL_KV": "q4"})):
             for explicit, expected in ((None, "host_q8"), ("q8", "q8_0")):

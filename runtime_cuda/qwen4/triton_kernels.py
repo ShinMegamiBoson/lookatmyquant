@@ -13,6 +13,9 @@ All kernels are 100% deterministic and CUDA-Graph capturable, with bit-exact PyT
 """
 from __future__ import annotations
 
+import os
+import threading
+
 import torch
 import torch.nn.functional as F
 
@@ -25,7 +28,70 @@ except Exception:
     HAS_TRITON = False
 
 
+HOST_Q8_RING_CAP = 4096
+HOST_Q8_RING_MARGIN = 8
+
+
 if HAS_TRITON:
+
+    @triton.jit
+    def _probe_cuda_uva_kernel(host, readback):
+        i = tl.arange(0, 16)
+        tl.store(host + i, (i + 1).to(tl.int8), cache_modifier=".wt")
+        tl.debug_barrier()
+        # Read a different lane's byte. The .cv load refetches system memory even on an L2 hit.
+        j = (i + 1) % 16
+        tl.store(readback + j, tl.load(host + j, cache_modifier=".cv"))
+
+    @triton.jit
+    def _q8_max(a, b):
+        return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+    @triton.jit
+    def _quantize_q8_block(x):
+        x = x.to(tl.float32)
+        amax = tl.reduce(tl.abs(x), 0, _q8_max)
+        # ATen divides by a CPU scalar using its FP32 reciprocal. Its tensor/tensor
+        # division uses FP32 division. Substituting a reciprocal there can change ties.
+        scale = tl.maximum(amax, 1e-8, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
+        q = tl.extra.cuda.libdevice.rint(tl.div_rn(x, scale))
+        return tl.clamp(q, -127.0, 127.0, propagate_nan=tl.PropagateNan.ALL).to(tl.int8), scale.to(tl.float16)
+
+    @triton.jit(do_not_specialize=["start_pos"])
+    def _write_kv_q8_uva_kernel(
+        k_new, v_new, pos_ptr, k_host, v_host, ks_host, vs_host, k_ring, v_ring, ks_ring, vs_ring,
+        start_pos, cap, sk_b, sk_h, sk_t, sk_d, sv_b, sv_h, sv_t, sv_d, sp,
+        H: tl.constexpr, D: tl.constexpr, T: tl.constexpr, RING_CAP: tl.constexpr, DEVICE_POS: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        bh = tl.program_id(1).to(tl.int64)
+        g = tl.program_id(2)
+        b, h = bh // H, bh % H
+        d = 32 * g + tl.arange(0, 32)
+        if DEVICE_POS:
+            p = tl.load(pos_ptr + t * sp).to(tl.int64)
+        else:
+            p = start_pos + t
+        k = tl.load(k_new + b * sk_b + h * sk_h + t * sk_t + d.to(tl.int64) * sk_d)
+        v = tl.load(v_new + b * sv_b + h * sv_h + t * sv_t + d.to(tl.int64) * sv_d)
+        kq, ks = _quantize_q8_block(k)
+        vq, vs = _quantize_q8_block(v)
+        valid = (p >= 0) & (p < cap)
+        row = bh * cap + p
+        tl.store(k_host + row * D + d, kq, mask=valid)
+        tl.store(v_host + row * D + d, vq, mask=valid)
+        tl.store(ks_host + row * (D // 32) + g, ks, mask=valid)
+        tl.store(vs_host + row * (D // 32) + g, vs, mask=valid)
+
+        # Only the last ringful owns ring slots, even if one prefill spans several laps.
+        hot = valid
+        if T > RING_CAP:
+            hot = valid & (t >= T - RING_CAP)
+        slot = bh * RING_CAP + p % RING_CAP
+        tl.store(k_ring + slot * D + d, kq, mask=hot)
+        tl.store(v_ring + slot * D + d, vq, mask=hot)
+        tl.store(ks_ring + slot * (D // 32) + g, ks, mask=hot)
+        tl.store(vs_ring + slot * (D // 32) + g, vs, mask=hot)
 
     @triton.jit
     def _q4_dn_conv1d_silu_bt1_kernel(
@@ -576,41 +642,49 @@ if HAS_TRITON:
         buf_ptr, sc_ptr,
         tok64, d_offs, m2,
         s_n, s_d, ss_n, ss_d,
-        KV_MODE: tl.constexpr,
+        ring_ptr, ring_sc_ptr, ring_row, in_ring,
+        D: tl.constexpr, KV_MODE: tl.constexpr, HAS_RING: tl.constexpr,
     ):
         """Load one `[BLOCK_N, D_PAD]` K or V tile as exact FP32 values; masked elements never touch memory."""
+        row = buf_ptr + tok64 * s_n
         if KV_MODE == 0:
-            x = tl.load(buf_ptr + tok64[:, None] * s_n + d_offs[None, :] * s_d, mask=m2, other=0.0).to(tl.float32)
+            x = tl.load(row[:, None] + d_offs[None, :] * s_d, mask=m2, other=0.0).to(tl.float32)
         else:
+            sc_row = sc_ptr + tok64 * ss_n
+            if HAS_RING:
+                # Select the address before the load. Each valid lane fetches one tier only.
+                row = tl.where(in_ring, ring_ptr + ring_row * D, row)
+                sc_row = tl.where(in_ring, ring_sc_ptr + ring_row * (D // 32), sc_row)
             if KV_MODE == 1:
-                raw = tl.load(buf_ptr + tok64[:, None] * s_n + d_offs[None, :] * s_d, mask=m2, other=0).to(tl.float32)
+                raw = tl.load(row[:, None] + d_offs[None, :] * s_d, mask=m2, other=0).to(tl.float32)
             else:
                 # Channel 2i sits in the low nibble of byte i, channel 2i+1 in the high nibble, both biased by 8.
                 byte = tl.load(
-                    buf_ptr + tok64[:, None] * s_n + (d_offs // 2)[None, :] * s_d, mask=m2, other=0
+                    row[:, None] + (d_offs // 2)[None, :] * s_d, mask=m2, other=0
                 ).to(tl.int32)
                 odd = (d_offs % 2) == 1
                 raw = (tl.where(odd[None, :], byte // 16, byte % 16) - 8).to(tl.float32)
             sc = tl.load(
-                sc_ptr + tok64[:, None] * ss_n + (d_offs // 32)[None, :] * ss_d, mask=m2, other=0.0
+                sc_row[:, None] + (d_offs // 32)[None, :] * ss_d, mask=m2, other=0.0
             ).to(tl.float32)
             x = raw * sc
         return x
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["ring_min_pos"])
     def _q4_qsa_attn_kernel(
         q_ptr,      # [B, H, T, D] any float dtype, arbitrary strides
         k_ptr,      # [B, H_KV, CAP, D_store] bf16 / int8 / uint8 (or any float when KV_MODE == 0), arbitrary strides
         v_ptr,
         ks_ptr,     # [B, H_KV, CAP, D // 32] float scales (unused when KV_MODE == 0)
         vs_ptr,
+        k_ring, v_ring, ks_ring, vs_ring,
         topg_ptr,   # [B, T, G] int32 / int64 group IDs, arbitrary strides (unused when DENSE)
         pos_ptr,    # [T] int32 / int64 query positions
         tail_ptr,   # [B, T] int32 / int64 first token of each query's tail group (only when HAS_TAIL)
         valid_ptr,  # [B, T, G] uint8 validity of each group ID (only when HAS_VALID)
         out_ptr,    # [B, H, T, D] contiguous
         scale,
-        G, CAP, T,
+        G, CAP, T, ring_min_pos,
         sqb, sqh, sqt, sqd,
         skb, skh, skn, skd,
         svb, svh, svn, svd,
@@ -628,6 +702,10 @@ if HAS_TRITON:
         KV_SPLIT: tl.constexpr,
         Q_SPLIT: tl.constexpr,
         DENSE: tl.constexpr,
+        HAS_RING: tl.constexpr,
+        RING_CAP: tl.constexpr,
+        RING_MARGIN: tl.constexpr,
+        DYNAMIC_RING: tl.constexpr,
         HAS_TAIL: tl.constexpr,
         HAS_VALID: tl.constexpr,
         OUT_KIND: tl.constexpr,
@@ -642,6 +720,12 @@ if HAS_TRITON:
         t64 = t.to(tl.int64)
 
         pos = tl.load(pos_ptr + t).to(tl.int32)
+        if HAS_RING:
+            if DYNAMIC_RING:
+                # Account for every token already written by this replay, including verify lookahead.
+                ring_lo = tl.load(pos_ptr + T - 1).to(tl.int32) - (RING_CAP - RING_MARGIN)
+            else:
+                ring_lo = ring_min_pos
         comp_g = (pos + 1) // GS
         n_tail = (pos + 1) - comp_g * GS
         if HAS_TAIL:
@@ -702,9 +786,16 @@ if HAS_TRITON:
                 ok = ok & (tok >= 0) & (tok < CAP)
             tok64 = tok.to(tl.int64)
             m2 = ok[:, None] & d_ok[None, :]
+            if HAS_RING:
+                ring_row = pid.to(tl.int64) * RING_CAP + tok % RING_CAP
+                in_ring = ok & (tok >= ring_lo)
+            else:
+                ring_row = 0
+                in_ring = False
 
             if KV_SPLIT:
-                k_f = _q4_kv_tile_f32(k_base, ks_base, tok64, d_offs, m2, skn, skd, sksn, sksd, KV_MODE)
+                k_f = _q4_kv_tile_f32(k_base, ks_base, tok64, d_offs, m2, skn, skd, sksn, sksd,
+                                      k_ring, ks_ring, ring_row, in_ring, D, KV_MODE, HAS_RING)
                 k_hi = k_f.to(tl.bfloat16)
                 k_lo = (k_f - k_hi.to(tl.float32)).to(tl.bfloat16)
                 qk = tl.dot(q_hi, tl.trans(k_hi))
@@ -726,7 +817,8 @@ if HAS_TRITON:
             p_hi = p.to(tl.bfloat16)
             p_lo = (p - p_hi.to(tl.float32)).to(tl.bfloat16)
             if KV_SPLIT:
-                v_f = _q4_kv_tile_f32(v_base, vs_base, tok64, d_offs, m2, svn, svd, svsn, svsd, KV_MODE)
+                v_f = _q4_kv_tile_f32(v_base, vs_base, tok64, d_offs, m2, svn, svd, svsn, svsd,
+                                      v_ring, vs_ring, ring_row, in_ring, D, KV_MODE, HAS_RING)
                 v_hi = v_f.to(tl.bfloat16)
                 v_lo = (v_f - v_hi.to(tl.float32)).to(tl.bfloat16)
                 acc += tl.dot(p_hi, v_lo)
@@ -1109,19 +1201,121 @@ _QSA_OUT_KIND = {torch.bfloat16: 0, torch.float32: 1, torch.float16: 2}
 _QSA_KV_DTYPE = {1: torch.int8, 2: torch.uint8}
 
 
+_UVA_SUPPORTED: dict[int, bool] = {}
+_UVA_PROBE_LOCK = threading.Lock()
+
+
+def probe_cuda_uva(device) -> bool:
+    """Test Triton's mapped pinned-memory reads and writes once per CUDA device."""
+    if not HAS_TRITON or os.environ.get("LAMQ_QWEN4_HOST_KV_STAGED") == "1":
+        return False
+    try:
+        device = torch.device(device)
+        if device.type != "cuda":
+            return False
+        index = torch.cuda.current_device() if device.index is None else device.index
+    except Exception:
+        return False
+    if index in _UVA_SUPPORTED:
+        return _UVA_SUPPORTED[index]
+    with _UVA_PROBE_LOCK:
+        if index in _UVA_SUPPORTED:
+            return _UVA_SUPPORTED[index]
+        try:
+            with torch.cuda.device(index):
+                host = torch.zeros(16, dtype=torch.int8, device="cpu", pin_memory=True)
+                readback = torch.empty(16, dtype=torch.int8, device=torch.device("cuda", index))
+                result = torch.empty_like(host, pin_memory=True)
+                _probe_cuda_uva_kernel[(1,)](host, readback, num_warps=1)
+                result.copy_(readback, non_blocking=True)
+                torch.cuda.current_stream(index).synchronize()
+            expected = torch.arange(1, 17, dtype=torch.int8, device="cpu")
+            _UVA_SUPPORTED[index] = torch.equal(host, expected) and torch.equal(result, expected)
+        except Exception:
+            _UVA_SUPPORTED[index] = False
+    return _UVA_SUPPORTED[index]
+
+
+def _validate_q8_ring(device, backing, ring, batch, heads, dim, ring_cap, *, writing):
+    if ring_cap <= 0 or dim <= 0 or dim % 32:
+        raise ValueError("q8 rings need a positive capacity and a head dimension divisible by 32")
+    if backing[0].ndim != 4:
+        raise ValueError("q8 backing buffers need shape [batch, heads, capacity, channels]")
+    cap = backing[0].shape[2]
+    for i, (cold, hot) in enumerate(zip(backing, ring)):
+        width = dim if i < 2 else dim // 32
+        dtype = torch.int8 if i < 2 else torch.float16
+        if (hot is None or hot.device != device or hot.dtype != dtype or not hot.is_contiguous()
+                or hot.shape != (batch, heads, ring_cap, width)):
+            raise ValueError("q8 rings need matching contiguous CUDA keys, values and FP16 scales")
+        if (cold is None or cold.dtype != dtype or cold.shape != (batch, heads, cap, width)
+                or cold.stride(-1) != 1 or (writing and not cold.is_contiguous())):
+            raise ValueError("q8 backing buffers need matching keys, values and FP16 scales")
+        if cold.device.type != "cpu" or not cold.is_pinned():
+            raise ValueError("host q8 backing buffers must be pinned CPU tensors")
+
+
+def write_kv_q8_uva(k_new, v_new, pos_t, k_host, v_host, ks_host, vs_host,
+                    k_ring, v_ring, ks_ring, vs_ring, ring_cap=HOST_Q8_RING_CAP):
+    """Write consecutive [B,H,T,D] rows to pinned q8 storage and the recent-token ring.
+
+    pos_t is either the integer prefill start or a CUDA vector of T consecutive positions.
+    Probe the device when allocating the cache. Keep the pinned buffers alive until the
+    stream finishes using them.
+    """
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is unavailable")
+    if (not k_new.is_cuda or v_new.device != k_new.device or v_new.shape != k_new.shape or k_new.ndim != 4
+            or not k_new.is_floating_point() or not v_new.is_floating_point()):
+        raise ValueError("k_new and v_new must be floating [B,H,T,D] tensors on the same CUDA device")
+    batch, heads, length, dim = k_new.shape
+    host = k_host, v_host, ks_host, vs_host
+    ring = k_ring, v_ring, ks_ring, vs_ring
+    _validate_q8_ring(k_new.device, host, ring, batch, heads, dim, ring_cap, writing=True)
+    cap = k_host.shape[2]
+    device_pos = isinstance(pos_t, torch.Tensor)
+    if device_pos:
+        if pos_t.device != k_new.device or pos_t.shape != (length,) or pos_t.dtype not in (torch.int32, torch.int64):
+            raise ValueError("pos_t must contain one CUDA integer position per token")
+        start, pos_ptr, pos_stride = 0, pos_t, pos_t.stride(0)
+    else:
+        if not isinstance(pos_t, int) or not 0 <= pos_t <= cap - length:
+            raise ValueError("prefill start and length must fit the host cache")
+        start, pos_ptr, pos_stride = pos_t, None, 0
+    if batch and heads and length:
+        with torch.cuda.device(k_new.device):
+            # CUDA's x grid dimension can accommodate prefills longer than 65,535 tokens.
+            _write_kv_q8_uva_kernel[(length, batch * heads, dim // 32)](
+                k_new, v_new, pos_ptr, *host, *ring, start, cap, *k_new.stride(), *v_new.stride(), pos_stride,
+                H=heads, D=dim, T=length, RING_CAP=ring_cap, DEVICE_POS=device_pos, num_warps=1,
+            )
+
+
 def _as_index(x: torch.Tensor) -> torch.Tensor:
     return x if x.dtype in (torch.int32, torch.int64) else x.to(torch.int32)
 
 
 def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,
-                tail_base, valid_groups, out_dtype, dense):
+                tail_base, valid_groups, out_dtype, dense, k_ring, v_ring, ks_ring, vs_ring, ring_cap, ring_min_pos):
     if not HAS_TRITON:
         raise RuntimeError("Triton is unavailable")
-    if not (q.is_cuda and k_buf.is_cuda and v_buf.is_cuda):
-        raise ValueError("q, k_buf and v_buf must be on the GPU; stage host KV before calling")
+    has_ring = k_ring is not None
+    if not q.is_cuda:
+        raise ValueError("q must be on the GPU")
+    if not has_ring and (k_buf.device != q.device or v_buf.device != q.device):
+        raise ValueError("stage host KV before calling attention without a ring")
     B, H, T, D = (int(s) for s in q.shape)
     h_kv, cap = int(k_buf.shape[1]), int(k_buf.shape[2])
     mode = int(kv_mode_id)
+    if has_ring:
+        if mode != 1:
+            raise ValueError("the host ring requires q8_0")
+        if any(x is not None and x.device != q.device for x in (pos_t, top_g, tail_base, valid_groups)):
+            raise ValueError("ring attention positions, group indices and masks must be on the query's CUDA device")
+        _validate_q8_ring(q.device, (k_buf, v_buf, k_scale, v_scale), (k_ring, v_ring, ks_ring, vs_ring),
+                          B, h_kv, D, ring_cap, writing=False)
+    elif v_ring is not None or ks_ring is not None or vs_ring is not None:
+        raise ValueError("all four q8 ring buffers must be provided together")
     if H % h_kv or tuple(v_buf.shape) != tuple(k_buf.shape) or int(k_buf.shape[0]) != B:
         raise ValueError(f"mismatched attention shapes q={tuple(q.shape)} k={tuple(k_buf.shape)} v={tuple(v_buf.shape)}")
     if mode == 0:
@@ -1135,6 +1329,8 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
             raise ValueError(f"kv_mode_id {mode} needs {_QSA_KV_DTYPE[mode]} K/V of width {stored} and head_dim % 32 == 0")
         if k_scale is None or v_scale is None or tuple(k_scale.shape) != (B, h_kv, cap, D // 32) or v_scale.shape != k_scale.shape:
             raise ValueError("quantized K/V need [B, H_kv, cap, head_dim // 32] scales")
+        if not has_ring and (k_scale.device != q.device or v_scale.device != q.device):
+            raise ValueError("stage host scales before calling attention without a ring")
         kv_split = True
     else:
         raise ValueError(f"kv_mode_id must be 0 (bf16), 1 (q8_0) or 2 (q4_0), got {kv_mode_id!r}")
@@ -1165,13 +1361,15 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
     n_rep = H // h_kv
     with torch.cuda.device(q.device):
         _q4_qsa_attn_kernel[(B * h_kv, T)](
-            q, k_buf, v_buf, k_scale, v_scale, groups, pos, tail, valid, out,
-            float(scale), G, cap, T,
+            q, k_buf, v_buf, k_scale, v_scale, k_ring, v_ring, ks_ring, vs_ring, groups, pos, tail, valid, out,
+            float(scale), G, cap, T, ring_min_pos,
             *q.stride(), *k_buf.stride(), *v_buf.stride(), *k_scale.stride(), *v_scale.stride(), *g_strides,
             H=H, H_KV=h_kv, N_REP=n_rep, R_PAD=max(16, triton.next_power_of_2(n_rep)),
             D=D, D_PAD=max(16, triton.next_power_of_2(D)), GS=int(gs), KV_MODE=mode,
             KV_SPLIT=kv_split, Q_SPLIT=(q.dtype != torch.bfloat16), DENSE=bool(dense),
             HAS_TAIL=(tail_base is not None), HAS_VALID=(valid_groups is not None),
+            HAS_RING=has_ring, RING_CAP=ring_cap, RING_MARGIN=HOST_Q8_RING_MARGIN,
+            DYNAMIC_RING=(has_ring and ring_min_pos is None),
             OUT_KIND=_QSA_OUT_KIND[out_dtype], BLOCK_N=_QSA_BLOCK_N, num_warps=4,
         )
     return out
@@ -1192,6 +1390,8 @@ def qsa_sparse_attn_fwd(
     tail_base: torch.Tensor | None = None,     # [B, T] index in k_buf of each query's first tail token
     valid_groups: torch.Tensor | None = None,  # [B, T, G] bool: which top_g entries to attend
     out_dtype: torch.dtype | None = None,
+    k_ring=None, v_ring=None, ks_ring=None, vs_ring=None,
+    ring_cap: int = 0, ring_min_pos: int | None = None,
 ) -> torch.Tensor:
     """Attend each query to its selected `gs`-token groups plus its own incomplete tail group; returns `[B, H, T, D]`.
 
@@ -1205,13 +1405,16 @@ def qsa_sparse_attn_fwd(
     `valid_groups` says which entries are real, and `tail_base` gives where each query's tail group starts in it.
     `pos_t` stays the true position because it sets the tail length.
 
+    A q8 host cache can serve recent rows from four contiguous CUDA ring buffers. Pass the oldest resident
+    position in `ring_min_pos` for prefill. Graph replay derives it from the last device position.
+
     One program serves all `H // H_kv` query heads of a `(batch, kv head, query)` triple, so every K/V tile is
     loaded and dequantized once. Sums are FP32; the result is rounded to `out_dtype` (default: `q.dtype`).
     No host synchronization happens here, so the call can be captured in a CUDA graph and replayed after
     `pos_t`, `top_g`, `q` and the cache change in place.
     """
     return _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,
-                       tail_base, valid_groups, out_dtype, False)
+                       tail_base, valid_groups, out_dtype, False, k_ring, v_ring, ks_ring, vs_ring, ring_cap, ring_min_pos)
 
 
 def qwen4_dense_quant_attn_fwd(
@@ -1225,6 +1428,8 @@ def qwen4_dense_quant_attn_fwd(
     kv_mode_id: int,
     *,
     out_dtype: torch.dtype | None = None,
+    k_ring=None, v_ring=None, ks_ring=None, vs_ring=None,
+    ring_cap: int = 0, ring_min_pos: int | None = None,
 ) -> torch.Tensor:
     """Causal attention of query `t` over tokens `0 .. pos_t[t]`, for contexts within the indexer budget.
 
@@ -1232,4 +1437,4 @@ def qwen4_dense_quant_attn_fwd(
     program stops at its own position, so a graph captured at full capacity does not pay for unused cache rows.
     """
     return _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, None, pos_t, scale, 1, kv_mode_id,
-                       None, None, out_dtype, True)
+                       None, None, out_dtype, True, k_ring, v_ring, ks_ring, vs_ring, ring_cap, ring_min_pos)

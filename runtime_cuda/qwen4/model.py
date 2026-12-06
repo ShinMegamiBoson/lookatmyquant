@@ -17,6 +17,7 @@ import json
 import math
 import sys
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -44,6 +45,8 @@ from .codec import (
 )
 from .triton_kernels import (
     HAS_TRITON,
+    HOST_Q8_RING_CAP,
+    HOST_Q8_RING_MARGIN,
     fused_hc_combine,
     fused_hc_mix_and_inj,
     fused_qwen4_deltanet_decode_bt1,
@@ -53,6 +56,8 @@ from .triton_kernels import (
     fused_silu_div,
     fused_swiglu_split,
     int8_row_gemv,
+    probe_cuda_uva,
+    write_kv_q8_uva,
 )
 
 
@@ -911,8 +916,18 @@ class Qwen4Cache:
             raise ValueError("quantized Qwen4 KV requires head_dim divisible by 32")
         self.kv_mode = kv_mode
         self.kv_mode_id = 1 if kv_mode == "host_q8" else KV_MODES.index(kv_mode)
-        self.host_staging = HostKVStaging(self.device) if kv_mode == "host_q8" else None
-        kv_options = dict(device="cpu", pin_memory=self.device.type == "cuda") if self.host_staging else dict(device=self.device)
+        host_kv = kv_mode == "host_q8"
+        self.uses_uva_host: bool = host_kv and probe_cuda_uva(self.device)
+        if self.uses_uva_host:
+            if self.device.index is None:
+                self.device = torch.device("cuda", torch.cuda.current_device())
+            # Raw Triton launches don't register their stream with PyTorch's pinned allocator.
+            # Finish any outstanding accesses before it can recycle this cache's host memory.
+            weakref.finalize(self, torch.cuda.synchronize, self.device)
+        self.host_staging = HostKVStaging(self.device) if host_kv and not self.uses_uva_host else None
+        self.ring_cap = HOST_Q8_RING_CAP if self.uses_uva_host else 0
+        self._ring_evicted_before = 0
+        kv_options = dict(device="cpu", pin_memory=self.device.type == "cuda") if host_kv else dict(device=self.device)
         kv_dtype = (torch.bfloat16, torch.int8, torch.uint8)[self.kv_mode_id]
         kv_shape = (self.batch_size, cfg.num_key_value_heads, self.cap,
                     cfg.head_dim // 2 if self.kv_mode_id == 2 else cfg.head_dim)
@@ -928,6 +943,10 @@ class Qwen4Cache:
         self.v_cache: dict[int, torch.Tensor] = {}
         self.k_scale: dict[int, torch.Tensor] = {}
         self.v_scale: dict[int, torch.Tensor] = {}
+        self.k_ring: dict[int, torch.Tensor] = {}
+        self.v_ring: dict[int, torch.Tensor] = {}
+        self.k_ring_scale: dict[int, torch.Tensor] = {}
+        self.v_ring_scale: dict[int, torch.Tensor] = {}
         self.qsa_k_raw: dict[int, torch.Tensor] = {}
         self.qsa_k_cmp: dict[int, torch.Tensor] = {}
         # PLE layer states
@@ -948,6 +967,12 @@ class Qwen4Cache:
                 if self.kv_mode_id:
                     self.k_scale[li] = torch.zeros(scale_shape, dtype=torch.float16, **kv_options)
                     self.v_scale[li] = torch.zeros(scale_shape, dtype=torch.float16, **kv_options)
+                if self.uses_uva_host:
+                    ring_shape = (*kv_shape[:2], self.ring_cap, cfg.head_dim)
+                    self.k_ring[li] = torch.empty(ring_shape, dtype=torch.int8, device=self.device)
+                    self.v_ring[li] = torch.empty_like(self.k_ring[li])
+                    self.k_ring_scale[li] = torch.empty((*ring_shape[:3], cfg.head_dim // 32), dtype=torch.float16, device=self.device)
+                    self.v_ring_scale[li] = torch.empty_like(self.k_ring_scale[li])
                 self.qsa_k_raw[li] = torch.zeros((self.batch_size, self.raw_ring, cfg.indexer_head_dim), dtype=torch.bfloat16, device=self.device)
                 self.qsa_k_cmp[li] = torch.zeros((self.batch_size, n_grp, cfg.indexer_head_dim), dtype=torch.bfloat16, device=self.device)
 
@@ -1001,6 +1026,7 @@ class Qwen4Cache:
             for li, prev in prev_ple_ctx.items():
                 seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
                 self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
+        self._rewind_ring(start_pos + n_keep)
         self.seen_tokens = start_pos + n_keep
 
     def ensure_capacity(self, needed: int) -> None:
@@ -1009,6 +1035,9 @@ class Qwen4Cache:
         gs = self.cfg.indexer_compress_ratio
         new_cap = max(needed, self.cap + min(self.cap, 4096))
         new_cap = ((new_cap + gs - 1) // gs) * gs
+        if self.uses_uva_host:
+            # Triton may still be writing the pinned allocations that grow() reads and replaces.
+            torch.cuda.current_stream(self.device).synchronize()
         self._cg_map.clear()
 
         def grow(buffers, axis, size):
@@ -1028,10 +1057,52 @@ class Qwen4Cache:
 
         self.cap = new_cap
 
+    def _kv_buffers(self, li):
+        return self.k_cache[li], self.v_cache[li], self.k_scale.get(li), self.v_scale.get(li)
+
+    def _ring_buffers(self, li):
+        return self.k_ring[li], self.v_ring[li], self.k_ring_scale[li], self.v_ring_scale[li]
+
+    def _ring_min_pos(self, end, dynamic):
+        """A wrapped graph derives its lower bound from the replay's device positions."""
+        if dynamic and end > self.ring_cap:
+            return None
+        return max(self._ring_evicted_before, end - self.ring_cap)
+
+    def _fill_ring(self, start, end):
+        """Restore at most one window from pinned storage in at most two contiguous spans."""
+        while start < end:
+            slot = start % self.ring_cap
+            count = min(end - start, self.ring_cap - slot)
+            for li in self.k_ring:
+                for host, ring in zip(self._kv_buffers(li), self._ring_buffers(li)):
+                    # Per-head spans transfer directly on the stream, even when the full
+                    # [B,H] slice is strided. A CPU contiguous() could race a pending write.
+                    for src, dst in zip(host.flatten(0, 1), ring.flatten(0, 1)):
+                        dst[slot:slot + count].copy_(src[start:start + count], non_blocking=True)
+            start += count
+
+    def _rewind_ring(self, end):
+        if not self.uses_uva_host or self.seen_tokens <= end:
+            return
+        # A rejected proposal already reused its slot. Eager attention must read the evicted
+        # prefix from the host. Graphs leave an eight-token margin for normal verify widths.
+        self._ring_evicted_before = max(self._ring_evicted_before, self.seen_tokens - self.ring_cap)
+        first = max(0, end - self.ring_cap)
+        # Rewinds into the first window must also make its oldest rows resident again.
+        # Beyond that window, only a longer rewind can exceed the graph's margin.
+        if self._ring_evicted_before > (0 if end <= self.ring_cap else first + HOST_Q8_RING_MARGIN):
+            self._fill_ring(first, min(end, self._ring_evicted_before))
+            self._ring_evicted_before = first
+
     def write_kv(self, li, k, v, start, pos_t):
         from .attention import quantize_kv
 
-        buffers = (self.k_cache[li], self.v_cache[li], self.k_scale.get(li), self.v_scale.get(li))
+        buffers = self._kv_buffers(li)
+        if self.uses_uva_host:
+            write_kv_q8_uva(k, v, start if pos_t is None else pos_t,
+                            *buffers, *self._ring_buffers(li), ring_cap=self.ring_cap)
+            return buffers
         if self.kv_mode_id:
             k, ks = quantize_kv(k, self.kv_mode)
             v, vs = quantize_kv(v, self.kv_mode)
@@ -1071,6 +1142,7 @@ class Qwen4Cache:
         }
 
     def restore_state(self, snap: dict[str, Any]) -> None:
+        self._rewind_ring(snap["seen"])
         self.seen_tokens = snap["seen"]
         for k, v in snap["qsa_k_raw"].items():
             self.qsa_k_raw[k].copy_(v)
@@ -1102,6 +1174,8 @@ class Qwen4Cache:
         n = self.seen_tokens
         if n_tokens is not None and n_tokens != n:
             raise ValueError(f"recurrent state is at {n} tokens; snapshot at the desired prefix boundary")
+        if self.uses_uva_host:
+            torch.cuda.current_stream(self.device).synchronize()
         snap = {key: buf.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
                 for key, buf in self._snapshot_views(n)}
         snap["seen_tokens"] = torch.tensor([n], dtype=torch.int64)
@@ -1114,12 +1188,18 @@ class Qwen4Cache:
         n = int(snap["seen_tokens"].item())
         if n < 0 or int(snap["kv_mode"].item()) != KV_MODES.index(self.kv_mode):
             raise ValueError("incompatible Qwen4 snapshot length or KV mode")
+        if self.uses_uva_host and n <= self.cap:
+            # Reusing a live cache can race pending UVA reads/writes. Growth already waits.
+            torch.cuda.current_stream(self.device).synchronize()
         self.ensure_capacity(n)
         for key, dest in self._snapshot_views(n):
             if key not in snap or snap[key].shape != dest.shape or snap[key].dtype != dest.dtype:
                 raise ValueError(f"incompatible Qwen4 snapshot tensor {key!r}")
         for key, dest in self._snapshot_views(n):
             dest.copy_(snap[key])
+        if self.uses_uva_host:
+            self._ring_evicted_before = max(0, n - self.ring_cap)
+            self._fill_ring(self._ring_evicted_before, n)
         self.seen_tokens = n
 
 
@@ -1424,11 +1504,16 @@ class Qwen4DecoderLayer:
         pos = (torch.arange(start_pos, start_pos + T, device=x.device) if pos_t is None
                else pos_t.long())
         end = start_pos + T
+        ring = None
+        ring_min_pos = None
         if cache is None:
             buffers = (k_new, v_new, None, None)
             raw = cmp = None
         else:
             buffers = cache.write_kv(self.layer_idx, k_new, v_new, start_pos, pos if dynamic else None)
+            if cache.uses_uva_host:
+                ring = cache._ring_buffers(self.layer_idx)
+                ring_min_pos = cache._ring_min_pos(end, dynamic)
             raw = cache.qsa_k_raw[self.layer_idx]
             cmp = cache.qsa_k_cmp[self.layer_idx]
             ik = ik.to(raw.dtype)
@@ -1480,7 +1565,7 @@ class Qwen4DecoderLayer:
             q, iq, compressed, buffers, pos.int(), self.cfg.indexer_budget, gs,
             cache.kv_mode_id if cache is not None else 0,
             cache.host_staging if cache is not None else None,
-            end=end, dynamic=dynamic, sparse=use_qsa_sparse,
+            end=end, dynamic=dynamic, sparse=use_qsa_sparse, ring=ring, ring_min_pos=ring_min_pos,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().reshape(B, T, -1)
         attn_out = attn_out * torch.sigmoid(gate)
@@ -1566,6 +1651,8 @@ class Qwen4CUDAModel:
                 i, lt, layer_metas[i], self.steering, self.luts, self.config, self.device,
                 ple_reader=self.ple_reader, cold_store=self.cold_store,
             ))
+        # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
+        self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
 
         self.final_mixer = Qwen4GatedResidual(
             "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.config, self.device, use_combine=False
@@ -1625,7 +1712,14 @@ class Qwen4CUDAModel:
         if rows * (2 * cfg.head_dim) + index_bytes + gib <= available:
             return "bf16"
         q8_bytes = rows * (cfg.head_dim + 2 * (cfg.head_dim // 32)) + index_bytes
-        mode = "q8_0" if q8_bytes + 3 * gib // 4 <= available else "host_q8"
+        q4_bytes = rows * (cfg.head_dim // 2 + 2 * (cfg.head_dim // 32)) + index_bytes
+        reserve = 3 * gib // 4
+        if q8_bytes + reserve <= available:
+            mode = "q8_0"
+        elif q4_bytes + reserve <= available:
+            mode = "q4_0"
+        else:
+            mode = "host_q8"
         print(f"[qwen4] auto global_kv -> {mode} (free VRAM {available / gib:.2f} GiB for {max_seq} ctx)", file=sys.stderr)
         return mode
 
@@ -1713,8 +1807,9 @@ class Qwen4CUDAModel:
             use_cuda_graph
             and self.device.type == "cuda"
             and (not self.is_split)
+            and self._graph_safe_experts
             and cache is not None
-            and cache.kv_mode != "host_q8"
+            and (cache.kv_mode != "host_q8" or cache.uses_uva_host)
             and logits_mode != "none"
             and B == 1
             and 1 <= T <= 4
@@ -1723,6 +1818,10 @@ class Qwen4CUDAModel:
             assert cache is not None
             use_qsa_sparse = end_pos > self.config.indexer_budget
             cg_key = (T, use_qsa_sparse, cache.cap, bool(record_hist), self._rope_len)
+            if cache.uses_uva_host:
+                # Before the first wrap even the oldest rows are resident. After it,
+                # replays use device positions and reserve space for rejected proposals.
+                cg_key += (cache._ring_min_pos(end_pos, dynamic=True),)
             ent = cache._cg_map.get(cg_key)
             pos_vec = torch.arange(start_pos, start_pos + T, dtype=torch.long, device=self.device)
             if ent is None:

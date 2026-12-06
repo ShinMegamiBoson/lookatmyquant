@@ -121,13 +121,13 @@ def _attention_kernel(q, k, v, ks, vs, groups, pos, scale, gs, mode_id, **kwargs
     return qsa_attention_torch(q, k, v, ks, vs, groups, pos, scale, gs, mode_id, **kwargs)
 
 
-def _dense_attention(q, k, v, ks, vs, pos, gs, mode_id, *, dynamic=False):
+def _dense_attention(q, k, v, ks, vs, pos, gs, mode_id, *, dynamic=False, **ring):
     """Causal dense attention over the small, eligible prefix."""
     batch, heads, length, dim = q.shape
     scale = dim ** -0.5
     key_count = k.shape[2]
     if mode_id and q.is_cuda and triton_kernels.HAS_TRITON:
-        return triton_kernels.qwen4_dense_quant_attn_fwd(q, k, v, ks, vs, pos, scale, mode_id)
+        return triton_kernels.qwen4_dense_quant_attn_fwd(q, k, v, ks, vs, pos, scale, mode_id, **ring)
     output_dtype = q.dtype
     if mode_id:
         q = q.float()
@@ -234,9 +234,17 @@ class HostKVStaging:
         return out
 
 
-def attend(q, iq, compressed, buffers, pos, budget, gs, mode_id, host, *, end, dynamic, sparse):
+def attend(q, iq, compressed, buffers, pos, budget, gs, mode_id, host, *, end, dynamic, sparse,
+           ring=None, ring_min_pos=None):
     """Dispatch by actual context length in eager mode, or by the captured graph's budget class."""
     k, v, ks, vs = buffers
+    ring_args = {}
+    if ring is not None:
+        rk, rv, rks, rvs = ring
+        # A static chunk has already written all its tokens, including any sparse suffix.
+        # Both parts of a split must use the same lower bound.
+        ring_args = dict(k_ring=rk, v_ring=rv, ks_ring=rks, vs_ring=rvs,
+                         ring_cap=rk.shape[2], ring_min_pos=ring_min_pos)
     length = q.shape[2]
     if dynamic:
         dense_len = 0 if sparse else length
@@ -251,7 +259,8 @@ def attend(q, iq, compressed, buffers, pos, budget, gs, mode_id, host, *, end, d
             pieces.append(host.dense(dense_q, buffers, dense_pos, gs, dense_end))
         else:
             prefix = tuple(buf[:, :, :dense_end] if buf is not None else None for buf in buffers)
-            pieces.append(_dense_attention(dense_q, *prefix, dense_pos, gs, mode_id, dynamic=dynamic))
+            pieces.append(_dense_attention(dense_q, *prefix, dense_pos, gs, mode_id,
+                                           dynamic=dynamic, **ring_args))
     if dense_len < length:
         sparse_q, sparse_pos = q[:, :, dense_len:], pos[dense_len:]
         groups = select_qsa_groups(iq[:, dense_len:], compressed, sparse_pos, budget, gs)
@@ -259,5 +268,5 @@ def attend(q, iq, compressed, buffers, pos, budget, gs, mode_id, host, *, end, d
             pieces.append(host.sparse(sparse_q, buffers, groups, sparse_pos, gs))
         else:
             pieces.append(_attention_kernel(sparse_q, k, v, ks, vs, groups, sparse_pos,
-                                            q.shape[-1] ** -0.5, gs, mode_id))
+                                            q.shape[-1] ** -0.5, gs, mode_id, **ring_args))
     return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=2)

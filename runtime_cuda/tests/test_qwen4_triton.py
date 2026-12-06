@@ -7,6 +7,7 @@ brute-force float64 oracle that applies a dense `[B, T, cap]` mask, at FP32 outp
 from __future__ import annotations
 
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,8 @@ GPU = torch.cuda.is_available() and tk.HAS_TRITON
 NEEDS_GPU = unittest.skipUnless(GPU, "needs CUDA and Triton")
 MODES = {"bf16": 0, "q8_0": 1, "q4_0": 2}
 FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "test_qwen4_runtime.py"
+STAGED_ENV = "LAMQ_QWEN4_HOST_KV_STAGED"
+RING_CAP = 4096
 
 
 def quantize(x: torch.Tensor, mode_id: int):
@@ -123,6 +126,12 @@ def make_case(seed, mode, *, B=1, H=16, h_kv=2, D=256, T=1, kv_len=96, budget=16
 
 def run_sparse(c, **kwargs):
     return tk.qsa_sparse_attn_fwd(c.q, c.k, c.v, c.ks, c.vs, c.top_g, c.pos, c.scale, c.gs, c.mode_id, **kwargs)
+
+
+def uva_buffers(device_buffers):
+    host = tuple(torch.empty(x.shape, dtype=x.dtype, device="cpu", pin_memory=True) for x in device_buffers)
+    ring = tuple(x.new_empty((*x.shape[:2], RING_CAP, x.shape[-1])) for x in device_buffers)
+    return host, ring
 
 
 def delta_rule_loop(q, k, v, beta, decay, S):
@@ -351,6 +360,115 @@ class QsaSparseAttnTests(unittest.TestCase):
 
 
 @NEEDS_GPU
+@patch.dict(os.environ, {STAGED_ENV: "0"})
+class HostQ8KernelTests(unittest.TestCase):
+    def test_probe_and_staged_override(self):
+        device = torch.device("cuda:0")
+        self.assertTrue(tk.probe_cuda_uva(device))
+        with patch.dict(os.environ, {STAGED_ENV: "1"}):
+            self.assertFalse(tk.probe_cuda_uva(device))
+        self.assertTrue(tk.probe_cuda_uva(device))
+
+    def test_writer_matches_device_q8_bits_through_wrap(self):
+        from runtime_cuda.qwen4.attention import quantize_kv
+
+        self.assertTrue(tk.probe_cuda_uva(torch.device(DEV)))
+        n, d = 4201, 64
+        pos = torch.arange(n, device=DEV)
+        hot_slots = pos[-RING_CAP:] % RING_CAP
+        gen = torch.Generator(device=DEV).manual_seed(201)
+        for width, dtype in ((1, torch.bfloat16), (4, torch.float32), (128, torch.bfloat16)):
+            with self.subTest(width=width, dtype=dtype):
+                k = torch.randn((2, n, 2, 2 * d), generator=gen, device=DEV, dtype=dtype).transpose(1, 2)[..., ::2]
+                v = torch.randn((2, 2, n, 3 * d), generator=gen, device=DEV, dtype=dtype)[..., 1::3]
+                self.assertFalse(k.is_contiguous())
+                self.assertFalse(v.is_contiguous())
+                ties = torch.tensor([127, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0] * 4, device=DEV)
+                for x, sign in ((k, 1), (v, -1)):
+                    x[0, 0, ::7, :32] = sign * ties          # ties round to the even integer
+                    x[0, 0, ::7, 32:] = sign * ties / 127   # rounding the scale to FP16 first changes codes
+                    x[1, 0, ::11, :32] = 0
+                    x[1, 1, ::13, 32:] *= 1e-10            # exercise the minimum FP32 scale
+                kq, ks = quantize_kv(k, "q8_0")
+                vq, vs = quantize_kv(v, "q8_0")
+                reference = (kq, vq, ks, vs)
+                host, ring = uva_buffers(reference)
+                # Switch to the requested launch width on both sides of the physical wrap.
+                first = RING_CAP - max(1, width // 2)
+                last = first + max(2, width)
+                for lo, hi, step in ((0, first, 128), (first, last, width), (last, n, 128)):
+                    for start in range(lo, hi, step):
+                        rows = slice(start, min(start + step, hi))
+                        positions = start if width == 128 else pos[rows]
+                        tk.write_kv_q8_uva(k[:, :, rows], v[:, :, rows], positions, *host, *ring, ring_cap=RING_CAP)
+                torch.cuda.current_stream().synchronize()  # the writer returns before pinned memory is CPU-readable
+                for original, backing, hot in zip(reference, host, ring):
+                    # Compare the raw half-precision scale bits as well as the signed 8-bit codes.
+                    bits = torch.int16 if original.dtype == torch.float16 else torch.int8
+                    torch.testing.assert_close(backing.view(bits), original.cpu().view(bits), rtol=0, atol=0)
+                    torch.testing.assert_close(hot.index_select(2, hot_slots).view(bits),
+                                               original[:, :, -RING_CAP:].view(bits), rtol=0, atol=0)
+
+    def assert_mixed_reads(self, T):
+        self.assertTrue(tk.probe_cuda_uva(torch.device(DEV)))
+        c = make_case(202, "q8_0", H=4, D=64, T=T, kv_len=6000, budget=24)
+        reference = (c.k, c.v, c.ks, c.vs)
+        host, ring = uva_buffers(reference)
+        cpu_reference = tuple(x.cpu() for x in reference)
+        ring_args = dict(k_ring=ring[0], v_ring=ring[1], ks_ring=ring[2], vs_ring=ring[3], ring_cap=RING_CAP)
+
+        def attend(buffers, **kwargs):
+            return (
+                tk.qsa_sparse_attn_fwd(c.q, *buffers, c.top_g, c.pos, c.scale, c.gs, c.mode_id,
+                                       out_dtype=torch.float32, **kwargs),
+                tk.qwen4_dense_quant_attn_fwd(c.q, *buffers, c.pos, c.scale, c.mode_id,
+                                              out_dtype=torch.float32, **kwargs),
+            )
+
+        def prepare(end, *, dynamic):
+            oldest = end - RING_CAP
+            ring_lo = end - 1 - (RING_CAP - 8) if dynamic else oldest
+            c.pos.copy_(torch.arange(end - T, end, dtype=c.pos.dtype, device=DEV))
+            # Include cold rows, both sides of the cutoff, and a recent completed group.
+            groups = sorted({0, oldest // c.gs, (ring_lo - 1) // c.gs, ring_lo // c.gs, (end - T) // c.gs - 1})
+            c.top_g.fill_(-1)
+            c.top_g[..., :len(groups)] = torch.tensor(groups, dtype=c.top_g.dtype, device=DEV)
+            slots = torch.arange(oldest, end, device=DEV) % RING_CAP
+            for backing, hot, cpu, gpu in zip(host, ring, cpu_reference, reference):
+                bad = float("nan") if gpu.is_floating_point() else -127
+                backing[:, :, :ring_lo].copy_(cpu[:, :, :ring_lo])
+                backing[:, :, ring_lo:].fill_(bad)  # recent rows must come from the GPU
+                hot.index_copy_(2, slots, gpu[:, :, oldest:end])
+                if dynamic:
+                    # Overwrite the physical slots a rejected verify can leave stale. Poison the
+                    # whole safety margin to also catch a cutoff derived from the first query.
+                    hot.index_fill_(2, slots[:ring_lo - oldest], bad)
+            return ring_lo
+
+        def compare(outputs):
+            for kind, actual, expected in zip(("sparse", "dense"), outputs, attend(reference)):
+                self.assertLess((actual - expected).abs().max().item(), 1e-4, kind)
+
+        lo = prepare(6000, dynamic=False)
+        compare(attend(host, **ring_args, ring_min_pos=lo))
+        prepare(5021, dynamic=True)
+        compare(attend(host, **ring_args))  # compile the dynamic kernels before capture
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = attend(host, **ring_args)
+        for end in (6000, 5021, 5998):
+            prepare(end, dynamic=True)
+            graph.replay()
+            compare(outputs)  # .item() also finishes all host reads before the next prepare()
+
+    def test_dense_and_sparse_uva_decode_replay(self):
+        self.assert_mixed_reads(1)
+
+    def test_dense_and_sparse_uva_verify_replay_with_overwritten_slots(self):
+        self.assert_mixed_reads(4)
+
+
+@NEEDS_GPU
 class DeltaNetPrefillTests(unittest.TestCase):
     def assert_matches_loop(self, case):
         q, k, v, beta, decay, S = case
@@ -397,15 +515,20 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         spec.loader.exec_module(module)
         cls._tmp = tempfile.TemporaryDirectory()
         cls.packed = module._make_mini_qwen4_fixture(Path(cls._tmp.name))[0]
+        # The format-coverage fixture uses seven non-NV expert formats. The fused CUDA
+        # router supports up to four. Exercise normal model loading with a compatible pack.
+        cls.graph_packed = module._make_mini_qwen4_fixture(
+            Path(cls._tmp.name) / "graphs", expert_formats=("lm4", "rtr2"),
+        )[0]
 
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def model(self, kv_mode, budget):
+    def model(self, kv_mode, budget, *, packed=None):
         from runtime_cuda.qwen4 import Qwen4CUDAModel
 
-        model = Qwen4CUDAModel(self.packed, device=DEV, kv_mode=kv_mode)
+        model = Qwen4CUDAModel(self.packed if packed is None else packed, device=DEV, kv_mode=kv_mode)
         self.addCleanup(model.close)
         model.config.indexer_budget = budget
         return model
@@ -437,23 +560,27 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         for got, want in zip(states, want_states):
             self.assert_same_direction(got, want, 0.999)
 
+    @patch.dict(os.environ, {STAGED_ENV: "1"})
     def test_host_q8_matches_q8_0_at_4096_tokens(self):
         length, budget = 4096, 2048
         ids = torch.randint(0, 200, (1, length + 8), generator=torch.Generator().manual_seed(4))
 
         def run(kv_mode):
-            model = self.model(kv_mode, budget)
+            model = self.model(kv_mode, budget, packed=self.graph_packed)
             cache = model.make_cache(max_seq=length + 64)
             outputs = [model.prefill(ids[:, :length], cache, chunk=512)[0]]
+            request_graph = kv_mode == "host_q8"  # staged mode must fall back to eager even when requested
             for step in range(4):  # single-token decode past the budget
                 token = ids[:, length + step:length + step + 1]
-                outputs.append(model.forward(token, cache=cache, use_cuda_graph=False))
-            outputs.append(model.forward(ids[:, length + 4:length + 8], cache=cache, use_cuda_graph=False))
+                outputs.append(model.forward(token, cache=cache, use_cuda_graph=request_graph))
+            outputs.append(model.forward(ids[:, length + 4:length + 8], cache=cache, use_cuda_graph=request_graph))
             self.assertEqual(cache.seen_tokens, length + 8)
             return cache, outputs
 
         with patch.object(tk, "qsa_sparse_attn_fwd", wraps=tk.qsa_sparse_attn_fwd) as kernel:
             host_cache, host = run("host_q8")
+        self.assertFalse(host_cache.uses_uva_host)
+        self.assertFalse(host_cache._cg_map)
         staged = [call for call in kernel.call_args_list if call.kwargs.get("valid_groups") is not None]
         self.assertGreater(len(staged), 0)
         self.assertLessEqual(host_cache.host_staging.buffer.nbytes, 8 << 20)
@@ -476,6 +603,119 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         _, exact = run("bf16")
         for got, want in zip(host, exact):
             self.assert_same_direction(got, want, 0.999)
+
+    @patch.dict(os.environ, {STAGED_ENV: "0"})
+    def test_first_window_stays_entirely_on_gpu_after_rollback_across_wrap(self):
+        model = self.model("host_q8", RING_CAP, packed=self.graph_packed)
+        cache = model.make_cache(max_seq=RING_CAP + 8)
+        self.assertTrue(cache.uses_uva_host)
+        cache.ensure_verify_buffers()
+        prompt = torch.randint(0, 200, (1, RING_CAP - 3), generator=torch.Generator().manual_seed(205))
+        model.prefill(prompt, cache, chunk=512)
+        model.forward(torch.tensor([[11]]), cache=cache)
+        short_key, (short_graph, _) = next(iter(cache._cg_map.items()))
+        start = cache.seen_tokens
+        previous = {li: ctx.copy() for li, ctx in cache.ple_ctx.items()}
+        model.forward(torch.tensor([[12, 13, 14, 15]]), cache=cache, record_hist=True)
+        cache.rollback_verify(1, start, previous, [12])
+        self.assertEqual(cache.seen_tokens, RING_CAP - 1)
+        torch.cuda.current_stream().synchronize()
+        for li in cache.k_ring:
+            for backing, hot in zip(cache._kv_buffers(li), cache._ring_buffers(li)):
+                torch.testing.assert_close(hot[:, :, :2].cpu(), backing[:, :, :2], rtol=0, atol=0)
+            # All 4,096 rows are eligible in dense attention. Any cold read will yield NaN.
+            cache.k_scale[li].fill_(float("nan"))
+            cache.v_scale[li].fill_(float("nan"))
+        logits = model.forward(torch.tensor([[19]]), cache=cache)
+        self.assertTrue(torch.isfinite(logits).all().item())
+        self.assertIs(cache._cg_map[short_key][0], short_graph)
+
+    @patch.dict(os.environ, {STAGED_ENV: "0"})
+    def test_uva_with_cpu_expert_routing_uses_eager_execution(self):
+        model = self.model("host_q8", 32)
+        cache = model.make_cache()
+        self.assertTrue(cache.uses_uva_host)
+        self.assertTrue(torch.isfinite(model.forward(torch.tensor([[7]]), cache=cache)).all().item())
+        self.assertFalse(cache._cg_map)
+
+    @patch.dict(os.environ, {STAGED_ENV: "0"})
+    def test_uva_model_prefill_verify_rollback_growth_and_persistent_snapshot(self):
+        from safetensors.torch import load, save
+
+        host_model = self.model("host_q8", 32, packed=self.graph_packed)
+        gpu_model = self.model("q8_0", 32, packed=self.graph_packed)
+        start = 2 * RING_CAP - 2  # chunked prefill laps the ring, then verification crosses its second wrap
+        host = host_model.make_cache(max_seq=start + 64)
+        gpu = gpu_model.make_cache(max_seq=start + 64)
+        self.assertTrue(host.uses_uva_host)
+        self.assertIsNone(host.host_staging)
+        self.assertEqual(host.ring_cap, RING_CAP)
+        ring_fields = (("k_cache", "k_ring"), ("v_cache", "v_ring"),
+                       ("k_scale", "k_ring_scale"), ("v_scale", "v_ring_scale"))
+
+        def ring_pointers(cache):
+            return {(name, li): buf.data_ptr() for _, name in ring_fields for li, buf in getattr(cache, name).items()}
+
+        pointers = ring_pointers(host)
+        prompt = torch.randint(0, 200, (1, start), generator=torch.Generator().manual_seed(203))
+        want, want_hidden = gpu_model.prefill(prompt, gpu, chunk=512)
+        got, got_hidden = host_model.prefill(prompt, host, chunk=512)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        torch.testing.assert_close(got_hidden, want_hidden, rtol=0, atol=0)
+
+        def forward(host_cache, tokens, *, verify=False):
+            ids = torch.tensor([tokens])
+            want = gpu_model.forward(ids, cache=gpu, use_cuda_graph=True, record_hist=verify)
+            got = host_model.forward(ids, cache=host_cache, use_cuda_graph=True, record_hist=verify)
+            return got, want
+
+        proposals = [41, 42, 43, 44]
+        previous = [{li: ctx.copy() for li, ctx in cache.ple_ctx.items()} for cache in (host, gpu)]
+        torch.testing.assert_close(*forward(host, proposals, verify=True), rtol=0, atol=0)
+        self.assertEqual(len(host._cg_map), 1)
+        verify_key, (verify_graph, _) = next(iter(host._cg_map.items()))
+        for cache, ctx in zip((host, gpu), previous):
+            self.assertEqual(cache.seen_tokens, start + 4)
+            cache.rollback_verify(1, start, ctx, proposals[:1])
+            self.assertEqual(cache.seen_tokens, start + 1)
+
+        # The rejected proposals left stale ring slots. Decode at the rolled-back position,
+        # then replay the same four-token graph with new tokens and new positions.
+        torch.testing.assert_close(*forward(host, [113]), rtol=0, atol=0)
+        got, want = forward(host, [117, 114, 118, 119], verify=True)
+        self.assertIs(host._cg_map[verify_key][0], verify_graph)
+        self.assertEqual(len(host._cg_map), 2)
+        # Grow immediately after the replay, while its writes can still be in flight.
+        old_cap = host.cap
+        host.ensure_capacity(old_cap + 1)
+        gpu.ensure_capacity(old_cap + 1)
+        self.assertGreater(host.cap, old_cap)
+        self.assertEqual(ring_pointers(host), pointers)
+        self.assertFalse(host._cg_map)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+        got, want = forward(host, [121])
+        snapshot = load(save(host.snapshot_cpu()))  # round-trip the persistent safetensors representation
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        self.assertEqual(len(host._cg_map), 1)
+        restored = host_model.make_cache(max_seq=host.cap)
+        restored.restore_from_snapshot(snapshot)
+        seen = start + 7
+        self.assertEqual(restored.seen_tokens, seen)
+        self.assertEqual(gpu.seen_tokens, seen)
+        slots = torch.arange(seen - RING_CAP, seen, device=DEV) % RING_CAP
+        for backing_name, ring_name in ring_fields:
+            for li, device_buf in getattr(gpu, backing_name).items():
+                backing = getattr(restored, backing_name)[li]
+                hot = getattr(restored, ring_name)[li]
+                self.assertTrue(backing.is_pinned())
+                self.assertEqual(hot.shape, (*device_buf.shape[:2], RING_CAP, device_buf.shape[-1]))
+                self.assertEqual(hot.device, device_buf.device)
+                torch.testing.assert_close(backing[:, :, :seen], device_buf[:, :, :seen].cpu(), rtol=0, atol=0)
+                torch.testing.assert_close(hot.index_select(2, slots), device_buf[:, :, seen - RING_CAP:seen],
+                                           rtol=0, atol=0)
+        # Only the host model was restored. The device model continues with its uninterrupted cache.
+        torch.testing.assert_close(*forward(restored, [123, 124, 125, 126], verify=True), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

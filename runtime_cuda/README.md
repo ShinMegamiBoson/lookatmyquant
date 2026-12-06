@@ -53,13 +53,13 @@ Qwen4 prefill uses 512-token chunks by default. Set `--prefill-chunk N` to choos
 
 | CUDA `--global-kv` | Key and value storage | GPU bytes per cached token, including the group index |
 | --- | --- | ---: |
-| `auto` (default) | Selects `bf16`, `q8_0`, or `host_q8` from available GPU memory and the requested length | Depends on selected mode |
+| `auto` (default) | Tries `bf16` → `q8_0` → `q4_0` → `host_q8` as available GPU memory decreases for the requested length | Depends on selected mode |
 | `bf16` | 16-bit values on the GPU | 21,120 |
 | `q8_0` | 8-bit values on the GPU | 11,520 |
 | `q4_0` | Packed 4-bit values on the GPU | 6,400 |
-| `host_q8` | 8-bit values in pinned host memory, with selected groups transferred to the GPU | 640 |
+| `host_q8` | 8-bit values in pinned host memory | 640 |
 
-At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. Model weights, recurrent state, transfer buffers, and an optional drafter use additional memory.
+At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With unified virtual addressing (UVA), attention kernels read older rows directly from pinned memory and recent rows from a fixed 4,096-token GPU ring (42.5 MiB for one sequence). This zero-copy path supports CUDA graphs for decode and speculative verification. If the device fails the mapped-memory probe, the runtime uses staged copies. Set `LAMQ_QWEN4_HOST_KV_STAGED=1` to force staging. Model weights, recurrent state, and an optional drafter use additional memory.
 
 `lamq serve MODEL --device cuda --context 131072 --global-kv auto --prompt-cache 2` sets a 131,072-token request limit and keeps two prompt-prefix snapshots for repeated local requests. The MLX runtime supports the same chunk and prompt-cache flags with `bf16`, `q8_0`, or `q4_0` storage.
 
