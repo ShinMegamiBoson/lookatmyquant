@@ -9,11 +9,12 @@ import pytest
 import torch
 
 from runtime_cuda import LoadedModel, stream_tokens
-from runtime_cuda.turbo4 import Turbo4CUDAEngine
+from runtime_cuda.turbo4 import Turbo4CUDAEngine, fullattn
 
 
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
+    monkeypatch.delenv("LAMQ_TURBO4_SPLIT_KV", raising=False)
     monkeypatch.setattr(Turbo4CUDAEngine, "_load_cuda", lambda self, variant: None)
     e = Turbo4CUDAEngine(tmp_path, device="cpu")
     e.M_max = 32
@@ -28,6 +29,37 @@ def engine(tmp_path, monkeypatch):
     e.step0_lp4_buf = torch.zeros(1, 4)
     e.mtp_h0_buf = torch.zeros(1, e.H)
     return e
+
+
+@pytest.mark.parametrize("override,expected", [
+    (None, [False, False, True, True]),
+    ("0", [False] * 4),
+    ("1", [True] * 4),
+])
+def test_split_kv_decode_selection(engine, monkeypatch, override, expected):
+    if override is not None:
+        monkeypatch.setenv("LAMQ_TURBO4_SPLIT_KV", override)
+    for capacity, enabled in zip((128, 4096, 4097, 262144), expected):
+        engine.max_seq = capacity
+        assert engine._use_split_kv_decode() is enabled
+
+
+def _split_workspace(engine):
+    engine._alloc_split_kv_buffers()
+    return engine.q_prep_buf, engine.split_m, engine.split_l, engine.split_acc
+
+
+def test_split_kv_workspace_size(engine):
+    engine.max_seq = 262144
+    assert fullattn.NUM_SPLITS == 32
+    workspace = _split_workspace(engine)
+    assert [b.shape for b in workspace] == [
+        (4, 128, 256), (4, 32, 32, 4), (4, 32, 32, 4), (4, 32, 32, 4, 256),
+    ]
+    assert [b.dtype for b in workspace] == [torch.bfloat16] + [torch.float32] * 3
+    assert all(b.is_contiguous() for b in workspace)
+    storages = {b.untyped_storage().data_ptr(): b.untyped_storage().nbytes() for b in workspace}
+    assert sum(storages.values()) <= 20 * 1024**2
 
 
 @pytest.mark.parametrize("config,limit", [
@@ -88,6 +120,7 @@ def test_cache_growth_and_graph_recapture(engine, monkeypatch):
     def recapture():
         assert e.dense_graph is None
         assert not (e.verify_graphs or e.draft_graphs or e.mtp_sync_graphs)
+        assert e._use_split_kv_decode()
         e.dense_graph = e._capture_graph(warmup)
         for graphs in (e.verify_graphs, e.draft_graphs, e.mtp_sync_graphs):
             graphs["new"] = object()
@@ -107,6 +140,7 @@ def test_cache_growth_and_graph_recapture(engine, monkeypatch):
         e._ensure_seq(262145)
     assert all(a is b for a, b in zip(original, (e.K_all, e.V_all, e.mtp_K, e.mtp_V, e.graph_pool, e.dense_graph)))
     assert not captures
+    assert not e._use_split_kv_decode()
 
     e._ensure_seq(4097, preserve=preserve)
     assert captures == [8192]
@@ -197,14 +231,25 @@ def test_prefill_matches_full_stack(engine, length, fused, temperature):
     assert e.draft_tok_buf[0].item() == expected_tok
 
 
-@pytest.mark.parametrize("mode,first_growth", [("dense", 33), ("autospec32", 35)])
-def test_stream_grows_at_committed_position_and_finishes_at_native_limit(engine, monkeypatch, mode, first_growth):
+@pytest.mark.parametrize("mode", ["dense", "autospec32"])
+@pytest.mark.parametrize("prompt_length,capacity,limit", [(5, 72, 130), (4016, 4096, 4160)])
+def test_stream_grows_at_committed_position_and_finishes_at_native_limit(
+    engine, monkeypatch, mode, prompt_length, capacity, limit,
+):
     e = engine
-    e.max_seq, e.context_limit = 72, 130
+    e.max_seq, e.context_limit = capacity, limit
     e.mtp_variant = "eagle3_v5"
     e.sync_pack_buf = torch.zeros(34, dtype=torch.int32)
+    e.win_nodes_buf = torch.full((32,), -1, dtype=torch.int32)
+    e.acc_toks_buf = torch.full_like(e.win_nodes_buf, -1)
     growth = []
     dense_positions = []
+    verify_positions = []
+    # At 4096, a three-token acceptance starting at 4055 would straddle the dense kernel switch.
+    switch = 4057 if capacity == 4096 else None
+
+    def check_kernel(pos):
+        assert e._use_split_kv_decode() is (switch is not None and pos >= switch)
 
     def prefill(ids, **kwargs):
         e.base_pos_buf.fill_(len(ids))
@@ -221,6 +266,7 @@ def test_stream_grows_at_committed_position_and_finishes_at_native_limit(engine,
     def dense():
         pos = e.base_pos_buf.item()
         assert pos < e.max_seq and e.draft_tok_buf[0].item() == pos
+        check_kernel(pos)
         dense_positions.append(pos)
         e.argmax_buf[0] = pos + 1
         e.base_pos_buf.add_(1)
@@ -229,28 +275,38 @@ def test_stream_grows_at_committed_position_and_finishes_at_native_limit(engine,
         pos = e.base_pos_buf.item()
         assert pos == e.mtp_pos_buf.item() == e.draft_tok_buf[0].item()
         assert pos + e.M_max <= e.max_seq
+        verify_positions.append(pos)
+        for step in range(3):
+            check_kernel(pos + step)
         e.sync_pack_buf[:4] = torch.tensor([3, pos + 1, pos + 2, pos + 3])
         e.base_pos_buf.add_(3)
 
-    def sync():
-        e.mtp_pos_buf.add_(3)
-        e.draft_tok_buf[0] = e.sync_pack_buf[3]
+    def sync(count):
+        e.mtp_pos_buf.add_(count)
+        assert torch.equal(e.base_pos_buf, e.mtp_pos_buf)
+        if count == 1:
+            assert e.win_nodes_buf[0].item() == 0
+            assert e.acc_toks_buf[0].item() == e.mtp_pos_buf.item()
+        e.draft_tok_buf[0] = e.mtp_pos_buf[0]
 
     e.prefill = prefill
     e._ensure_seq = ensure
     e.dense_graph = SimpleNamespace(replay=dense)
     e.verify_graphs = {"dyn32": SimpleNamespace(replay=verify)}
     e.draft_graphs = {"dyn32_d5": SimpleNamespace(replay=lambda: None)}
-    e.mtp_sync_graphs = {3: SimpleNamespace(replay=sync)}
+    e.mtp_sync_graphs = {1: SimpleNamespace(replay=lambda: sync(1)), 3: SimpleNamespace(replay=lambda: sync(3))}
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
-    ids = list(range(5))
-    with pytest.raises(ValueError, match="131 exceeds Turbo4 context limit 130"):
-        list(e.stream_tokens(ids, mode=mode, max_tokens=126))
-    assert list(e.stream_tokens(ids, mode=mode, max_tokens=125)) == list(range(5, 130))
-    assert growth == [(130, first_growth)]
-    assert dense_positions[-1] == 128
+    ids = list(range(prompt_length))
+    with pytest.raises(ValueError, match=f"{limit + 1} exceeds Turbo4 context limit {limit}"):
+        list(e.stream_tokens(ids, mode=mode, max_tokens=limit - prompt_length + 1))
+    assert list(e.stream_tokens(ids, mode=mode, max_tokens=limit - prompt_length)) == list(range(prompt_length, limit))
+    first_growth = switch if switch is not None else (33 if mode == "dense" else 35)
+    assert growth == [(limit, first_growth)]
+    assert dense_positions[-1] == limit - 2
     if mode != "dense":
-        assert all(pos + e.M_max > e.context_limit for pos in dense_positions)
+        assert any(pos < first_growth for pos in verify_positions)
+        assert any(pos >= first_growth for pos in verify_positions)
+        assert all(pos + e.M_max > limit or (switch is not None and pos < switch) for pos in dense_positions)
 
 
 @pytest.mark.parametrize("prefix", [0, 254])
@@ -469,6 +525,25 @@ def test_chunked_target_and_final_only_mtp_match_full_stack(engine, monkeypatch,
     assert e.draft_tok_buf[0].item() == expected_token
 
 
+def test_forced_split_kv_reuses_workspace_across_target_and_mtp(engine, monkeypatch):
+    _install_cpu_prefill_kernels(engine)
+    monkeypatch.setenv("LAMQ_TURBO4_SPLIT_KV", "1")
+    workspace = _split_workspace(engine)
+    attend = engine._k["fa_tree"]
+    calls = []
+
+    def split(*args, **kwargs):
+        assert all(actual is allocated for actual, allocated in zip(kwargs.pop("workspace"), workspace, strict=True))
+        calls.append((kwargs["tree_mode"], args[4].data_ptr()))
+        return attend(*args, **kwargs)
+
+    engine._k.update(fa_split_kv=split, fa_tree=lambda *a, **kw: pytest.fail("Split KV was forced"))
+    ids = [4, 2, 1]
+    engine.prefill(ids, prefill_chunk=1)
+    dense_layers = [(0, k.data_ptr()) for k in engine.K_all]
+    assert calls == dense_layers * len(ids) + [(2, engine.mtp_K.data_ptr())]
+
+
 def test_public_chunk_override_preserves_sampled_prefill_logits(engine, monkeypatch):
     e = engine
     calls = _install_cpu_prefill_kernels(e)
@@ -496,6 +571,156 @@ def cuda_device():
         pytest.skip("Turbo4 kernels require a CUDA device with bfloat16 support")
     pytest.importorskip("cupy")
     return torch.device("cuda", torch.cuda.current_device())
+
+
+class _SplitKVCase:
+    """One attention layer with real kernels, synthetic projections, and a single KV cache."""
+
+    def __init__(self, engine, capacity):
+        engine.max_seq = self.capacity = capacity
+        self.workspace = _split_workspace(engine)
+        self.device = engine.device
+        gen = torch.Generator(device=self.device).manual_seed(743)
+
+        def rand(*shape):
+            return torch.randn(*shape, device=self.device, dtype=torch.bfloat16, generator=gen)
+
+        self.qkv = rand(32, 10240)
+        self.qw, self.kw = (rand(256) * 0.15 for _ in range(2))
+        self.signs = (rand(4096) >= 0).float().mul_(2).sub_(1)
+        engine._inv_freq = 10000.0 ** (-torch.arange(0, 64, 2, device=self.device) / 64)
+        engine._rope_scale = 1.0
+        engine._set_rope_tables(capacity)
+        self.tables = (engine.cos_tab, engine.sin_tab)
+        # Direct BF16 allocation keeps the single layer's full 256K cache at 1 GiB.
+        self.cache = (rand(4, capacity, 256), rand(4, capacity, 256))
+        self.tmp = tuple(self.qkv.new_full((32, 4, 256), torch.nan) for _ in range(2))
+        self.steps = torch.arange(32, dtype=torch.int32, device=self.device)
+        self.single_mask = torch.ones(1, dtype=torch.uint32, device=self.device)
+
+    def prepare(self, qkv, pos, depths, dest, *, write_to_cache):
+        fullattn.sm90_fullattn_kv_prep(qkv, self.kw, *self.tables, pos, depths, *dest,
+                                      max_seq=self.capacity, write_to_cache=write_to_cache)
+
+    def attend(self, qkv, pos, depths, masks, out, *, mode, legacy=False):
+        args = (qkv, self.qw, *self.tables, *self.cache, *(self.tmp if mode == 1 else (None, None)),
+                pos, depths, masks, self.signs, out)
+        if legacy:
+            fullattn.sm90_fullattn_tree_attn_rht128(*args, max_seq=self.capacity, tree_mode=mode)
+        else:
+            fullattn.sm90_fullattn_split_kv_rht128(*args, max_seq=self.capacity, tree_mode=mode,
+                                                  workspace=self.workspace)
+
+    def dense_reference(self, start, paths):
+        """Materialize each branch directly from its QKV rows, independent of masks and K_tmp."""
+        start_gpu = self.steps.new_tensor([start])
+        pos = start_gpu.clone()
+        out = self.qkv.new_full((len(paths), 4096), torch.nan)
+        # One upload for all path indices keeps the host from synchronizing between single-node launches.
+        indices = torch.tensor([node for path in paths for node in path], device=self.device, dtype=torch.long)
+        branches = self.qkv.index_select(0, indices).split([len(path) for path in paths])
+        for row, (path, branch) in enumerate(zip(paths, branches)):
+            self.prepare(branch, start_gpu, self.steps[:len(path)], self.cache, write_to_cache=True)
+            pos.fill_(start + len(path) - 1)
+            node = path[-1]
+            self.attend(self.qkv[node:node+1], pos, self.steps[:1], self.single_mask, out[row:row+1], mode=0)
+        return out
+
+
+@pytest.fixture
+def split_case(engine, cuda_device, monkeypatch):
+    pytest.importorskip("triton")
+    monkeypatch.setenv("LAMQ_TURBO4_SPLIT_KV", "1")
+    engine.device = cuda_device
+    return lambda capacity: _SplitKVCase(engine, capacity)
+
+
+def _path_masks(paths, device):
+    return torch.tensor([sum(1 << slot for slot in path) for path in paths], dtype=torch.uint32, device=device)
+
+
+def _check_split_output(case, qkv, pos, depths, masks, actual, start, paths, *, mode):
+    # Run the old kernel before the dense reference overwrites the suffix of the shared cache.
+    legacy = torch.full_like(actual, torch.nan)
+    case.attend(qkv, pos, depths, masks, legacy, mode=mode, legacy=True)
+    max_abs_diff = (actual.float() - legacy.float()).abs().max().item()
+    assert max_abs_diff < 2e-2, (start, mode, max_abs_diff)
+    expected = case.dense_reference(start, paths)
+    bits, expected_bits = actual.view(torch.int16), expected.view(torch.int16)
+    assert torch.equal(bits, expected_bits), (
+        f"Split KV differs from single-token decode at base={start}, mode={mode}, "
+        f"rows={(bits != expected_bits).any(dim=1).nonzero().flatten().tolist()}"
+    )
+
+
+def test_cuda_split_kv_branched_tree_graph_matches_every_dense_node(split_case):
+    # Three long branches, two sharing a parent below the root. Node 31 sets the high mask bit.
+    parents = [-1, 0, 0, 1, 1, 2] + list(range(3, 29))
+    paths = [[0]]
+    for node, parent in enumerate(parents[1:], 1):
+        paths.append([*paths[parent], node])
+    starts = (0, 60, 127, 16250, 32760)
+    depth = [len(path) - 1 for path in paths]
+    assert all(start + max(depth) >= (start // 64 + 1) * 64 for start in starts[1:])
+    capacity = 262144
+    last_base = capacity - 1 - max(depth)
+    case = split_case(capacity)
+    depths = case.steps.new_tensor(depth)
+    masks = _path_masks(paths, case.device)
+    pos = case.steps.new_zeros(1)
+    out = case.qkv.new_full((32, 4096), torch.nan)
+
+    def tree():
+        case.prepare(case.qkv, pos, depths, case.tmp, write_to_cache=False)
+        case.attend(case.qkv, pos, depths, masks, out, mode=1)
+
+    stream = torch.cuda.Stream(device=case.device)
+    stream.wait_stream(torch.cuda.current_stream(case.device))
+    with torch.cuda.stream(stream):
+        tree()  # Compile and initialize both kernels before capture.
+    torch.cuda.current_stream(case.device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tree()
+
+    # Replay the same graph and same addresses, including a short prefix after all split slots were used.
+    for start in (*starts, last_base, 0):
+        pos.fill_(start)
+        out.fill_(torch.nan)
+        graph.replay()
+        _check_split_output(case, case.qkv, pos, depths, masks, out, start, paths, mode=1)
+
+
+def test_cuda_split_kv_mtp_draft_uses_absolute_temporary_slots(split_case):
+    case = split_case(80)
+    case.signs = None
+    start = 60
+    pos = case.steps.new_tensor([start])
+    # Four beams per level. The current four queries live in slots 24..27 and reuse different parents.
+    paths = [[1, 4, 10, 14, 19, 23, 24], [1, 4, 10, 14, 19, 23, 25],
+             [2, 7, 9, 12, 16, 20, 26], [1, 4, 10, 15, 17, 22, 27]]
+    masks = _path_masks(paths, case.device)
+    for level in range(7):
+        slots = slice(4 * level, 4 * level + 4)
+        depths = torch.full_like(case.steps[:4], level)
+        case.prepare(case.qkv[slots], pos, depths, [buf[slots] for buf in case.tmp], write_to_cache=False)
+
+    qkv = case.qkv[24:28]
+    out = qkv.new_full((4, 4096), torch.nan)
+    case.attend(qkv, pos, depths, masks, out, mode=1)
+    _check_split_output(case, qkv, pos, depths, masks, out, start, paths, mode=1)
+
+
+def test_cuda_split_kv_mtp_sync_matches_sequential_cache(split_case):
+    case = split_case(2133)
+    start = 2041  # The chunk completes tile 31 and wraps to split slot zero.
+    pos = case.steps.new_tensor([start])
+    paths = [list(range(m + 1)) for m in range(32)]
+    masks = _path_masks(paths, case.device)
+    out = case.qkv.new_full((32, 4096), torch.nan)
+    case.prepare(case.qkv, pos, case.steps, case.cache, write_to_cache=True)
+    case.attend(case.qkv, pos, case.steps, masks, out, mode=2)
+    _check_split_output(case, case.qkv, pos, case.steps, masks, out, start, paths, mode=2)
 
 
 @pytest.mark.parametrize("use_signs", [False, True])

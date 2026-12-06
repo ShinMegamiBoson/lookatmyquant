@@ -65,7 +65,9 @@ At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With 
 
 ## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
 
-Turbo4 starts with a 4,096-token cache and grows it on demand up to the model's native 262,144-token context (12.5 GiB allocated at 262,144 capacity, 14.0 GiB peak during growth on H100).
+Turbo4 starts with a 4,096-token cache and grows it on demand up to the model's native 262,144-token context (12.5 GiB allocated at full capacity, 14.0 GiB peak during growth on H100).
+
+Above 4,096 tokens of cache capacity, the target and drafter split cached keys and values across 32 grouped attention reductions sharing one 16.375 MiB workspace across all layers. Set `LAMQ_TURBO4_SPLIT_KV=1` before loading the model to force this path at any capacity, or `0` to use the original attention kernel throughout.
 
 Generation processes 256 prompt tokens per chunk by default. Set `LAMQ_TURBO4_PREFILL_CHUNK` or pass `--prefill-chunk` to override it. A chunk size of 1 selects the token-by-token reference path.
 

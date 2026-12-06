@@ -7,6 +7,7 @@
 5. `sm90_argmax_bf16`: Fast GPU argmax over `[M, V]` bf16 logits (~5 us!).
 
 Chunked prefill uses the same query preparation and output gate around tiled causal attention.
+Long-context decode groups queries sharing a KV head and splits the prefix by absolute tile number.
 """
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ try:
     import triton.language as tl
 except ImportError:
     triton = None
+
+NUM_SPLITS = 32
+_DECODE_TILE = 64
 
 _TURBO_FULLATTN_SRC = r"""
 typedef unsigned int uint32_t;
@@ -170,8 +174,8 @@ __device__ __forceinline__ uint2 pack_h16x4(float f0, float f1, float f2, float 
     return u;
 }
 
-// One warp prepares one query head. Dense attention keeps the result in FP32
-// registers; prefill rounds once when writing its BF16 tensor-core input.
+// One warp prepares one query head. The original decode keeps FP32 registers;
+// the tensor-core paths round once when writing BF16 queries.
 __device__ __forceinline__ void prepare_q_head(
     const uint16_t* q_src, const uint16_t* QW_bf16, const float* COS_TAB,
     const float* SIN_TAB, int pos, float eps,
@@ -224,6 +228,14 @@ __device__ __forceinline__ void prepare_q_head(
     }
 }
 
+__device__ __forceinline__ void store_q_head(
+    uint16_t* dst, float q0, float q1, float q2, float q3,
+    float q4, float q5, float q6, float q7
+) {
+    *reinterpret_cast<uint2*>(dst)       = pack_bf16x4(q0, q1, q2, q3);
+    *reinterpret_cast<uint2*>(dst + 128) = pack_bf16x4(q4, q5, q6, q7);
+}
+
 extern "C" __global__ void sm90_fullattn_q_prep(
     const uint16_t* QKV, const uint16_t* QW, const float* COS_TAB, const float* SIN_TAB,
     uint16_t* Q, int C, int start_pos, float eps
@@ -235,8 +247,19 @@ extern "C" __global__ void sm90_fullattn_q_prep(
     prepare_q_head(q_src, QW, COS_TAB, SIN_TAB, start_pos + m, eps,
                    q0, q1, q2, q3, q4, q5, q6, q7);
     uint16_t* dst = Q + ((uint64_t)hq * C + m) * 256 + d0;
-    *reinterpret_cast<uint2*>(dst)       = pack_bf16x4(q0, q1, q2, q3);
-    *reinterpret_cast<uint2*>(dst + 128) = pack_bf16x4(q4, q5, q6, q7);
+    store_q_head(dst, q0, q1, q2, q3, q4, q5, q6, q7);
+}
+
+extern "C" __global__ void sm90_fullattn_q_prep_dynamic(
+    const uint16_t* QKV, const uint16_t* QW, const float* COS_TAB, const float* SIN_TAB,
+    const int* BASE_POS, const int* DEPTH, uint16_t* Q, int rows_per_head, float eps
+) {
+    const int m = blockIdx.x, hq = blockIdx.y;
+    const int row = (hq >> 2) * rows_per_head + m * 4 + (hq & 3);
+    float q0, q1, q2, q3, q4, q5, q6, q7;
+    prepare_q_head(QKV + (uint64_t)m * 10240 + hq * 512, QW, COS_TAB, SIN_TAB,
+                   BASE_POS[0] + DEPTH[m], eps, q0, q1, q2, q3, q4, q5, q6, q7);
+    store_q_head(Q + row * 256 + threadIdx.x * 4, q0, q1, q2, q3, q4, q5, q6, q7);
 }
 
 // Each warp applies the gate and optional signed Hadamard transform to 128 channels.
@@ -269,6 +292,40 @@ extern "C" __global__ void sm90_fullattn_gate_rht128(
     float o0, o1, o2, o3;
     unpack_bf16x4(*reinterpret_cast<const uint2*>(attn_src), o0, o1, o2, o3);
     store_gated_half(o0, o1, o2, o3, g_src, SIGNS_O, OUT, m, hq, d, SIGNS_O != nullptr, 1);
+}
+
+extern "C" __global__ void sm90_fullattn_split_reduce_rht128(
+    const float* MAXIMA, const float* SUMS, const float* ACC, const uint16_t* QKV,
+    const float* SIGNS_O, uint16_t* OUT, int splits, int rows_per_head, int out_bf16
+) {
+    const int m = blockIdx.x, hq = blockIdx.y, d = threadIdx.x * 4;
+    const int row = (hq >> 2) * splits * rows_per_head + m * 4 + (hq & 3);
+    float gm = __int_as_float(0xff800000);  // Empty split slots have maximum -infinity.
+    for (int s = 0; s < splits; ++s) gm = fmaxf(gm, MAXIMA[row + s * rows_per_head]);
+
+    float denom = 0.0f;
+    float4 lo = make_float4(0, 0, 0, 0), hi = make_float4(0, 0, 0, 0);
+    for (int s = 0; s < splits; ++s) {
+        const int i = row + s * rows_per_head;
+        const float l = SUMS[i];
+        if (l > 0.0f) {
+            const float w = expf(MAXIMA[i] - gm);
+            denom = fmaf(l, w, denom);
+            const float* a = ACC + i * 256 + d;
+            const float4 x = *reinterpret_cast<const float4*>(a);
+            const float4 y = *reinterpret_cast<const float4*>(a + 128);
+            lo.x = fmaf(x.x, w, lo.x); lo.y = fmaf(x.y, w, lo.y);
+            lo.z = fmaf(x.z, w, lo.z); lo.w = fmaf(x.w, w, lo.w);
+            hi.x = fmaf(y.x, w, hi.x); hi.y = fmaf(y.y, w, hi.y);
+            hi.z = fmaf(y.z, w, hi.z); hi.w = fmaf(y.w, w, hi.w);
+        }
+    }
+    const float inv = 1.0f / fmaxf(denom, 1e-12f);
+    const uint16_t* gate = QKV + (uint64_t)m * 10240 + hq * 512 + 256;
+    store_gated_half(lo.x * inv, lo.y * inv, lo.z * inv, lo.w * inv,
+                     gate, SIGNS_O, OUT, m, hq, d, SIGNS_O != nullptr, out_bf16);
+    store_gated_half(hi.x * inv, hi.y * inv, hi.z * inv, hi.w * inv,
+                     gate, SIGNS_O, OUT, m, hq, d + 128, SIGNS_O != nullptr, out_bf16);
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,6 +1443,22 @@ def sm90_fullattn_q_prep(
     return out
 
 
+def sm90_fullattn_q_prep_dynamic(
+    qkv: torch.Tensor, qw: torch.Tensor, cos_tab: torch.Tensor, sin_tab: torch.Tensor,
+    base_pos: torch.Tensor, depths: torch.Tensor, out: torch.Tensor, eps: float = 1e-6,
+) -> None:
+    """Prepare [KV head, node * 4 + group, channel] in the shared decode workspace."""
+    import cupy as cp
+    import numpy as np
+
+    fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_q_prep_dynamic")
+    stream = torch.cuda.current_stream(qkv.device).cuda_stream
+    with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+        fn((qkv.shape[0], 16), (32,),
+           (qkv.data_ptr(), qw.data_ptr(), cos_tab.data_ptr(), sin_tab.data_ptr(),
+            base_pos.data_ptr(), depths.data_ptr(), out.data_ptr(), np.int32(out.shape[1]), np.float32(eps)))
+
+
 @torch.no_grad()
 def _torch_fullattn_prefill(q, k_cache, v_cache, start_pos, scale):
     """Online softmax over fixed-size tiles, with the four query heads grouped per KV head."""
@@ -1418,6 +1491,88 @@ def _torch_fullattn_prefill(q, k_cache, v_cache, start_pos, scale):
 
 
 if triton is not None:
+
+    @triton.jit
+    def _write_split(MAXIMA, SUMS, ACC, addr, d, active, m, l, acc):
+        tl.store(MAXIMA + addr, m, mask=active)
+        tl.store(SUMS + addr, l, mask=active)
+        tl.store(ACC + addr[:, None] * 256 + d[None, :], acc, mask=active[:, None])
+
+    @triton.jit(do_not_specialize=["max_seq", "nodes", "boundary_mode"])
+    def _fullattn_split_kv_kernel(
+        Q, K, V, K_TMP, V_TMP, BASE_POS, DEPTH, ANC, MAXIMA, SUMS, ACC,
+        max_seq, nodes, boundary_mode, ROWS: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr,
+    ):
+        # One binary fixes the MMA layout and row reductions across both passes
+        # and all batch sizes. Only the source rows and the work per CTA differ.
+        head = tl.program_id(0)
+        # Schedule both query tiles for a split together so they can reuse KV in L2.
+        # The boundary launch has a single tile in z and maps directly to nodes.
+        program = tl.program_id(1) + tl.program_id(2) * tl.num_programs(1)
+        query_tiles = tl.num_programs(2)
+        group = program // query_tiles  # prefix: split number; boundary: node number
+        query_tile = program % query_tiles
+        base = tl.load(BASE_POS)
+        n_full = base // TILE
+        boundary = boundary_mode != 0
+        depth = tl.load(DEPTH + group, mask=boundary, other=0)
+        bits = tl.load(ANC + group, mask=boundary_mode == 1, other=0)
+        last = base + depth
+        begin = tl.where(boundary, n_full, group)
+        end = tl.where(boundary, last // TILE + 1, n_full)
+        step = tl.where(boundary, 1, SPLITS)
+
+        i = tl.arange(0, TILE)
+        d = tl.arange(0, 256)
+        row = tl.where(boundary, group * 4, query_tile * TILE) + i
+        active = tl.where(boundary, i < 4, row < nodes * 4)
+        q = tl.load(Q + (head * ROWS + row[:, None]) * 256 + d[None, :],
+                    mask=active[:, None], other=0.0)
+        row_max = tl.full((TILE,), -float("inf"), tl.float32)
+        row_sum = tl.full((TILE,), 0.0, tl.float32)
+        acc = tl.full((TILE, 256), 0.0, tl.float32)
+        # Hoisting boundary addresses across this loop causes register spills on Hopper.
+        for blk in tl.range(begin, end, step, disable_licm=True):
+            slot_row = (head * SPLITS + blk % SPLITS) * ROWS + row
+            if boundary:
+                row_max = tl.load(MAXIMA + slot_row, mask=active, other=-float("inf"))
+                row_sum = tl.load(SUMS + slot_row, mask=active, other=0.0)
+                acc = tl.load(ACC + slot_row[:, None] * 256 + d[None, :], mask=active[:, None], other=0.0)
+            t = blk * TILE + i
+            cache_offset = (head.to(tl.int64) * max_seq + t) * 256
+            k_row = K + cache_offset
+            v_row = V + cache_offset
+            if boundary_mode == 1:
+                # In topological order the (t - base + 1)-th set bit is the
+                # temporary slot, including slots from earlier MTP draft levels.
+                ancestor = tl.inline_asm_elementwise(
+                    asm="fns.b32 $0, $1, 0, $2;", constraints="=r,r,r",
+                    args=[bits, t - base + 1], dtype=tl.int32, is_pure=True, pack=1,
+                )
+                tmp_offset = (ancestor * 4 + head) * 256
+                k_row = tl.where(t >= base, K_TMP + tmp_offset, k_row)
+                v_row = tl.where(t >= base, V_TMP + tmp_offset, v_row)
+            # Both layouts have aligned 512-byte rows. Keep the loads vectorized
+            # after the boundary pass selects a different source for each row.
+            k_ptr = tl.max_contiguous(tl.multiple_of(k_row[:, None] + d[None, :], (1, 16)), (1, 8))
+            v_ptr = tl.max_contiguous(tl.multiple_of(v_row[:, None] + d[None, :], (1, 16)), (1, 8))
+            visible = t <= last
+            keys = tl.load(k_ptr, mask=visible[:, None], other=0.0)
+            scores = tl.dot(q, tl.trans(keys), out_dtype=tl.float32) * 0.0625
+            scores = tl.where(visible[None, :], scores, -float("inf"))
+            new_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            alpha = tl.where(row_sum > 0.0, tl.exp(row_max - new_max), 0.0)
+            p = tl.exp(scores - new_max[:, None])
+            row_sum = tl.fma(row_sum, alpha, tl.sum(p, axis=1))
+            values = tl.load(v_ptr, mask=visible[:, None], other=0.0)
+            acc = tl.dot(p.to(tl.bfloat16), values, acc * alpha[:, None], out_dtype=tl.float32)
+            row_max = new_max
+            if boundary:
+                _write_split(MAXIMA, SUMS, ACC, slot_row, d, active, row_max, row_sum, acc)
+
+        if not boundary:
+            slot_row = (head * SPLITS + group) * ROWS + row
+            _write_split(MAXIMA, SUMS, ACC, slot_row, d, active, row_max, row_sum, acc)
 
     @triton.jit(do_not_specialize=["start_pos", "chunk"])
     def _fullattn_prefill_kernel(
@@ -1503,6 +1658,55 @@ def sm90_fullattn_gate_rht128(
                 (attn.data_ptr(), qkv.data_ptr(), signs_o.data_ptr() if signs_o is not None else 0,
                  out.data_ptr()),
             )
+
+
+def sm90_fullattn_split_reduce_rht128(
+    split_m: torch.Tensor, split_l: torch.Tensor, split_acc: torch.Tensor,
+    qkv: torch.Tensor, signs_o: torch.Tensor | None, out: torch.Tensor,
+) -> None:
+    """Merge split slots in ascending order and apply the existing gate and output transform."""
+    import cupy as cp
+    import numpy as np
+
+    fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_split_reduce_rht128")
+    stream = torch.cuda.current_stream(qkv.device).cuda_stream
+    with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+        fn((qkv.shape[0], 16), (32,),
+           (split_m.data_ptr(), split_l.data_ptr(), split_acc.data_ptr(), qkv.data_ptr(),
+            signs_o.data_ptr() if signs_o is not None else 0, out.data_ptr(), np.int32(split_m.shape[1]),
+            np.int32(split_m.stride(1)), np.int32(out.dtype == torch.bfloat16)))
+
+
+def sm90_fullattn_split_kv_rht128(
+    qkv_bf16: torch.Tensor, qw_bf16: torch.Tensor, cos_tab: torch.Tensor, sin_tab: torch.Tensor,
+    k_cache: torch.Tensor, v_cache: torch.Tensor, k_tmp: torch.Tensor | None, v_tmp: torch.Tensor | None,
+    base_pos_gpu: torch.Tensor, node_depth: torch.Tensor, anc_mask: torch.Tensor,
+    signs_o: torch.Tensor | None, out_fp16: torch.Tensor, *,
+    max_seq: int, tree_mode: bool | int, workspace: tuple[torch.Tensor, ...], eps: float = 1e-6,
+) -> None:
+    """Grouped decode over a persistent prefix and up to two node-specific boundary tiles."""
+    if triton is None:
+        raise ImportError("Turbo4 split-KV decode requires Triton")
+    q, split_m, split_l, split_acc = workspace
+    nodes = qkv_bf16.shape[0]
+    rows = q.shape[1]
+    if not 1 <= nodes <= rows // 4:
+        raise ValueError("decode batch exceeds the split-KV workspace")
+    if tree_mode == 1 and (k_tmp is None or v_tmp is None):
+        raise ValueError("tree attention requires temporary keys and values")
+    sm90_fullattn_q_prep_dynamic(qkv_bf16, qw_bf16, cos_tab, sin_tab, base_pos_gpu, node_depth, q, eps)
+    args = (q, k_cache, v_cache, k_tmp if k_tmp is not None else k_cache,
+            v_tmp if v_tmp is not None else v_cache, base_pos_gpu, node_depth, anc_mask,
+            split_m, split_l, split_acc, max_seq, nodes)
+    with torch.cuda.device(q.device):
+        for grid, boundary_mode in (
+            ((4, NUM_SPLITS, triton.cdiv(nodes * 4, _DECODE_TILE)), 0),
+            ((4, nodes), 1 if tree_mode == 1 else 2),
+        ):
+            _fullattn_split_kv_kernel[grid](
+                *args, boundary_mode, rows, NUM_SPLITS, _DECODE_TILE, num_warps=8, num_stages=1,
+            )
+    sm90_fullattn_split_reduce_rht128(split_m, split_l, split_acc, qkv_bf16, signs_o, out_fp16)
 
 
 def sm90_fullattn_tree_attn_rht128(

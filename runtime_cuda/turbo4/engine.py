@@ -123,6 +123,7 @@ class Turbo4CUDAEngine:
         if not 1 <= self.max_seq <= self.context_limit:
             raise ValueError(f"max_seq must be between 1 and {self.context_limit}, got {max_seq}")
         self.device = torch.device(device)
+        self.q_prep_buf = self.split_m = self.split_l = self.split_acc = None
         self._load_cuda(mtp_variant)
 
     def _load_cuda(self, mtp_variant: str) -> None:
@@ -156,6 +157,7 @@ class Turbo4CUDAEngine:
             sm90_fullattn_gate_rht128,
             sm90_fullattn_kv_prep,
             sm90_fullattn_q_prep,
+            sm90_fullattn_split_kv_rht128,
             sm90_fullattn_tree_attn_rht128,
             sm90_fuse_h10_h20_rht128,
             sm90_gather_h_bf16,
@@ -183,6 +185,7 @@ class Turbo4CUDAEngine:
             "fa_prefill": triton_fullattn_prefill,
             "fa_gate": sm90_fullattn_gate_rht128,
             "fa_tree": sm90_fullattn_tree_attn_rht128,
+            "fa_split_kv": sm90_fullattn_split_kv_rht128,
             "fuse_h10_h20": sm90_fuse_h10_h20_rht128,
             "gather_h": sm90_gather_h_bf16,
             "mtp_cat": sm90_mtp_embed_norm_cat_rht128,
@@ -590,6 +593,34 @@ class Turbo4CUDAEngine:
         self.cos_tab = (emb.cos() * self._rope_scale).contiguous()
         self.sin_tab = (emb.sin() * self._rope_scale).contiguous()
 
+    def _use_split_kv_decode(self, max_seq: int | None = None) -> bool:
+        capacity = self.max_seq if max_seq is None else max_seq
+        override = os.environ.get("LAMQ_TURBO4_SPLIT_KV")
+        return override == "1" or (override != "0" and capacity > 4096)
+
+    def _alloc_split_kv_buffers(self) -> None:
+        if self.split_acc is not None:
+            return
+        from .fullattn import NUM_SPLITS
+
+        shape = (4, NUM_SPLITS, self.M_max, 4)
+        self.q_prep_buf, self.split_m, self.split_l, self.split_acc = (
+            torch.empty((4, 4 * self.M_max, 256), dtype=torch.bfloat16, device=self.device),
+            torch.empty(shape, dtype=torch.float32, device=self.device),
+            torch.empty(shape, dtype=torch.float32, device=self.device),
+            torch.empty((*shape, 256), dtype=torch.float32, device=self.device),
+        )
+
+    def _decode_attention(self, *args, **kwargs) -> None:
+        if self._use_split_kv_decode():
+            # The first graph warmup allocates these. All layers and later graphs reuse them.
+            self._alloc_split_kv_buffers()
+            self._k["fa_split_kv"](
+                *args, **kwargs, workspace=(self.q_prep_buf, self.split_m, self.split_l, self.split_acc),
+            )
+        else:
+            self._k["fa_tree"](*args, **kwargs)
+
     def _ensure_seq(self, needed: int, *, preserve: int = 0) -> None:
         if needed <= self.max_seq:
             return
@@ -677,7 +708,7 @@ class Turbo4CUDAEngine:
                         self.K_tmp_all[slot, :M], self.V_tmp_all[slot, :M],
                         max_seq=self.max_seq, write_to_cache=False,
                     )
-                    k["fa_tree"](
+                    self._decode_attention(
                         qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab,
                         self.K_all[slot], self.V_all[slot],
                         self.K_tmp_all[slot, :M], self.V_tmp_all[slot, :M],
@@ -692,7 +723,7 @@ class Turbo4CUDAEngine:
                         self.K_all[slot], self.V_all[slot],
                         max_seq=self.max_seq, write_to_cache=True,
                     )
-                    k["fa_tree"](
+                    self._decode_attention(
                         qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab,
                         self.K_all[slot], self.V_all[slot],
                         None, None, self.base_pos_buf, self.t1_depth, self.t1_mask,
@@ -805,7 +836,7 @@ class Turbo4CUDAEngine:
                 pos_gpu, depths, self.mtp_K, self.mtp_V,
                 max_seq=self.max_seq, write_to_cache=True,
             )
-            k["fa_tree"](
+            self._decode_attention(
                 qkv, self.mtp_q_norm_w, self.cos_tab, self.sin_tab,
                 self.mtp_K, self.mtp_V, None, None,
                 pos_gpu, depths, anc_mask, self.mtp_o_rht, self.core_buf[:B],
@@ -819,7 +850,7 @@ class Turbo4CUDAEngine:
                 self.mtp_V_tmp[slot_start : slot_start + B],
                 max_seq=self.max_seq, write_to_cache=False,
             )
-            k["fa_tree"](
+            self._decode_attention(
                 qkv, self.mtp_q_norm_w, self.cos_tab, self.sin_tab,
                 self.mtp_K, self.mtp_V, self.mtp_K_tmp, self.mtp_V_tmp,
                 pos_gpu, depths, anc_mask, self.mtp_o_rht, self.core_buf[:B],
@@ -1058,9 +1089,11 @@ class Turbo4CUDAEngine:
         # The final row seeds the first speculative tree with its hidden state and top four tokens.
         if final:
             self.mtp_pos_buf.fill_(end - 1)
-            k["fa_tree"](qkv[-1:], self.mtp_q_norm_w, self.cos_tab, self.sin_tab, self.mtp_K, self.mtp_V,
-                         None, None, self.mtp_pos_buf, self.t1_depth, self.t1_mask, self.mtp_o_rht,
-                         self.core_buf[:1], max_seq=self.max_seq, tree_mode=0)
+            self._decode_attention(
+                qkv[-1:], self.mtp_q_norm_w, self.cos_tab, self.sin_tab, self.mtp_K, self.mtp_V,
+                None, None, self.mtp_pos_buf, self.t1_depth, self.t1_mask, self.mtp_o_rht,
+                self.core_buf[:1], max_seq=self.max_seq, tree_mode=0,
+            )
             self._mtp_post_attention(x[-1:], "sync_top4", self.step0_tok4_buf, self.mtp_h0_buf, self.step0_lp4_buf)
         self.mtp_pos_buf.fill_(end)
 
@@ -1224,12 +1257,23 @@ class Turbo4CUDAEngine:
         fast_hits = 0
         spec_emitted = 0
 
+        growth_headroom = self.M_max + 8
+        first_growth_pos = self.max_seq - growth_headroom + 1
+        # Only guard bursts when this request will reach a change of attention kernel.
+        # The final output token needs no decode step of its own.
+        split_at = None
+        if (use_spec and first_growth_pos < requested - 1 and not self._use_split_kv_decode()
+                and self._use_split_kv_decode(self.context_limit)):
+            split_at = first_growth_pos
+
         try:
             while emitted < max_tokens:
-                if cur_pos + self.M_max + 8 > self.max_seq:
+                if cur_pos + growth_headroom > self.max_seq:
                     self._ensure_seq(min(self.context_limit, cur_pos + 4096), preserve=cur_pos)
+                    split_at = None
+                before_switch = split_at is not None and cur_pos + self.M_max > split_at
                 # A full tree can touch 32 slots even when only one more token was requested.
-                if lookup is None or cur_pos + self.M_max > self.max_seq:
+                if lookup is None or cur_pos + self.M_max > self.max_seq or before_switch:
                     self.draft_tok_buf[0] = curr_tok
                     if temperature > 0.0:
                         lg = self._forward_target_body(1, tree_name=None, return_logits=True)
@@ -1243,6 +1287,13 @@ class Turbo4CUDAEngine:
                     yield curr_tok
                     if curr_tok in eos:
                         break
+                    if before_switch:
+                        # The dense graph produced target row 0. Sync it as a one-node win
+                        # so the draft can resume with the committed prefix after growth.
+                        self.win_nodes_buf[:1].zero_()
+                        self.acc_toks_buf[:1].copy_(self.argmax_buf[:1])
+                        self.mtp_sync_graphs[1].replay()
+                        lookup.extend([curr_tok])
                     continue
 
                 cycles += 1
