@@ -26,7 +26,9 @@ The native engine requires an NVIDIA driver for Ampere (SM 80) or newer. The Tri
 
 ### Long context (`--global-kv k2v1`) and vocabulary slicing (`--codec latin`)
 
-On the Triton engine, pass `--global-kv k2v1` (or set `LAMQ_CUDA_GLOBAL_KV=k2v1`) to serve contexts up to 500K tokens on 16 GB GPUs: sliding-window layers stay FP16, while global attention keeps compressed 2-bit key / 1-bit value (`K2V1`, ~1.55 GiB at 500K) and a 4,096-slot exact `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores the full exact `Q8_0` cache (8.1 GiB at 500K) in pinned host RAM, streams `Q8_0` slabs overlapped with compute during prefill, and prefetches LRU misses two layers ahead on a dedicated copy stream. Other `--global-kv` options include `fp16` (default), `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, and `lm2_1`, plus `LAMQ_CUDA_KV_VRAM_CELLS` to cap VRAM cache cells.
+On Inkling's Triton engine, `lamq` defaults to `--global-kv auto`. It keeps FP16 if the request's cache leaves at least 1.5 GiB of GPU memory for execution. When memory is tight, as it can be for long contexts on 16 GB GPUs, it selects two-tier `k2v1`. Pass `--global-kv fp16`, `--global-kv k2v1`, or another supported format to override the choice. You can also set `LAMQ_CUDA_GLOBAL_KV` or `LAMQ_GLOBAL_KV`.
+
+For contexts up to 500K tokens, sliding-window layers stay FP16. With `k2v1`, global attention keeps compressed 2-bit key / 1-bit value (`K2V1`, ~1.55 GiB at 500K) and a 4,096-slot exact `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores the full exact `Q8_0` cache (8.1 GiB at 500K) in pinned host RAM, streams `Q8_0` slabs overlapped with compute during prefill, and prefetches LRU misses two layers ahead on a dedicated copy stream. Other `--global-kv` options include `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, and `lm2_1`, plus `LAMQ_CUDA_KV_VRAM_CELLS` to cap VRAM cache cells.
 
 For English, code, math, and structured-data workloads, pass `--codec latin` (default `full`) on `lamq generate`, `lamq serve`, or `python -m runtime_cuda benchmark` to drop 81,562 non-Latin output-head rows (-40.8%) with zero retraining and bit-exact logits on the remaining 118,496 Latin/ASCII/math/symbol/special tokens.
 
@@ -44,6 +46,22 @@ python -m runtime_cuda benchmark 8.9GB --engine triton --tokens 4 12 88 --max-to
 Benchmark JSON includes raw token IDs, load time, time to first token, and decode throughput. With `--check-telemetry`, invalid NVIDIA telemetry withholds the throughput score and exits with status 2. A fresh Triton request can compile or capture a graph before it emits the first token.
 
 Run `python -m pytest runtime_cuda` for synthetic GPU kernels, two-tier `K2V1` cache checks (`runtime_cuda/test_k2v1.py`), CPU-reference comparisons, downloads, and server framing. Released-pack oracle tests are optional and require the relevant weights and reference files.
+
+## Qwen4-35B-A3B long context
+
+Qwen4 prefill uses 512-token chunks by default. Set `--prefill-chunk N` to choose another positive size. Only the final prompt token goes through the vocabulary head. Above 2,048 tokens, each query searches compressed four-token groups and reads keys and values for at most 2,048 selected tokens plus the current partial group.
+
+| CUDA `--global-kv` | Key and value storage | GPU bytes per cached token, including the group index |
+| --- | --- | ---: |
+| `auto` (default) | Selects `bf16`, `q8_0`, or `host_q8` from available GPU memory and the requested length | Depends on selected mode |
+| `bf16` | 16-bit values on the GPU | 21,120 |
+| `q8_0` | 8-bit values on the GPU | 11,520 |
+| `q4_0` | Packed 4-bit values on the GPU | 6,400 |
+| `host_q8` | 8-bit values in pinned host memory, with selected groups transferred to the GPU | 640 |
+
+At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. Model weights, recurrent state, transfer buffers, and an optional drafter use additional memory.
+
+`lamq serve MODEL --device cuda --context 131072 --global-kv auto --prompt-cache 2` sets a 131,072-token request limit and keeps two prompt-prefix snapshots for repeated local requests. The MLX runtime supports the same chunk and prompt-cache flags with `bf16`, `q8_0`, or `q4_0` storage.
 
 ## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
 

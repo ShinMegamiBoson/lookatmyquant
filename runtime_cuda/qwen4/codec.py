@@ -17,6 +17,19 @@ from typing import Any
 import numpy as np
 
 
+def normalize_qwen4_kv(mode: str | None, *, cuda: bool) -> str:
+    """Resolve user-facing cache names before allocating any model state."""
+    name = ("auto" if mode is None else mode.strip().lower())
+    aliases = {"fp16": "bf16", "q8": "q8_0", "q4": "q4_0", "host": "host_q8", "q8_host": "host_q8"}
+    name = aliases.get(name, name)
+    if not cuda and name == "auto":
+        return "bf16"
+    supported = ("auto", "bf16", "q8_0", "q4_0", "host_q8") if cuda else ("bf16", "q8_0", "q4_0")
+    if name not in supported:
+        raise ValueError(f"Unsupported Qwen4 --global-kv {mode!r}. Supported modes are {', '.join(supported)}.")
+    return name
+
+
 @dataclass
 class Qwen4Config:
     vocab_size: int = 248320

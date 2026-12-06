@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .formats import hadamard_factors_np
+from .formats import _rht_in, _rht_out, hadamard_factors_np
 
 _CUDA_FWHT_SRC = r"""
 #include <torch/extension.h>
@@ -266,19 +266,24 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
             with torch.cuda.device(x.device):
                 mod.launch_fwht_pow2(x2, signs, y, int(t_div), float(1.0 / math.sqrt(n)), bool(out))
             return y.reshape(shape)
-        logn = n.bit_length() - 1
-        nwarps = 2 if n <= 512 else (4 if n <= 2048 else 8)
-        with torch.cuda.device(x.device):
-            _fwht_pow2_kernel[(S * T,)](
-                x2, signs, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
-                1.0 / math.sqrt(n), N=n, HALF=n // 2, LOGN=logn, OUT=out,
-                num_warps=nwarps,
-            )
-        return y.reshape(shape)
+        if n <= 2048:
+            logn = n.bit_length() - 1
+            nwarps = 2 if n <= 512 else 4
+            with torch.cuda.device(x.device):
+                _fwht_pow2_kernel[(S * T,)](
+                    x2, signs, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
+                    1.0 / math.sqrt(n), N=n, HALF=n // 2, LOGN=logn, OUT=out,
+                    num_warps=nwarps,
+                )
+            return y.reshape(shape)
 
     A, B = _factors(n, x.device)
     a, b = A.shape[0], B.shape[0]
-    assert a >= 16 and a & (a - 1) == 0, a
+    if a < 16:
+        # Smaller factorizations do not fill a tensor-core tile.
+        transform = _rht_out if out else _rht_in
+        return transform(x2.reshape(S, T, n), signs[:, None, :], A, B).reshape(shape)
+    assert a & (a - 1) == 0, a
     IB = min(a, 32)
     with torch.cuda.device(x.device):
         _rht_kernel[(S * T, triton.cdiv(b, 16), a // IB)](

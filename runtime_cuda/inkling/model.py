@@ -45,9 +45,12 @@ from .conv import (
     kv_conv_write_,
     kv_conv_write_lm_,
     lm_bytes_per_head,
-    parse_kv_mode,
 )
 from .k2v1_cache import CudaK2V1Slot, SharedPrefillSlabs
+from .kv_policy import (
+    _default_global_kv_mode, _normalize_kv_mode, _slot_is_sliding, _slot_phys_layer,
+    parse_kv_mode, resolve_inkling_cuda_kv_mode, sliding_cache_capacity,
+)
 from .fused import block_attn_res_fused, message_gates_fused
 from .packed_modules import FMT_ID, FastPackedLinear, FastPackedLMHead, _Mat, _signs, _t
 from .formats import FMT_PARAMS, NVFP4_FID, rht_in, rht_in_stack, rht_out, rht_out_stack
@@ -286,35 +289,6 @@ def moe_combine(dn, w):
 
 # ----------------------------------------------------------------------------- 48-visit static cache
 
-def _slot_phys_layer(cfg: Inkling2Config, slot: int) -> int:
-    if slot < cfg.num_hidden_layers:
-        return slot
-    if slot < cfg.total_visits:
-        n_loop = cfg.loop_end - cfg.loop_start
-        return cfg.loop_start + ((slot - cfg.num_hidden_layers) % n_loop)
-    return cfg.loop_end + (slot - cfg.total_visits)
-
-
-def _slot_is_sliding(cfg: Inkling2Config, slot: int) -> bool:
-    return _slot_phys_layer(cfg, slot) in cfg.local_layer_ids
-
-
-def _normalize_kv_mode(mode: str) -> str:
-    m = mode.strip().lower()
-    if m == "q4":
-        m = "q4_0"
-    elif m == "q8":
-        m = "q8_0"
-    fam, kb, vb = parse_kv_mode(m)
-    if fam == "lm":
-        return f"lm{kb}" if kb == vb else f"lm{kb}_{vb}"
-    return fam
-
-
-def _default_global_kv_mode() -> str:
-    return _normalize_kv_mode(os.environ.get("LAMQ_CUDA_GLOBAL_KV", "fp16"))
-
-
 def _default_global_kv_plan() -> str | None:
     raw = os.environ.get("LAMQ_CUDA_GLOBAL_KV_PLAN", "").strip()
     return raw or None
@@ -403,8 +377,9 @@ def _resolve_slot_modes(
         else:
             phys = _slot_phys_layer(cfg, s)
             slot_modes.append(entries[phys] if phys in entries else fallback)
-    plan_repr = ";".join(f"{k}:{entries[k]}" for k in sorted(entries)) if entries else None
-    return slot_modes, plan_repr
+    plan_parts = [f"*:{fallback}"] if fallback != default_mode else []
+    plan_parts.extend(f"{k}:{entries[k]}" for k in sorted(entries))
+    return slot_modes, ";".join(plan_parts) or None
 
 
 def _snapshot_pair(vram: torch.Tensor, host: torch.Tensor | None, n_save: int, vc: int | None, dim: int) -> torch.Tensor:
@@ -452,16 +427,23 @@ class Inkling2Cache:
     ):
         self.cfg, self.capacity, self.device = cfg, int(capacity), device
         self.prefill_chunk = int(prefill_chunk)
-        self.global_kv_mode = _default_global_kv_mode() if global_kv_mode is None else _normalize_kv_mode(global_kv_mode)
         if kv_vram_cells is None:
             kv_vram_cells = _default_kv_vram_cells()
         self.kv_vram_cells = kv_vram_cells
         self.shared_loop_kv = _default_shared_loop_kv() if shared_loop_kv is None else bool(shared_loop_kv)
         if global_kv_plan is None:
             global_kv_plan = _default_global_kv_plan()
+        if global_kv_plan is None:
+            self.global_kv_mode = resolve_inkling_cuda_kv_mode(
+                cfg, self.capacity, device, self.prefill_chunk, requested=global_kv_mode,
+            )
+        else:
+            # Unspecified layers in an explicit plan keep their historical FP16 fallback.
+            mode = _default_global_kv_mode(global_kv_mode)
+            self.global_kv_mode = "fp16" if mode == "auto" else mode
 
         n, kvh, d = cfg.total_visits, cfg.num_key_value_heads, cfg.head_dim
-        sw_cap = min(self.capacity, cfg.sliding_window_size + max(self.prefill_chunk, 1))
+        sw_cap = sliding_cache_capacity(cfg, self.capacity, self.prefill_chunk)
         self.is_sliding = [_slot_is_sliding(cfg, s) for s in range(n)]
         self.slot_mode, self.global_kv_plan_str = _resolve_slot_modes(
             cfg, n, self.is_sliding, self.global_kv_mode, global_kv_plan,
@@ -1193,11 +1175,13 @@ class Inkling2LoopPacked:
         *,
         codec: str = "full",
         tokenizer: Any | None = None,
+        global_kv_mode: str | None = None,
     ):
         from runtime_mlx.inkling_codec import build_latin_codec_mask, resolve_codec
 
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
+        self.global_kv_mode = global_kv_mode
         self.codec = resolve_codec(codec)
         validate_packed_dir(self.packed_dir)
         if self.device.type == "cuda" and self.device.index is None:
@@ -1270,7 +1254,8 @@ class Inkling2LoopPacked:
     ) -> Inkling2Cache:
         return Inkling2Cache(
             self.cfg, capacity, self.device,
-            global_kv_mode=global_kv_mode, kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
+            global_kv_mode=self.global_kv_mode if global_kv_mode is None else global_kv_mode,
+            kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
             shared_loop_kv=shared_loop_kv, global_kv_plan=global_kv_plan,
         )
 

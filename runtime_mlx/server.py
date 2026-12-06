@@ -1012,12 +1012,17 @@ class Engine:
                 f"lamq serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
             )
         self.fmt = fmt
+        if fmt != "qwen4-packed-1" and args.prefill_chunk < -1:
+            raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
         t = time.perf_counter()
         if fmt == "qwen4-packed-1":
+            from .qwen4 import Qwen4PromptCache
+
             self.rt = Runtime.load(
                 path,
                 drafter=args.drafter,
                 verify=not args.no_verify,
+                global_kv=getattr(args, "global_kv", None),
                 router_mode=getattr(args, "router_mode", None),
                 ple_ram_mb=getattr(args, "ple_ram_mb", 0.0),
             )
@@ -1046,7 +1051,7 @@ class Engine:
                         eos.add(tid)
             self.eos_ids = eos
             self.scheduler = None
-            self.prompt_cache = None
+            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache) if args.prompt_cache else None
             self.max_concurrent = 1
             mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
             log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}, single-stream) in "
@@ -1274,6 +1279,8 @@ class Engine:
                 eos_ids=self.eos_ids,
                 drafter=self.drafter,
                 stats_out=stats,
+                prefill_chunk=self.args.prefill_chunk,
+                prompt_cache=self.prompt_cache if job["use_cache"] else None,
             )
             parser: Any = Qwen4OutputParser(
                 self.hf,
@@ -2067,11 +2074,11 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
-    p.add_argument("--prefill-chunk", type=int, default=-1, help="tokens per prefill chunk (-1 automatic, 0 one pass)")
+    p.add_argument("--prefill-chunk", type=int, default=-1, help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)")
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Inkling global KV cache mode: fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1 (two-tier K2V1+Q8), k2v1_disk (Mac NVMe Q8 + 4K RAM LRU), or nested",
+        help="Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
     )
     p.add_argument("--max-batch", type=int, default=32,
                    help="max concurrent batched Inkling MLX requests (default 32; 1 = legacy single-stream)")
@@ -2095,7 +2102,7 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
-    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0 and args.prefill_chunk >= -1
+    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "prompt_cache_gb", 20.0) >= 0
             and 1 <= max_batch <= 128 and prefill_step >= 64 and dspark_max_batch >= 0):
         raise SystemExit("invalid server limits or sampling defaults")
@@ -2106,8 +2113,6 @@ def serve(args: argparse.Namespace) -> int:
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
         from runtime_cuda.server import Engine as CudaEngine
 
-        if args.prefill_chunk != -1:
-            raise SystemExit("--prefill-chunk is an MLX option")
         if args.top_p != 1.0:
             raise SystemExit("CUDA serving currently requires --top-p 1")
         engine_class = CudaEngine

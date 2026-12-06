@@ -786,10 +786,13 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
     )
     fake_rt = SimpleNamespace(model=fake_model, tokenizer=fake_tok, drafter=None)
 
-    def fake_stream_qwen4(model, ids, *, max_tokens, temp, top_p, top_k, eos_ids, drafter, stats_out):
+    def fake_stream_qwen4(model, ids, *, max_tokens, temp, top_p, top_k, eos_ids, drafter,
+                          stats_out, prompt_cache, prefill_chunk):
         assert model is fake_model
         assert 248046 in eos_ids
-        stats_out.update(prompt_s=0.01, rounds_s=0.01, decode_tokens=3)
+        assert prompt_cache is eng.prompt_cache and prompt_cache is not None
+        assert prefill_chunk == 13
+        stats_out.update(prompt_s=0.01, rounds_s=0.01, decode_tokens=3, prompt_cached_tokens=2)
         yield [10]
         yield [248069]
         yield [11, 248046]
@@ -800,7 +803,8 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
         (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1-split", "router_modes": ["stock", "fast"]}))
         (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
         (d / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
-        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--reasoning-effort", "medium"])
+        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--reasoning-effort", "medium",
+                              "--global-kv", "q8_0", "--prefill-chunk", "13", "--prompt-cache", "1"])
         with (
             patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt) as mock_load,
             patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream_qwen4),
@@ -813,6 +817,7 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
                 mock_load.assert_called_once()
                 _, kw = mock_load.call_args
                 assert kw["router_mode"] == "fast" and kw["ple_ram_mb"] == 64.0
+                assert kw["global_kv"] == "q8_0"
 
                 srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "qwen4-3.5-10.6gb"))
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -825,6 +830,7 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
                     )
                     assert status == 200, (status, raw)
                     body = json.loads(raw)
+                    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 2
                     msg = body["choices"][0]["message"]
                     assert msg["reasoning_content"] == "thought", msg
                     assert msg["content"] == "OK", msg

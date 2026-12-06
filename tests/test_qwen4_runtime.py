@@ -17,12 +17,16 @@ Layer-1 PLE n-gram lookup + 1 Full Attention layer with QSA Indexer, 4-stream Hy
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -564,12 +568,385 @@ def _make_mini_qwen4_fixture(base_dir: Path) -> tuple[Path, Path, Path]:
 class Qwen4RuntimeParityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # These small matrices spend more time scheduling CPU threads than multiplying.
+        cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
         cls._tmp = tempfile.TemporaryDirectory()
         cls.whole_dir, cls.split_dir, cls.drafter_dir = _make_mini_qwen4_fixture(Path(cls._tmp.name))
 
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
+
+    def _runtime(self, backend, mode="bf16"):
+        if backend == "cpu":
+            from runtime_cuda.qwen4 import Qwen4CUDAModel, Qwen4DrafterCUDA, stream_qwen4_cuda
+            model = Qwen4CUDAModel(self.whole_dir, device="cpu", kv_mode=mode)
+            drafter = Qwen4DrafterCUDA(self.drafter_dir, device="cpu")
+            array, forward, stream = torch.tensor, model.forward, stream_qwen4_cuda
+            def numpy(x):
+                return x.detach().float().numpy()
+        else:
+            try:
+                import mlx.core as mx
+            except ImportError:
+                self.skipTest("MLX is unavailable")
+            from runtime_mlx.qwen4 import Qwen4MLXModel, Qwen4DrafterMLX, stream_qwen4
+            model = Qwen4MLXModel(self.whole_dir, kv_mode=mode)
+            drafter = Qwen4DrafterMLX(self.drafter_dir)
+            array, forward, stream = mx.array, model, stream_qwen4
+            def numpy(x):
+                return np.array(x.astype(mx.float32))
+        self.addCleanup(model.close)
+        model.config.indexer_budget = 16
+        return model, drafter, array, forward, stream, numpy
+
+    def test_chunked_prefill_and_incremental_drafter(self):
+        prompt = [(37 * i + 11) % 227 for i in range(45)]
+        for backend in ("cpu", "mlx"):
+            with self.subTest(backend=backend):
+                model, drafter, array, forward, _, numpy = self._runtime(backend)
+                inputs = array([prompt])
+                full = model.make_cache(max_seq=64)
+                logits, hidden = forward(inputs, cache=full, return_hidden=True)
+                last = numpy(logits[:, -1:])
+                all_uncached = forward(inputs)
+                self.assertLess(float(np.abs(numpy(all_uncached[:, -1:]) - last).max()), 1e-3)
+                with self.assertRaisesRegex(ValueError, "logits_mode"):
+                    forward(inputs, logits_mode="invalid")
+                draft_cache = drafter.make_cache(max_seq=64)
+                draft_hidden = drafter.step(model.embed(inputs[:, 1:]), hidden[:, :-1], kv_cache=draft_cache)
+                ref_draft = numpy(draft_hidden)
+                draft_tokens = numpy(model.lm_head(draft_hidden)).argmax(axis=-1)
+
+                def decode(cache, scores):
+                    tokens = []
+                    for _ in range(10):
+                        token = int(scores.argmax())
+                        tokens.append(token)
+                        scores = numpy(forward(array([[token]]), cache=cache))
+                    return tokens
+
+                expected = decode(full, last)
+                for chunk in (13, 16):
+                    cache = model.make_cache(max_seq=64)
+                    d_kv = drafter.make_cache(max_seq=64)
+                    outputs = []
+                    original_step = drafter.step
+                    def recording_step(*args, **kwargs):
+                        h = original_step(*args, **kwargs)
+                        outputs.append(numpy(h))
+                        return h
+                    with patch.object(drafter, "step", side_effect=recording_step), \
+                         patch.object(model, "lm_head", wraps=model.lm_head) as head:
+                        lg, h = model.prefill(prompt, cache, chunk=chunk, drafter=drafter, d_kv=d_kv)
+                        self.assertEqual(head.call_count, 1)
+                        self.assertEqual(head.call_args.args[0].shape[1], 1)
+                    self.assertEqual(lg.shape, (1, 1, model.config.vocab_size))
+                    self.assertEqual(h.shape, (1, 1, model.config.hidden_size))
+                    self.assertLess(float(np.abs(numpy(lg) - last).max()), 1e-3)
+                    self.assertEqual(decode(cache, numpy(lg)), expected)
+                    self.assertEqual(d_kv.seen, len(prompt) - 1)
+                    lengths = [min(chunk, len(prompt) - i) for i in range(0, len(prompt), chunk)]
+                    lengths[0] -= 1
+                    self.assertEqual([out.shape[1] for out in outputs], lengths)
+                    actual_draft = np.concatenate(outputs, axis=1)
+                    np.testing.assert_array_equal(actual_draft, ref_draft)
+                    # Compare IDs from the same dtype the actual draft head receives.
+                    from_hidden = array(actual_draft)
+                    from_hidden = (from_hidden.to(draft_hidden.dtype) if backend == "cpu"
+                                   else from_hidden.astype(draft_hidden.dtype))
+                    np.testing.assert_array_equal(numpy(model.lm_head(from_hidden)).argmax(-1), draft_tokens)
+
+    def test_snapshot_suffix_and_served_prefix(self):
+        prompt = [(19 * i + 5) % 223 for i in range(52)]
+        for backend in ("cpu", "mlx"):
+            for mode in (("bf16", "q8_0", "q4_0", "host_q8") if backend == "cpu" else ("bf16", "q8_0", "q4_0")):
+                with self.subTest(backend=backend, mode=mode):
+                    model, drafter, arr, forward, stream, numpy = self._runtime(backend, mode)
+                    cache = model.make_cache(max_seq=64)
+                    model.prefill(prompt[:37], cache, chunk=13)
+                    self.assertEqual(next(iter(cache.qsa_k_raw.values())).shape[1], 8)
+                    snapshot = cache.snapshot_cpu(37)
+                    restored = model.make_cache(max_seq=64)
+                    restored.restore_from_snapshot(snapshot)
+                    self.assertEqual(restored.seen_tokens, 37)
+                    logits, _ = model.prefill(prompt[37:], restored, chunk=13)
+                    fresh = model.make_cache(max_seq=64)
+                    ref, _ = model.prefill(prompt, fresh, chunk=13)
+                    self.assertLess(float(np.abs(numpy(logits) - numpy(ref)).max()), 1e-3)
+                    for _ in range(8):
+                        token = int(numpy(ref).argmax())
+                        self.assertEqual(int(numpy(logits).argmax()), token)
+                        one = arr([[token]])
+                        logits, ref = forward(one, cache=restored), forward(one, cache=fresh)
+                    if mode != "q8_0":
+                        continue
+                    if backend == "cpu":
+                        from runtime_mlx.prompt_cache_disk import CudaPromptCache
+                        directory = tempfile.TemporaryDirectory()
+                        self.addCleanup(directory.cleanup)
+                        memo = CudaPromptCache(min_tokens=1, cache_dir=directory.name)
+                    else:
+                        from runtime_mlx.qwen4 import Qwen4PromptCache
+                        memo = Qwen4PromptCache(min_tokens=1)
+                    def tokens(ids, cache, stats):
+                        return [t for batch in stream(model, ids, max_tokens=8, temp=0.0, eos_ids={999},
+                                                      drafter=drafter, prompt_cache=cache,
+                                                      prefill_chunk=13, stats_out=stats) for t in batch]
+                    stats = {}
+                    first = tokens(prompt[:38], memo, stats)
+                    self.assertEqual(stats["prompt_cached_tokens"], 0)
+                    if backend == "cpu":
+                        memo = CudaPromptCache(min_tokens=1, cache_dir=directory.name)
+                    with patch.object(model, "prefill", wraps=model.prefill) as prefill:
+                        self.assertEqual(tokens(prompt[:38], memo, stats), first)
+                        self.assertEqual([list(call.args[0]) for call in prefill.call_args_list], [prompt[37:38]])
+                    self.assertEqual(stats["prompt_cached_tokens"], 37)
+                    self.assertEqual(tokens(prompt, memo, stats), tokens(prompt, None, {}))
+                    self.assertEqual(stats["prompt_cached_tokens"], 37)
+
+    def test_kv_storage_and_quantized_logits(self):
+        prompt = [(19 * i + 5) % 223 for i in range(45)]
+        for backend in ("cpu", "mlx"):
+            results = {}
+            modes = ("bf16", "q8_0", "q4_0", "host_q8") if backend == "cpu" else ("bf16", "q8_0", "q4_0")
+            for mode in modes:
+                with self.subTest(backend=backend, mode=mode):
+                    model, _, _, _, _, numpy = self._runtime(backend, mode)
+                    c = model.make_cache(max_seq=64)
+                    scores, _ = model.prefill(prompt, c, chunk=13)
+                    results[mode] = numpy(scores).ravel()
+                    size = sum(t.nbytes for name in ("k_cache", "v_cache", "k_scale", "v_scale", "k_bias", "v_bias")
+                               for t in getattr(c, name, {}).values())
+                    cfg = model.config
+                    dims = 2 * len(c.k_cache) * cfg.num_key_value_heads * c.cap * cfg.head_dim
+                    if mode == "bf16":
+                        self.assertEqual(size, dims * 2)
+                    else:
+                        bits = 4 if mode == "q4_0" else 8
+                        self.assertEqual(size, dims * bits // 8 + dims // 32 * (2 if backend == "cpu" else 4))
+                        a, b = results[mode], results["bf16"]
+                        cos = (a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
+                        self.assertGreater(cos, 0.99 if bits == 4 else 0.999)
+                    ring_size = next(iter(c.qsa_k_raw.values())).nbytes
+                    c.ensure_capacity(73)
+                    self.assertEqual(c.cap, 128)
+                    self.assertEqual(next(iter(c.qsa_k_raw.values())).nbytes, ring_size)
+                    if mode == "host_q8":
+                        self.assertTrue(all(x.device.type == "cpu" for x in [*c.k_cache.values(), *c.v_cache.values()]))
+                        np.testing.assert_array_equal(results[mode], results["q8_0"])
+
+    def test_auto_budget_aliases_and_loader_precedence(self):
+        from runtime_cuda import open_model
+        from runtime_cuda.qwen4 import Qwen4CUDAModel, Qwen4Config
+        from runtime_cuda.qwen4.codec import normalize_qwen4_kv
+        from runtime_mlx.runtime import load
+
+        cuda_modes = "auto, bf16, q8_0, q4_0, host_q8"
+        for cuda in (True, False):
+            for alias, expected in (("q8", "q8_0"), ("q4", "q4_0"), ("fp16", "bf16"), ("auto", "auto" if cuda else "bf16")):
+                self.assertEqual(normalize_qwen4_kv(alias, cuda=cuda), expected)
+            for invalid in (["lm4", "k2v1"] if cuda else ["lm4", "k2v1", "host_q8"]):
+                with self.assertRaisesRegex(ValueError, cuda_modes if cuda else "bf16, q8_0, q4_0"):
+                    normalize_qwen4_kv(invalid, cuda=cuda)
+        for alias in ("host", "q8_host"):
+            self.assertEqual(normalize_qwen4_kv(alias, cuda=True), "host_q8")
+
+        model = object.__new__(Qwen4CUDAModel)
+        model.kv_mode, model.device = "auto", torch.device("cuda:0")
+        model.config = Qwen4Config.from_dict({})
+        n, gib = 65536, 1 << 30
+        for available, mode in ((21120 * n + gib, "bf16"), (21120 * n + gib - 1, "q8_0"),
+                                (11520 * n + 3 * gib // 4, "q8_0"), (11520 * n + 3 * gib // 4 - 1, "host_q8")):
+            with (patch("torch.cuda.mem_get_info", return_value=(available - 32, 8 * gib)),
+                  patch("torch.cuda.memory_reserved", return_value=64), patch("torch.cuda.memory_allocated", return_value=32),
+                  redirect_stderr(StringIO()) as stderr):
+                self.assertEqual(model.resolve_kv_mode(n), mode)
+                self.assertEqual(len(stderr.getvalue().splitlines()), int(mode != "bf16"))
+        model.device = torch.device("cpu")
+        self.assertEqual(model.resolve_kv_mode(n), "bf16")
+        with (patch("transformers.AutoTokenizer.from_pretrained"), patch("runtime_cuda.qwen4.Qwen4CUDAModel") as ctor,
+              patch.dict(os.environ, {"LAMQ_CUDA_GLOBAL_KV": "host", "LAMQ_GLOBAL_KV": "q4"})):
+            for explicit, expected in ((None, "host_q8"), ("q8", "q8_0")):
+                with open_model(self.whole_dir, global_kv=explicit):
+                    self.assertEqual(ctor.call_args.kwargs["kv_mode"], expected)
+            del os.environ["LAMQ_CUDA_GLOBAL_KV"]
+            with open_model(self.whole_dir):
+                self.assertEqual(ctor.call_args.kwargs["kv_mode"], "q4_0")
+            with self.assertRaisesRegex(ValueError, cuda_modes), open_model(self.whole_dir, global_kv="k2v1"):
+                self.fail("invalid Qwen4 cache mode was accepted")
+        try:
+            import mlx.core
+        except ImportError:
+            return
+        with patch("runtime_mlx.qwen4.load_qwen4") as loader, patch.dict(os.environ, {"LAMQ_GLOBAL_KV": "q4"}):
+            load(self.whole_dir, global_kv="q8")
+            self.assertEqual(loader.call_args.kwargs["kv_mode"], "q8")
+            load(self.whole_dir)
+            self.assertEqual(loader.call_args.kwargs["kv_mode"], "q4")
+
+    def test_initial_allocation_and_bounded_growth(self):
+        from runtime_cuda.qwen4 import Qwen4Cache, Qwen4Config
+
+        model, draft, _, _, stream, _ = self._runtime("cpu")
+        with (patch.object(model, "make_cache", wraps=model.make_cache) as target_alloc,
+              patch.object(draft, "make_cache", wraps=draft.make_cache) as draft_alloc):
+            tokens = stream(model, [1, 2, 3], max_tokens=8192, drafter=draft)
+            try:
+                next(tokens)
+                self.assertEqual(target_alloc.call_args.kwargs, {"max_seq": 2048, "max_needed": 8259})
+                self.assertEqual(draft_alloc.call_args.kwargs["max_seq"], 2048)
+            finally:
+                tokens.close()
+        cfg = Qwen4Config.from_dict(dict(num_hidden_layers=1, layer_types=["full_attention"], head_dim=32,
+                                          num_key_value_heads=1, indexer_head_dim=8, ple_layer_ids=[]))
+        c = Qwen4Cache(cfg, max_seq=8192, kv_mode="q4_0")
+        ring = c.qsa_k_raw[0]
+        c.k_cache[0][0, 0, 8191, 0] = 123
+        c.ensure_capacity(8193)
+        self.assertEqual(c.cap, 12288)
+        self.assertIs(c.qsa_k_raw[0], ring)
+        self.assertEqual(int(c.k_cache[0][0, 0, 8191, 0]), 123)
+
+    def test_sparse_attention_against_dense_mask(self):
+        from runtime_cuda.qwen4.attention import attend
+
+        rng = np.random.default_rng(408)
+        b, heads, kv_heads, dim, capacity, gs, budget = 2, 4, 2, 64, 96, 4, 16
+        k, v = [rng.normal(0, 0.4, (b, kv_heads, capacity, dim)).astype("f") for _ in range(2)]
+        q = rng.normal(size=(b, heads, capacity, dim)).astype("f")
+        iq = rng.normal(size=(b, capacity, 3, 16)).astype("f")
+        cmp = rng.normal(size=(b, capacity // gs, 16)).astype("f")
+        for backend in ("cpu", "mlx"):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(backend=backend, dtype=dtype):
+                    # Round inputs first so both backends and the dense oracle see identical values.
+                    rnd = lambda x: torch.tensor(x, dtype=dtype).float().numpy()
+                    qr, kr, vr, ir, cr = map(rnd, (q, k, v, iq, cmp))
+                    for start, length in ((0, 13), (12, 13), (95, 1), (92, 4), (0, 96)):
+                        end = start + length
+                        qq, ii = qr[:, :, start:end], ir[:, start:end]
+                        # Independent dense token mask, one query at a time. Break score ties by group ID.
+                        ref = np.empty_like(qq)
+                        for t, pos in enumerate(range(start, end)):
+                            completed = (pos + 1) // gs
+                            ranks = np.maximum(ii[:, t] @ cr[:, :completed].transpose(0, 2, 1), 0).sum(axis=1)
+                            chosen = np.argsort(-ranks, axis=-1, kind="stable")[:, :budget // gs]
+                            mask = np.zeros((b, end), dtype=bool)
+                            mask[np.arange(b)[:, None, None], chosen[:, :, None] * gs + np.arange(gs)] = True
+                            mask[:, completed * gs:pos + 1] = True
+                            scores = np.einsum("bhd,bhkd->bhk", qq[:, :, t], kr[:, :, :end].repeat(heads // kv_heads, axis=1)) / dim**0.5
+                            scores = np.where(mask[:, None], scores, -np.inf)
+                            probs = np.exp(scores - scores.max(-1, keepdims=True))
+                            probs /= probs.sum(-1, keepdims=True)
+                            ref[:, :, t] = np.einsum("bhk,bhkd->bhd", probs, vr[:, :, :end].repeat(heads // kv_heads, axis=1))
+                        if backend == "cpu":
+                            a = lambda x: torch.tensor(x, dtype=dtype)
+                            actual = attend(a(qq), a(ii), a(cr[:, :end // gs]), (a(kr), a(vr), None, None),
+                                            torch.arange(start, end), budget, gs, 0, None,
+                                            end=end, dynamic=False, sparse=end > budget).float().numpy()
+                        else:
+                            try:
+                                import mlx.core as mx
+                            except ImportError:
+                                self.skipTest("MLX is unavailable")
+                            from runtime_mlx.qwen4.model import _qsa_attention
+                            dt = mx.float32 if dtype == torch.float32 else mx.bfloat16
+                            a = lambda x: mx.array(x, dtype=dt)
+                            out = _qsa_attention(a(qq), a(ii), a(cr[:, :end // gs]), (a(kr),), (a(vr),),
+                                                 start=start, gs=gs, budget=budget, bits=0)
+                            actual = np.array(out.astype(mx.float32))
+                        error = float(np.abs(actual - rnd(ref)).max())
+                        self.assertLess(error, 1e-4 if dtype == torch.float32 else 2e-3, (start, length, error))
+
+    def test_mlx_dequantizes_only_selected_rows(self):
+        try:
+            import mlx.core as mx
+        except ImportError:
+            self.skipTest("MLX is unavailable")
+        import runtime_mlx.qwen4.model as mlx_model
+
+        mx.random.seed(431)
+        length, budget, gs = 4096, 2048, 4
+        q = mx.random.normal((1, 16, 17, 256)).astype(mx.bfloat16)
+        k, v = (mx.random.normal((1, 2, length, 256)).astype(mx.bfloat16) for _ in range(2))
+        iq = mx.random.normal((1, 17, 4, 128))
+        groups = mx.random.normal((1, length // gs, 128))
+        for bits in (4, 8):
+            kq, vq = (mx.quantize(x, group_size=32, bits=bits) for x in (k, v))
+            widths = []
+            def unpack(parts, width):
+                batch, kv_heads, tokens, _ = parts[0].shape
+                self.assertLessEqual(tokens, budget + gs)
+                self.assertLessEqual(batch * kv_heads * tokens * 256 * 2 * 2, 16 << 20)
+                widths.append(tokens)
+                return mx.dequantize(*parts, group_size=32, bits=width)
+            with patch.object(mlx_model, "_unpack_kv", side_effect=unpack):
+                out = mlx_model._qsa_attention(q, iq, groups, kq, vq, start=length - 17,
+                                               gs=gs, budget=budget, bits=bits)
+                self.assertTrue(mx.all(mx.isfinite(out)).item())
+            self.assertTrue(widths and max(widths) == budget + gs)
+
+    def test_verify_ring_at_every_group_offset(self):
+        seq = [(29 * t + 3) % 239 for t in range(32)]
+        for backend in ("cpu", "mlx"):
+            with self.subTest(backend=backend):
+                model, _, arr, forward, _, numpy = self._runtime(backend)
+                for offset in range(4):
+                    start = 20 + offset
+                    base = model.make_cache(max_seq=64)
+                    model.prefill(seq[:start], base, chunk=13)
+                    snapshot = base.snapshot_cpu()
+                    for keep in (1, 2, 3, 4):
+                        with self.subTest(offset=offset, keep=keep):
+                            ref = model.make_cache(max_seq=64)
+                            ref.restore_from_snapshot(snapshot)
+                            c = model.make_cache(max_seq=64)
+                            c.restore_from_snapshot(snapshot)
+                            before = numpy(c.qsa_k_raw[3]).copy()
+                            prev = {k: v.copy() for k, v in c.ple_ctx.items()}
+                            forward(arr([seq[start:start + 4]]), cache=c, record_hist=True)
+                            c.rollback_verify(keep, start, prev, seq[start:start + keep])
+                            untouched = sorted(set(range(8)) - {p % 8 for p in range(start, start + keep)})
+                            np.testing.assert_array_equal(numpy(c.qsa_k_raw[3])[:, untouched], before[:, untouched])
+                            for token in seq[start:start + keep]:
+                                forward(arr([[token]]), cache=ref)
+                            # Overwrite rejected proposals and complete the next two compressed groups.
+                            follow = [193, 97, 31, 79, 34, 11, 33, 2]
+                            a = forward(arr([follow]), cache=c)
+                            expected = forward(arr([follow]), cache=ref)
+                            np.testing.assert_array_equal(numpy(a).argmax(-1), numpy(expected).argmax(-1))
+                            self.assertLess(float(np.abs(numpy(a) - numpy(expected)).max()), 1e-3)
+                            self.assertEqual(c.seen_tokens, start + keep + len(follow))
+                            self.assertEqual(c.qsa_k_raw[3].shape, (1, 8, model.config.indexer_head_dim))
+
+    def test_drafter_attention_across_key_tiles(self):
+        from runtime_cuda.qwen4.model import _drafter_attention
+
+        gen = torch.Generator().manual_seed(555)
+        q = torch.randn(1, 4, 37, 32, generator=gen)
+        k, v = [torch.randn(1, 2, 4101, 32, generator=gen) for _ in range(2)]
+        start = k.shape[2] - q.shape[2]
+        mask = torch.arange(k.shape[2]) <= torch.arange(start, k.shape[2])[:, None]
+        ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        torch.testing.assert_close(_drafter_attention(q, k, v, start), ref, atol=1e-5, rtol=1e-5)
+        try:
+            import mlx.core as mx
+            from runtime_mlx.qwen4.model import _drafter_attention as mlx_attention
+        except ImportError:
+            return
+        inputs = [x.bfloat16().float() for x in (q, k, v)]
+        ref = torch.nn.functional.scaled_dot_product_attention(*inputs, attn_mask=mask, enable_gqa=True)
+        original_device = mx.default_device()
+        try:
+            for device in (mx.cpu, original_device):
+                mx.set_default_device(device)
+                arrays = [mx.array(x.numpy()).astype(mx.bfloat16) for x in inputs]
+                result = mlx_attention(*arrays, q.shape[-1]**-0.5)
+                self.assertLess(float(np.abs(np.array(result.astype(mx.float32)) - ref.numpy()).max()), 2e-3)
+        finally:
+            mx.set_default_device(original_device)
 
     def test_detect_format_and_inspect_model(self):
         from runtime_mlx.runtime import detect_format, inspect_model

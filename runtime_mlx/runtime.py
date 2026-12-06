@@ -29,6 +29,7 @@ Unified runtime with optional speculative decoding and streaming:
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -220,6 +221,7 @@ def load(
 
         return load_qwen4(
             directory,
+            kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
             router_mode=router_mode,
             ple_ram_mb=float(ple_ram_mb or 0.0),
         )
@@ -450,6 +452,7 @@ class Runtime:
             drafter_path = resolve_path(drafter)
             m, tok = load_qwen4(
                 model_path,
+                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
                 router_mode=router_mode,
                 ple_ram_mb=float(ple_ram_mb or 0.0),
             )
@@ -642,6 +645,7 @@ class Runtime:
                 eos_ids=eos,
                 drafter=self.drafter if use_drafter else None,
                 stats_out=stats,
+                prefill_chunk=prefill_chunk,
             )
             try:
                 for raw_chunk in gen_q4:

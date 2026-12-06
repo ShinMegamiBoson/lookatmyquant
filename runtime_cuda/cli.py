@@ -90,11 +90,13 @@ def benchmark_result(args):
                                                            tokenize=False, add_generation_prompt=True)
             inputs = tokenizer.encode(inputs, add_special_tokens=False)
         context = len(inputs) + args.max_tokens - 1
+        if model.engine == "native":
+            model.warn_native_kv_pressure(context)
         drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
         stats = {}
         output = list(stream_tokens(model, inputs, max_tokens=args.max_tokens, eos_ids=eos_ids(model, tokenizer),
                                     drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temperature,
-                                    seed=args.seed, stats_out=stats))
+                                    seed=args.seed, stats_out=stats, prefill_chunk=getattr(args, "prefill_chunk", None)))
         return {**stats, "prompt_tokens": inputs, "generated_tokens": output, "load_seconds": load_seconds,
                 "text": tokenizer.decode(output, skip_special_tokens=True)}
 
@@ -172,7 +174,8 @@ def main(argv=None):
     bench.add_argument("--seed", type=int)
     bench.add_argument("--drafter")
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
-    bench.add_argument("--global-kv", default=None, help="global KV cache mode (e.g. fp16, q8_0, k2v1, lm4_3)")
+    bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help="Qwen4 prompt tokens per chunk (default 512)")
     bench.add_argument("--router-mode", default=None, help="router mode for Qwen4 RAM+Flash split packs (stock, balanced, sweetspot, turbo, fast)")
     bench.add_argument("--ple-ram-mb", type=float, default=0.0, help="optional RAM budget in MB to pin the hottest Qwen4 PLE n-gram buckets (0 = parallel pread only)")
     bench.add_argument("--draft-block-size", type=int, default=2)

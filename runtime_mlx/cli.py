@@ -54,13 +54,15 @@ def _add_runtime_args(
     )
     parser.add_argument(
         "--prefill-chunk", type=int, default=None if allow_cuda else -1,
-        help="Inkling prompt tokens per prefill chunk (-1 automatic, 0 one pass)",
+        help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
     )
     parser.add_argument(
         "--global-kv",
         default=None,
         help=(
-            "Inkling global-attention KV cache mode: fp16 (default), q8, fp8, q4, lm4, lm4_3, lm2_1, "
+            "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. "
+            "Inkling defaults to fp16 on MLX and auto on CUDA Triton (fp16 or k2v1 by available VRAM). "
+            "Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
             "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
             "or k2v1_disk (Mac NVMe-offloaded Q8 + 4K RAM LRU for 16-24 GB Macs)"
         ),
@@ -210,6 +212,8 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         context = len(ids) + args.max_tokens - 1
         if not ids or context > model.context_limit:
             raise ValueError("prompt is empty or prompt and generation exceed the model context")
+        if getattr(model, "engine", None) == "native":
+            model.warn_native_kv_pressure(context)
         drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
         stop_ids = eos_ids(model, tokenizer)
         decoder = DecodeStream(skip_special_tokens=True)
@@ -218,7 +222,7 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         with closing(stream_tokens(
             model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
             drafter=drafter, draft_block_size=args.draft_block_size or 2, temperature=args.temp,
-            seed=args.seed, stats_out=stats,
+            seed=args.seed, stats_out=stats, prefill_chunk=args.prefill_chunk,
         )) as tokens:
             for tid in tokens:
                 if tid in stop_ids:
@@ -439,7 +443,7 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         return
     if re.fullmatch(r"cuda(?::[0-9]+)?", args.device) is None:
         parser.error("--device must be mlx, cuda, or cuda:N")
-    for name in ("mode", "block_size", "prefill_chunk"):
+    for name in ("mode", "block_size"):
         if getattr(args, name) is not None:
             parser.error(f"--{name.replace('_', '-')} is available only with MLX")
     for name in ("no_verify", "full_vocab", "dense_drafter", "no_adaptive"):

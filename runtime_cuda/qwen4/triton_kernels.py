@@ -7,6 +7,9 @@ All kernels are 100% deterministic and CUDA-Graph capturable, with bit-exact PyT
 3. `fused_qwen4_rms_norm`: 1-kernel plain or grouped `(1 + weight)` RMSNorm (replaces 9 PyTorch kernels).
 4. `fused_hc_mix_and_inj`, `fused_hc_combine`, `fused_silu_div`, `fused_swiglu_split`: 1-kernel Hyper-Connection
    and SwiGLU fusions (eliminates ~5,000+ sequential CUDA kernel launches per token at K=4).
+5. `fused_qwen4_deltanet_prefill`: the whole `T`-step GatedDeltaNet recurrence of a prefill chunk in one launch.
+6. `qsa_sparse_attn_fwd` & `qwen4_dense_quant_attn_fwd`: attention over only the selected KV groups (or the causal
+   prefix), reading BF16, `q8_0` or `q4_0` cache rows in place and dequantizing them inside the kernel.
 """
 from __future__ import annotations
 
@@ -511,6 +514,238 @@ if HAS_TRITON:
         u = tl.load(GU_ptr + base + INTER, mask=m, other=0.0).to(tl.float32)
         tl.store(Y_ptr + row * INTER + offs, ((g * tl.sigmoid(g)) * u).to(tl.bfloat16), mask=m)
 
+    # -----------------------------------------------------------------------
+    # Fused GatedDeltaNet prefill recurrence (any T, one launch per layer)
+    # -----------------------------------------------------------------------
+    @triton.jit
+    def _q4_dn_prefill_kernel(
+        q_ptr,      # [B, T, N_KH, D_K] fp32 (L2-normalized, already scaled by D_K ** -0.5)
+        k_ptr,      # [B, T, N_KH, D_K] fp32 (L2-normalized)
+        v_ptr,      # [B, T, N_VH, D_V] any float dtype
+        beta_ptr,   # [B, T, N_VH] fp32
+        decay_ptr,  # [B, T, N_VH] fp32
+        S_ptr,      # [B, N_VH, D_K, D_V] fp32 (in-place updated once, after the last step)
+        out_ptr,    # [B, T, N_VH, D_V] fp32
+        T,
+        N_KH: tl.constexpr,
+        N_VH: tl.constexpr,
+        REP: tl.constexpr,
+        D_K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        D_V: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        vid = tl.program_id(1)
+        b = bh // N_VH
+        h = bh - b * N_VH
+        kh = h // REP
+        k_offs = tl.arange(0, K_PAD)
+        v_offs = vid * BLOCK_V + tl.arange(0, BLOCK_V)
+        k_ok = k_offs < D_K
+        v_ok = v_offs < D_V
+        tile_ok = k_ok[:, None] & v_ok[None, :]
+        tile_off = k_offs[:, None] * D_V + v_offs[None, :]
+        s_base = S_ptr + bh.to(tl.int64) * (D_K * D_V)
+        S_tile = tl.load(s_base + tile_off, mask=tile_ok, other=0.0)
+        row0 = b.to(tl.int64) * T
+
+        for t in range(0, T):
+            row = row0 + t
+            qk_off = (row * N_KH + kh) * D_K + k_offs
+            hv = row * N_VH + h
+            q_t = tl.load(q_ptr + qk_off, mask=k_ok, other=0.0)
+            k_t = tl.load(k_ptr + qk_off, mask=k_ok, other=0.0)
+            v_t = tl.load(v_ptr + hv * D_V + v_offs, mask=v_ok, other=0.0).to(tl.float32)
+            beta_t = tl.load(beta_ptr + hv)
+            dec_t = tl.load(decay_ptr + hv)
+            S_tile = S_tile * dec_t
+            kv_mem = tl.sum(S_tile * k_t[:, None], axis=0)
+            delta = (v_t - kv_mem) * beta_t
+            S_tile = S_tile + k_t[:, None] * delta[None, :]
+            out_v = tl.sum(S_tile * q_t[:, None], axis=0)
+            tl.store(out_ptr + hv * D_V + v_offs, out_v, mask=v_ok)
+
+        tl.store(s_base + tile_off, S_tile, mask=tile_ok)
+
+    # -----------------------------------------------------------------------
+    # Fused QSA sparse-gather attention over BF16 / q8_0 / q4_0 KV
+    # -----------------------------------------------------------------------
+    @triton.jit
+    def _q4_kv_tile_f32(
+        buf_ptr, sc_ptr,
+        tok64, d_offs, m2,
+        s_n, s_d, ss_n, ss_d,
+        KV_MODE: tl.constexpr,
+    ):
+        """Load one `[BLOCK_N, D_PAD]` K or V tile as exact FP32 values; masked elements never touch memory."""
+        if KV_MODE == 0:
+            x = tl.load(buf_ptr + tok64[:, None] * s_n + d_offs[None, :] * s_d, mask=m2, other=0.0).to(tl.float32)
+        else:
+            if KV_MODE == 1:
+                raw = tl.load(buf_ptr + tok64[:, None] * s_n + d_offs[None, :] * s_d, mask=m2, other=0).to(tl.float32)
+            else:
+                # Channel 2i sits in the low nibble of byte i, channel 2i+1 in the high nibble, both biased by 8.
+                byte = tl.load(
+                    buf_ptr + tok64[:, None] * s_n + (d_offs // 2)[None, :] * s_d, mask=m2, other=0
+                ).to(tl.int32)
+                odd = (d_offs % 2) == 1
+                raw = (tl.where(odd[None, :], byte // 16, byte % 16) - 8).to(tl.float32)
+            sc = tl.load(
+                sc_ptr + tok64[:, None] * ss_n + (d_offs // 32)[None, :] * ss_d, mask=m2, other=0.0
+            ).to(tl.float32)
+            x = raw * sc
+        return x
+
+    @triton.jit
+    def _q4_qsa_attn_kernel(
+        q_ptr,      # [B, H, T, D] any float dtype, arbitrary strides
+        k_ptr,      # [B, H_KV, CAP, D_store] bf16 / int8 / uint8 (or any float when KV_MODE == 0), arbitrary strides
+        v_ptr,
+        ks_ptr,     # [B, H_KV, CAP, D // 32] float scales (unused when KV_MODE == 0)
+        vs_ptr,
+        topg_ptr,   # [B, T, G] int32 / int64 group IDs, arbitrary strides (unused when DENSE)
+        pos_ptr,    # [T] int32 / int64 query positions
+        tail_ptr,   # [B, T] int32 / int64 first token of each query's tail group (only when HAS_TAIL)
+        valid_ptr,  # [B, T, G] uint8 validity of each group ID (only when HAS_VALID)
+        out_ptr,    # [B, H, T, D] contiguous
+        scale,
+        G, CAP, T,
+        sqb, sqh, sqt, sqd,
+        skb, skh, skn, skd,
+        svb, svh, svn, svd,
+        sksb, sksh, sksn, sksd,
+        svsb, svsh, svsn, svsd,
+        sgb, sgt, sgg,
+        H: tl.constexpr,
+        H_KV: tl.constexpr,
+        N_REP: tl.constexpr,
+        R_PAD: tl.constexpr,
+        D: tl.constexpr,
+        D_PAD: tl.constexpr,
+        GS: tl.constexpr,
+        KV_MODE: tl.constexpr,
+        KV_SPLIT: tl.constexpr,
+        Q_SPLIT: tl.constexpr,
+        DENSE: tl.constexpr,
+        HAS_TAIL: tl.constexpr,
+        HAS_VALID: tl.constexpr,
+        OUT_KIND: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        t = tl.program_id(1)
+        b = pid // H_KV
+        hk = pid - b * H_KV
+        b64 = b.to(tl.int64)
+        hk64 = hk.to(tl.int64)
+        t64 = t.to(tl.int64)
+
+        pos = tl.load(pos_ptr + t).to(tl.int32)
+        comp_g = (pos + 1) // GS
+        n_tail = (pos + 1) - comp_g * GS
+        if HAS_TAIL:
+            tail0 = tl.load(tail_ptr + b64 * T + t64).to(tl.int32)
+        else:
+            tail0 = comp_g * GS
+        if DENSE:
+            n_end = pos + 1
+        else:
+            # Token slots: G selected groups of GS tokens, then one extra group holding the incomplete tail.
+            n_end = (G + 1) * GS
+
+        r_offs = tl.arange(0, R_PAD)
+        d_offs = tl.arange(0, D_PAD)
+        n_offs = tl.arange(0, BLOCK_N)
+        r_ok = r_offs < N_REP
+        d_ok = d_offs < D
+        qm = r_ok[:, None] & d_ok[None, :]
+        q_off = b64 * sqb + t64 * sqt + (hk64 * N_REP + r_offs)[:, None] * sqh + d_offs[None, :] * sqd
+        q_raw = tl.load(q_ptr + q_off, mask=qm, other=0.0)
+        # Tensor-core operands are BF16. Anything wider is split into a BF16 head plus a BF16 remainder so the
+        # products still carry FP32-level precision.
+        if Q_SPLIT:
+            q_f = q_raw.to(tl.float32)
+            q_hi = q_f.to(tl.bfloat16)
+            q_lo = (q_f - q_hi.to(tl.float32)).to(tl.bfloat16)
+        else:
+            q_hi = q_raw
+
+        k_base = k_ptr + (b64 * skb + hk64 * skh)
+        v_base = v_ptr + (b64 * svb + hk64 * svh)
+        ks_base = ks_ptr + (b64 * sksb + hk64 * sksh)
+        vs_base = vs_ptr + (b64 * svsb + hk64 * svsh)
+
+        # A finite floor keeps a fully masked tile at exp(-inf - floor) = 0 instead of exp(-inf + inf) = NaN.
+        m_i = tl.zeros([R_PAD], dtype=tl.float32) - 1.0e30
+        l_i = tl.zeros([R_PAD], dtype=tl.float32)
+        acc = tl.zeros([R_PAD, D_PAD], dtype=tl.float32)
+
+        for n0 in range(0, n_end, BLOCK_N):
+            n = n0 + n_offs
+            if DENSE:
+                tok = n
+                ok = (n <= pos) & (n < CAP)
+            else:
+                slot = n // GS
+                j = n - slot * GS
+                in_g = slot < G
+                is_tail = slot == G
+                gid = tl.load(topg_ptr + b64 * sgb + t64 * sgt + slot * sgg, mask=in_g, other=-1).to(tl.int32)
+                if HAS_VALID:
+                    flag = tl.load(valid_ptr + (b64 * T + t64) * G + slot, mask=in_g, other=0)
+                    g_ok = (flag != 0) & (gid >= 0)
+                else:
+                    g_ok = (gid >= 0) & (gid < comp_g)
+                tok = tl.where(is_tail, tail0 + j, gid * GS + j)
+                ok = (in_g & g_ok) | (is_tail & (j < n_tail))
+                ok = ok & (tok >= 0) & (tok < CAP)
+            tok64 = tok.to(tl.int64)
+            m2 = ok[:, None] & d_ok[None, :]
+
+            if KV_SPLIT:
+                k_f = _q4_kv_tile_f32(k_base, ks_base, tok64, d_offs, m2, skn, skd, sksn, sksd, KV_MODE)
+                k_hi = k_f.to(tl.bfloat16)
+                k_lo = (k_f - k_hi.to(tl.float32)).to(tl.bfloat16)
+                qk = tl.dot(q_hi, tl.trans(k_hi))
+                qk += tl.dot(q_hi, tl.trans(k_lo))
+            else:
+                k_hi = tl.load(k_base + tok64[:, None] * skn + d_offs[None, :] * skd, mask=m2, other=0.0)
+                qk = tl.dot(q_hi, tl.trans(k_hi))
+            if Q_SPLIT:
+                qk += tl.dot(q_lo, tl.trans(k_hi))
+
+            qk = tl.where(ok[None, :], qk * scale, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(qk - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            m_i = m_new
+
+            p_hi = p.to(tl.bfloat16)
+            p_lo = (p - p_hi.to(tl.float32)).to(tl.bfloat16)
+            if KV_SPLIT:
+                v_f = _q4_kv_tile_f32(v_base, vs_base, tok64, d_offs, m2, svn, svd, svsn, svsd, KV_MODE)
+                v_hi = v_f.to(tl.bfloat16)
+                v_lo = (v_f - v_hi.to(tl.float32)).to(tl.bfloat16)
+                acc += tl.dot(p_hi, v_lo)
+            else:
+                v_hi = tl.load(v_base + tok64[:, None] * svn + d_offs[None, :] * svd, mask=m2, other=0.0)
+            acc += tl.dot(p_hi, v_hi)
+            acc += tl.dot(p_lo, v_hi)
+
+        # A query with nothing to attend to yields zeros, not 0 / 0.
+        o = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
+        o_off = ((b64 * H + hk64 * N_REP + r_offs)[:, None] * T + t64) * D + d_offs[None, :]
+        if OUT_KIND == 0:
+            tl.store(out_ptr + o_off, o.to(tl.bfloat16), mask=qm)
+        else:
+            if OUT_KIND == 1:
+                tl.store(out_ptr + o_off, o, mask=qm)
+            else:
+                tl.store(out_ptr + o_off, o.to(tl.float16), mask=qm)
+
 
 def fused_qwen4_deltanet_decode_bt1(
     conv_buf: torch.Tensor,   # [B, 3, QKV_DIM] bf16 (in-place updated)
@@ -837,3 +1072,164 @@ def fused_swiglu_split(gu: torch.Tensor) -> torch.Tensor:
         return y
     g, u = gu.chunk(2, dim=-1)
     return F.silu(g) * u
+
+
+def fused_qwen4_deltanet_prefill(
+    q: torch.Tensor,      # [B, T, N_KH, D_K] L2-normalized queries, already scaled by D_K ** -0.5
+    k: torch.Tensor,      # [B, T, N_KH, D_K] L2-normalized keys
+    v: torch.Tensor,      # [B, T, N_VH, D_V] values (any float dtype)
+    beta: torch.Tensor,   # [B, T, N_VH] write strengths
+    decay: torch.Tensor,  # [B, T, N_VH] per-step state decay
+    S: torch.Tensor,      # [B, N_VH, D_K, D_V] fp32 recurrent state (in-place updated)
+) -> torch.Tensor:
+    """Run the gated delta rule over all `T` steps in one launch; returns `[B, T, N_VH, D_V]` fp32.
+
+    Each key head serves `N_VH // N_KH` value heads by index, so callers never repeat `q` or `k`.
+    """
+    assert HAS_TRITON and S.is_cuda and S.dtype == torch.float32 and S.is_contiguous()
+    B, T, n_kh, d_k = (int(s) for s in q.shape)
+    n_vh, d_v = int(v.shape[2]), int(v.shape[3])
+    assert n_vh % n_kh == 0 and tuple(S.shape) == (B, n_vh, d_k, d_v)
+    out = torch.empty((B, T, n_vh, d_v), device=S.device, dtype=torch.float32)
+    if B == 0 or T == 0:
+        return out
+    block_v = 16  # [128, 16] fp32 state tile = 8 KB, 16 values per thread at 4 warps
+    with torch.cuda.device(S.device):
+        _q4_dn_prefill_kernel[(B * n_vh, triton.cdiv(d_v, block_v))](
+            q.float().contiguous(), k.float().contiguous(), v.contiguous(),
+            beta.float().contiguous(), decay.float().contiguous(), S, out, T,
+            N_KH=n_kh, N_VH=n_vh, REP=n_vh // n_kh, D_K=d_k, K_PAD=triton.next_power_of_2(d_k),
+            D_V=d_v, BLOCK_V=block_v, num_warps=4,
+        )
+    return out
+
+
+_QSA_BLOCK_N = 32  # tokens per tile: a [32, 256] BF16 operand is 16 KB of shared memory
+_QSA_OUT_KIND = {torch.bfloat16: 0, torch.float32: 1, torch.float16: 2}
+_QSA_KV_DTYPE = {1: torch.int8, 2: torch.uint8}
+
+
+def _as_index(x: torch.Tensor) -> torch.Tensor:
+    return x if x.dtype in (torch.int32, torch.int64) else x.to(torch.int32)
+
+
+def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,
+                tail_base, valid_groups, out_dtype, dense):
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is unavailable")
+    if not (q.is_cuda and k_buf.is_cuda and v_buf.is_cuda):
+        raise ValueError("q, k_buf and v_buf must be on the GPU; stage host KV before calling")
+    B, H, T, D = (int(s) for s in q.shape)
+    h_kv, cap = int(k_buf.shape[1]), int(k_buf.shape[2])
+    mode = int(kv_mode_id)
+    if H % h_kv or tuple(v_buf.shape) != tuple(k_buf.shape) or int(k_buf.shape[0]) != B:
+        raise ValueError(f"mismatched attention shapes q={tuple(q.shape)} k={tuple(k_buf.shape)} v={tuple(v_buf.shape)}")
+    if mode == 0:
+        if not (k_buf.dtype.is_floating_point and v_buf.dtype == k_buf.dtype and int(k_buf.shape[3]) == D):
+            raise ValueError("kv_mode_id 0 needs float K/V with the query's head dimension")
+        kv_split = k_buf.dtype != torch.bfloat16
+        k_scale, v_scale = q, q  # never read
+    elif mode in _QSA_KV_DTYPE:
+        stored = D if mode == 1 else D // 2
+        if k_buf.dtype != _QSA_KV_DTYPE[mode] or v_buf.dtype != k_buf.dtype or int(k_buf.shape[3]) != stored or D % 32:
+            raise ValueError(f"kv_mode_id {mode} needs {_QSA_KV_DTYPE[mode]} K/V of width {stored} and head_dim % 32 == 0")
+        if k_scale is None or v_scale is None or tuple(k_scale.shape) != (B, h_kv, cap, D // 32) or v_scale.shape != k_scale.shape:
+            raise ValueError("quantized K/V need [B, H_kv, cap, head_dim // 32] scales")
+        kv_split = True
+    else:
+        raise ValueError(f"kv_mode_id must be 0 (bf16), 1 (q8_0) or 2 (q4_0), got {kv_mode_id!r}")
+    out_dtype = q.dtype if out_dtype is None else out_dtype
+    if out_dtype not in _QSA_OUT_KIND or not q.dtype.is_floating_point:
+        raise ValueError(f"unsupported attention dtypes q={q.dtype} out={out_dtype}")
+
+    pos = _as_index(pos_t.reshape(-1)).contiguous()
+    if pos.numel() != T:
+        raise ValueError(f"pos_t must hold one position per query, got {pos.numel()} for T={T}")
+    if dense:
+        groups, G = pos, 0  # never read
+        g_strides = (0, 0, 0)
+    else:
+        G = int(top_g.shape[-1])
+        groups = _as_index(torch.broadcast_to(top_g, (B, T, G)))
+        g_strides = groups.stride()
+    tail = pos if tail_base is None else _as_index(torch.broadcast_to(tail_base, (B, T))).contiguous()
+    if valid_groups is None:
+        valid = pos
+    else:
+        valid = torch.broadcast_to(valid_groups, (B, T, G))
+        valid = (valid if valid.dtype == torch.bool else valid != 0).contiguous().view(torch.uint8)
+
+    out = torch.empty((B, H, T, D), device=q.device, dtype=out_dtype)
+    if B == 0 or T == 0:
+        return out
+    n_rep = H // h_kv
+    with torch.cuda.device(q.device):
+        _q4_qsa_attn_kernel[(B * h_kv, T)](
+            q, k_buf, v_buf, k_scale, v_scale, groups, pos, tail, valid, out,
+            float(scale), G, cap, T,
+            *q.stride(), *k_buf.stride(), *v_buf.stride(), *k_scale.stride(), *v_scale.stride(), *g_strides,
+            H=H, H_KV=h_kv, N_REP=n_rep, R_PAD=max(16, triton.next_power_of_2(n_rep)),
+            D=D, D_PAD=max(16, triton.next_power_of_2(D)), GS=int(gs), KV_MODE=mode,
+            KV_SPLIT=kv_split, Q_SPLIT=(q.dtype != torch.bfloat16), DENSE=bool(dense),
+            HAS_TAIL=(tail_base is not None), HAS_VALID=(valid_groups is not None),
+            OUT_KIND=_QSA_OUT_KIND[out_dtype], BLOCK_N=_QSA_BLOCK_N, num_warps=4,
+        )
+    return out
+
+
+def qsa_sparse_attn_fwd(
+    q: torch.Tensor,                 # [B, H, T, D] queries (BF16 in the runtime; any float dtype works)
+    k_buf: torch.Tensor,             # [B, H_kv, cap, D_store] bf16, int8 (q8_0) or uint8 nibbles (q4_0)
+    v_buf: torch.Tensor,
+    k_scale: torch.Tensor | None,    # [B, H_kv, cap, D // 32] per-32-channel scales; None for bf16
+    v_scale: torch.Tensor | None,
+    top_g: torch.Tensor,             # [B, T, G] selected group IDs (int32 or int64)
+    pos_t: torch.Tensor,             # [T] position of each query token
+    scale: float,
+    gs: int,
+    kv_mode_id: int,                 # 0 = bf16, 1 = q8_0, 2 = q4_0
+    *,
+    tail_base: torch.Tensor | None = None,     # [B, T] index in k_buf of each query's first tail token
+    valid_groups: torch.Tensor | None = None,  # [B, T, G] bool: which top_g entries to attend
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Attend each query to its selected `gs`-token groups plus its own incomplete tail group; returns `[B, H, T, D]`.
+
+    Query `t` at position `p = pos_t[t]` has `c = (p + 1) // gs` completed groups. It attends tokens
+    `g * gs .. g * gs + gs - 1` of every listed group with `0 <= g < c`, then the `(p + 1) % gs` tail tokens
+    starting at `c * gs`. Other IDs (negative, not yet completed) are skipped without reading their memory, so
+    stale or future cache rows cannot leak in. Each attended group must be listed once: a repeated ID counts twice.
+    A query left with nothing to attend to returns zeros.
+
+    When the caller has gathered the needed groups into a smaller buffer, `top_g` holds indices into that buffer,
+    `valid_groups` says which entries are real, and `tail_base` gives where each query's tail group starts in it.
+    `pos_t` stays the true position because it sets the tail length.
+
+    One program serves all `H // H_kv` query heads of a `(batch, kv head, query)` triple, so every K/V tile is
+    loaded and dequantized once. Sums are FP32; the result is rounded to `out_dtype` (default: `q.dtype`).
+    No host synchronization happens here, so the call can be captured in a CUDA graph and replayed after
+    `pos_t`, `top_g`, `q` and the cache change in place.
+    """
+    return _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,
+                       tail_base, valid_groups, out_dtype, False)
+
+
+def qwen4_dense_quant_attn_fwd(
+    q: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    pos_t: torch.Tensor,
+    scale: float,
+    kv_mode_id: int,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Causal attention of query `t` over tokens `0 .. pos_t[t]`, for contexts within the indexer budget.
+
+    Same result as `qsa_sparse_attn_fwd` given every group ID in order, but it needs no ID tensor and each
+    program stops at its own position, so a graph captured at full capacity does not pay for unused cache rows.
+    """
+    return _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, None, pos_t, scale, 1, kv_mode_id,
+                       None, None, out_dtype, True)

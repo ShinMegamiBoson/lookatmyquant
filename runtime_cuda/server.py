@@ -35,7 +35,11 @@ class Engine:
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **open_kw))
             if not 1 <= args.context <= self.model.context_limit:
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")
+            if getattr(self.model, "engine", None) == "native":
+                self.model.warn_native_kv_pressure(args.context)
             self.is_qwen4 = getattr(self.model, "engine", None) == "qwen4"
+            if not self.is_qwen4 and getattr(args, "prefill_chunk", -1) not in (-1, None):
+                raise ValueError("--prefill-chunk on CUDA requires a Qwen4 model")
             self.ids = {}
             if self.is_qwen4:
                 self.eos = set(eos_ids(self.model, self.tokenizer))
@@ -55,7 +59,7 @@ class Engine:
             self.draft_block_size = getattr(args, "draft_block_size", None) or 2
             cache_n = int(getattr(args, "prompt_cache", 0) or 0)
             cache_dir = getattr(args, "prompt_cache_dir", None)
-            if (cache_n > 0 or cache_dir) and getattr(self.model, "engine", None) == "triton":
+            if (cache_n > 0 or cache_dir) and getattr(self.model, "engine", None) in ("triton", "qwen4"):
                 from runtime_mlx.prompt_cache_disk import CudaPromptCache
 
                 self.prompt_cache = CudaPromptCache(
@@ -173,6 +177,8 @@ class Engine:
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
+        if getattr(self, "is_qwen4", False):
+            stream_kw["prefill_chunk"] = getattr(self.args, "prefill_chunk", -1)
         with self.lock:
             if gone():
                 raise ClientGone()

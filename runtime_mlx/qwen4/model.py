@@ -2,7 +2,7 @@
 `qwen4-packed-1` and `qwen4-packed-1-split` models.
 
 Performance architecture (zero accuracy compromise, exact parity with `runtime_cuda.qwen4`):
-  - Zero `mx.eval` GPU-CPU pipeline flushes inside the 40-layer forward pass (1 eval per token!)
+  - Tiled sparse attention and chunked prompt evaluation with bounded intermediate storage
   - Fused Metal 4 `DenseStage` across `QKV+Z`, `Q+K+V`, `shared gate+up`, `PLE key+value`, `hc_dn/up`,
     and the entire 248K-row bucketed `lm_head` (1 Metal 4 launch instead of 11!)
   - Single-launch multi-format `UnifiedMoESide` + batched Metal RHT across all 8 active experts (E=256)
@@ -16,6 +16,7 @@ import math
 import time
 from pathlib import Path
 from typing import Any, Iterator
+from uuid import uuid4
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,11 +33,13 @@ from runtime_cuda.qwen4.codec import (
     decode_trellis_np,
     fwht_pow2_np,
     h16_matrix_np,
+    normalize_qwen4_kv,
     unpack_lm_codes_np,
     unpack_signs_np,
 )
 
 from .. import lamq as L
+from ..prompt_cache_disk import CudaPromptCache
 from ..inkling.fast_kernels import (
     DenseStage,
     FMT_ID as FK_FMT_ID,
@@ -223,7 +226,7 @@ _QWEN4_GDN_PRE_SRC = """
     const uint head = c / DK;
     float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c], s3 = qkv[c];
     float v = s0 * w[c] + s1 * w[CD + c] + s2 * w[2 * CD + c] + s3 * w[3 * CD + c];
-    v = v / (1.0f + metal::precise::exp(-v));
+    v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
     cs_out[c] = s1;
     cs_out[CD + c] = s2;
     cs_out[2 * CD + c] = s3;
@@ -278,7 +281,7 @@ _QWEN4_GDN_STEP_SRC = """
 _QWEN4_GDN_POST_SRC = """
     // Fused per-head RMSNorm + sigmoid/silu(z) gate for 1 token. Threadgroup = one head (DV).
     const uint i = thread_position_in_grid.x;
-    const float v = y[i];
+    const float v = float(ACT(y[i]));
     threadgroup float red[DV / 32];
     float ss = simd_sum(v * v);
     if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
@@ -287,7 +290,8 @@ _QWEN4_GDN_POST_SRC = """
     for (uint j = 0; j < DV / 32; j++) ss += red[j];
     const float zz = z[i];
     const float g = GATE_SIGMOID ? (1.0f / (1.0f + metal::precise::exp(-zz))) : (zz / (1.0f + metal::precise::exp(-zz)));
-    out[i] = v * metal::precise::rsqrt(ss / (float)DV + EPS) * w[i % DV] * g;
+    const ACT norm = ACT(v * metal::precise::rsqrt(ss / (float)DV + EPS));
+    out[i] = float(ACT(float(norm) * w[i % DV])) * g;
 """
 
 _q4_gdn_pre_k = mx.fast.metal_kernel(
@@ -321,6 +325,27 @@ def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
     return (fmt in _FAST_DENSE_FMTS) and (n >= 256) and ((n % 256) == 0)
 
 
+class _Qwen4DenseStage(DenseStage):
+    def matmul_rotated_f16(self, x_rot_f16, T, W_cached=None):
+        # The 2..8-row and prefill kernels decode weights at different precision.
+        # Keep chunk tails on the tiled prefill kernel.
+        if 1 < T <= 8:
+            pad = [(0, 0)] * x_rot_f16.ndim
+            pad[-2] = (0, 16 - T)
+            return super().matmul_rotated_f16(mx.pad(x_rot_f16, pad), 16, W_cached)[:T]
+        return super().matmul_rotated_f16(x_rot_f16, T, W_cached)
+
+
+def _dense_linear(x: mx.array, w: mx.array) -> mx.array:
+    # Use the same matrix-tile accumulation for short tails and full prefill
+    # chunks. Metal's single-vector kernel can round a BF16 result differently.
+    rows = x.reshape(-1, x.shape[-1])
+    n = rows.shape[0]
+    if n < 16:
+        rows = mx.pad(rows, [(0, 16 - n), (0, 0)])
+    return (rows @ w.T)[:n].reshape(*x.shape[:-1], w.shape[0])
+
+
 def _packed_matvec_mx(
     x: mx.array,
     fmt: str,
@@ -344,7 +369,7 @@ def _packed_matvec_mx(
     dt = x.dtype
 
     if fmt == "fp16":
-        return (x2 @ codes.astype(dt).T).reshape(*orig, m)
+        return _dense_linear(x2, codes.astype(dt)).reshape(*orig, m)
 
     if fmt == "nvfp4r":
         e2m1, e4m3, _ = _nvfp4_luts_mx()
@@ -355,7 +380,7 @@ def _packed_matvec_mx(
         vals = mx.stack([lo, hi], axis=-1).reshape(m, n // 16, 16)
         bs = e4m3[block_scales.astype(mx.uint32)]
         W = (vals * bs[..., None]).reshape(m, n) * outer.astype(mx.float32).reshape(1, 1)
-        return (xr @ W.T).astype(dt).reshape(*orig, m)
+        return _dense_linear(xr, W).astype(dt).reshape(*orig, m)
 
     xr = x2 if pre_rotated else _rot_apply_vec(x2, s_in, transpose=False)
     if dense_stage is not None:
@@ -363,24 +388,15 @@ def _packed_matvec_mx(
     else:
         cw = _u32_view(codes, m)
         sc = scales.astype(mx.float16)
-        if fmt.startswith("rtr"):
-            k = int(fmt[-1])
-            if T == 1:
-                y = L.tr_gemv(xr.astype(mx.float16), cw, lut, sc, m, n, k, dtype=mx.float16).astype(mx.float32)
-            elif T <= 4:
-                y = L.tr_gemm_few(xr.astype(mx.float16), cw, lut, sc, m, n, k).astype(mx.float32)
-            else:
-                W = L.tr_dequant(cw, lut, sc, m, n, k, dtype=mx.float16).astype(mx.float32)
-                y = xr.astype(mx.float32) @ W.T
-        else:
-            k = int(fmt[2:])
-            if T == 1:
-                y = L.lm_gemv(xr.astype(mx.float16), cw, lut, sc, m, n, k, dtype=mx.float16).astype(mx.float32)
-            elif T <= 4:
-                y = L.lm_gemm_few(xr.astype(mx.float16), cw, lut, sc, m, n, k).astype(mx.float32)
-            else:
-                W = L.lm_dequant(cw, lut, sc, m, n, k, dtype=mx.float16).astype(mx.float32)
-                y = xr.astype(mx.float32) @ W.T
+        # Keep the decoded weights and dot-product precision identical when
+        # routing sends different numbers of tokens to an expert in each chunk.
+        trellis = fmt.startswith("rtr")
+        bits = int(fmt[3:] if trellis else fmt[2:])
+        gemm = L.tr_gemm_few if trellis else L.lm_gemm_few
+        xr = xr.astype(mx.float16)
+        tiles = [gemm(xr[i:i + L.GEMM_MAX_T], cw, lut, sc, m, n, bits)
+                 for i in range(0, T, L.GEMM_MAX_T)]
+        y = tiles[0] if len(tiles) == 1 else mx.concatenate(tiles)
 
     if s_out is not None:
         y = _rot_apply_vec(y, s_out, transpose=True)
@@ -418,14 +434,14 @@ class PackedQwen4LinearMLX:
             item: dict[str, Any] = {"fmt": fmt, "m": self.m, "codes": self.codes, "scales": self.scales}
             if fmt in ("lm6", "lm8"):
                 item["levels"] = self.lut
-            self._stage = DenseStage([item], self.n, fast_luts)
+            self._stage = _Qwen4DenseStage([item], self.n, fast_luts)
 
     def _post(self, y: mx.array, x: mx.array) -> mx.array:
         if self.row_scale is not None:
             y = (y.astype(mx.float32) * self.row_scale.astype(mx.float32)).astype(x.dtype)
         if self.lora_A is not None and self.lora_B is not None:
-            dx = x.astype(mx.float32) @ self.lora_A.astype(mx.float32).T
-            y = y + (dx @ self.lora_B.astype(mx.float32).T).astype(x.dtype)
+            dx = _dense_linear(x.astype(mx.float32), self.lora_A.astype(mx.float32))
+            y = y + _dense_linear(dx, self.lora_B.astype(mx.float32)).astype(x.dtype)
         return y
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -455,7 +471,7 @@ class FusedDenseStageMLX:
                 if lin.fmt in ("lm6", "lm8"):
                     it["levels"] = lin.lut
                 items.append(it)
-            self.stage = DenseStage(items, self.n, fast_luts)
+            self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]
             self.all_same_m_rot = (len({lin.m for lin in linears}) == 1) and all(lin.s_out is not None for lin in linears)
             self.s_out_stack = mx.stack([lin.s_out.astype(mx.float32) for lin in linears], axis=0) if self.all_same_m_rot else None
@@ -585,7 +601,7 @@ class PackedQwen4LMHeadMLX:
                 if b["fmt"] in ("lm6", "lm8"):
                     it["levels"] = luts[b["fmt"]]
                 items.append(it)
-            st_g = DenseStage(items, self.D, fast_luts)
+            st_g = _Qwen4DenseStage(items, self.D, fast_luts)
             s_in_g = mx.stack([b["s_in"].astype(mx.float32) for b in cur_q], axis=0)
             mx.eval(s_in_g)
             self._fast_groups.append({"kind": "stage", "stage": st_g, "s_in": s_in_g, "n_mats": len(cur_q)})
@@ -998,22 +1014,60 @@ class Qwen4GatedResidualMLX:
         return mixed, hyper_input, inj
 
 
+def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
+    n = max(needed, cap + min(cap, 4096))
+    return ((n + alignment - 1) // alignment) * alignment
+
+
+def _pad_capacity(a: mx.array, axis: int, capacity: int) -> mx.array:
+    pad = [(0, 0)] * a.ndim
+    pad[axis] = (0, capacity - a.shape[axis])
+    grown = mx.pad(a, pad)
+    # Release the previous allocation before growing the next buffer.
+    mx.eval(grown)
+    return grown
+
+
+def _write_ring(ring: mx.array, raw: mx.array, start: int) -> mx.array:
+    size = ring.shape[1]
+    count = min(size, raw.shape[1])
+    offset = (start + raw.shape[1] - count) % size
+    first = min(count, size - offset)
+    ring = mx.array(ring)
+    tail = raw[:, -count:]
+    ring[:, offset:offset + first] = tail[:, :first]
+    if first < count:
+        ring[:, :count - first] = tail[:, first:]
+    return ring
+
+
 class Qwen4CacheMLX:
     """Mutable pre-allocated inference cache for Qwen4-35B-A3B on MLX."""
+
+    _kv_names = ("k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias")
 
     def __init__(
         self,
         cfg: Qwen4Config,
         max_seq: int = 2048,
+        kv_mode: str | None = None,
     ):
         self.cfg = cfg
+        self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
+        self.bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[self.kv_mode]
+        self.raw_ring = max(8, 2 * cfg.indexer_compress_ratio)
         self.seen_tokens = 0
-        self.cap = max(64, ((int(max_seq) + cfg.indexer_compress_ratio - 1) // cfg.indexer_compress_ratio) * cfg.indexer_compress_ratio)
+        gs = cfg.indexer_compress_ratio
+        self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
 
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
-        self.k_cache: dict[int, mx.array | None] = {}
-        self.v_cache: dict[int, mx.array | None] = {}
+        self.k_cache: dict[int, mx.array] = {}
+        self.v_cache: dict[int, mx.array] = {}
+        self.k_scale: dict[int, mx.array] = {}
+        self.v_scale: dict[int, mx.array] = {}
+        self.k_bias: dict[int, mx.array] = {}
+        self.v_bias: dict[int, mx.array] = {}
         self.qsa_k_raw: dict[int, mx.array | None] = {}
         self.qsa_k_cmp: dict[int, mx.array | None] = {}
         self.ple_ctx: dict[int, np.ndarray | None] = {}
@@ -1023,6 +1077,15 @@ class Qwen4CacheMLX:
         self.gdn_conv_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.ple_conv_hist: dict[int, list[mx.array]] = {}
+        self.qsa_raw_hist: dict[int, tuple[mx.array, mx.array]] = {}
+        self.ple_ctx_hist: dict[int, np.ndarray] = {}
+
+    def clear_verify_history(self) -> None:
+        self.gdn_conv_hist.clear()
+        self.gdn_rec_hist.clear()
+        self.ple_conv_hist.clear()
+        self.qsa_raw_hist.clear()
+        self.ple_ctx_hist.clear()
 
     def rollback_verify(
         self,
@@ -1039,48 +1102,56 @@ class Qwen4CacheMLX:
             self.gdn_rec[li] = hl[idx]
         for li, hl in self.ple_conv_hist.items():
             self.ple_conv[li] = hl[idx]
-        if prev_ple_ctx is not None and kept_ids is not None:
+        for li, (old_ring, incoming) in self.qsa_raw_hist.items():
+            self.qsa_k_raw[li] = _write_ring(old_ring, incoming[:, :n_keep], start_pos)
+        if self.ple_ctx_hist:
+            for li, hist in self.ple_ctx_hist.items():
+                self.ple_ctx[li] = hist[:, n_keep:n_keep + self.cfg.ngram_size - 1].copy()
+        elif prev_ple_ctx is not None and kept_ids is not None:
             ctx_len = self.cfg.ngram_size - 1
             for li, prev in prev_ple_ctx.items():
                 seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
                 self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
         self.seen_tokens = start_pos + n_keep
+        self.clear_verify_history()
 
     def ensure_capacity(self, needed: int, batch_size: int = 1) -> None:
         if needed <= self.cap:
             return
         gs = self.cfg.indexer_compress_ratio
-        new_cap = max(self.cap * 2, ((needed + gs - 1) // gs) * gs)
-        new_ng = new_cap // gs
-        old_cap, old_ng = self.cap, self.cap // gs
-
-        def _grow_kv(d: dict[int, mx.array | None]) -> None:
-            for k, v in list(d.items()):
-                if v is not None:
-                    pad = mx.zeros((v.shape[0], v.shape[1], new_cap - old_cap, v.shape[3]), dtype=v.dtype)
-                    d[k] = mx.concatenate([v, pad], axis=2)
-
-        def _grow_raw(d: dict[int, mx.array | None]) -> None:
-            for k, v in list(d.items()):
-                if v is not None:
-                    pad = mx.zeros((v.shape[0], new_cap - old_cap, v.shape[2]), dtype=v.dtype)
-                    d[k] = mx.concatenate([v, pad], axis=1)
-
-        def _grow_cmp(d: dict[int, mx.array | None]) -> None:
-            for k, v in list(d.items()):
-                if v is not None:
-                    pad = mx.zeros((v.shape[0], new_ng - old_ng, v.shape[2]), dtype=v.dtype)
-                    d[k] = mx.concatenate([v, pad], axis=1)
-
-        _grow_kv(self.k_cache)
-        _grow_kv(self.v_cache)
-        _grow_raw(self.qsa_k_raw)
-        _grow_cmp(self.qsa_k_cmp)
+        new_cap = _grown_capacity(self.cap, needed, gs)
+        for name in self._kv_names:
+            buffers = getattr(self, name)
+            for li in buffers:
+                buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
+        for li in self.qsa_k_cmp:
+            self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
         self.cap = new_cap
+
+    def append_kv(self, li: int, start: int, k: mx.array, v: mx.array):
+        """Append a chunk and return packed K/V components, still at cache capacity."""
+        stored = []
+        for x, names in ((k, self._kv_names[:3]), (v, self._kv_names[3:])):
+            parts = mx.quantize(x, group_size=32, bits=self.bits) if self.bits else (x,)
+            group = []
+            for part, name in zip(parts, names):
+                buffers = getattr(self, name)
+                if li not in buffers:
+                    b, h, _, d = part.shape
+                    buffers[li] = mx.zeros((b, h, self.cap, d), dtype=part.dtype)
+                buffers[li][:, :, start:start + x.shape[2]] = part
+                group.append(buffers[li])
+            stored.append(group)
+        return stored
+
+    def materialize(self, *outputs) -> None:
+        mx.eval(*outputs, self.gdn_rec, self.gdn_conv, self.ple_conv, self.qsa_k_raw,
+                self.qsa_k_cmp, *(getattr(self, name) for name in self._kv_names))
 
     def clone_state(self) -> dict[str, Any]:
         return {
             "seen": self.seen_tokens,
+            "qsa_k_raw": {li: mx.array(r) for li, r in self.qsa_k_raw.items()},
             "gdn_conv": dict(self.gdn_conv),
             "gdn_rec": dict(self.gdn_rec),
             "ple_ctx": {k: None if v is None else v.copy() for k, v in self.ple_ctx.items()},
@@ -1089,10 +1160,117 @@ class Qwen4CacheMLX:
 
     def restore_state(self, snap: dict[str, Any]) -> None:
         self.seen_tokens = snap["seen"]
+        self.qsa_k_raw = {li: mx.array(r) for li, r in snap["qsa_k_raw"].items()}
         self.gdn_conv = dict(snap["gdn_conv"])
         self.gdn_rec = dict(snap["gdn_rec"])
         self.ple_ctx = {k: None if v is None else v.copy() for k, v in snap["ple_ctx"].items()}
         self.ple_conv = dict(snap["ple_conv"])
+
+    def snapshot_cpu(self, n_tokens: int | None = None) -> dict[str, Any]:
+        """Compact snapshot in unified memory. Recurrent state is exact at the current boundary."""
+        seen = self.seen_tokens
+        if n_tokens is not None and n_tokens != seen:
+            raise ValueError("Qwen4 snapshots must be taken at the current token boundary")
+        snap = self.clone_state()
+        snap.update(seen_tokens=seen, kv_mode=self.kv_mode)
+        for name in self._kv_names:
+            snap[name] = {li: mx.array(a[:, :, :seen]) for li, a in getattr(self, name).items()}
+        groups = seen // self.cfg.indexer_compress_ratio
+        snap["qsa_k_cmp"] = {li: mx.array(a[:, :groups]) for li, a in self.qsa_k_cmp.items()}
+        # Convolution tails may be small views of whole prefill chunks.
+        for name in ("gdn_conv", "ple_conv"):
+            snap[name] = {li: mx.array(a) for li, a in snap[name].items()}
+        mx.eval(snap)
+        return snap
+
+    def restore_from_snapshot(self, snap: dict[str, Any]) -> None:
+        if snap["kv_mode"] != self.kv_mode:
+            raise ValueError("Qwen4 snapshot KV mode differs from the active cache")
+        gs = self.cfg.indexer_compress_ratio
+        self.cap = max(self.cap, ((snap["seen_tokens"] + gs - 1) // gs) * gs)
+        for name in self._kv_names:
+            setattr(self, name, {li: _pad_capacity(a, 2, self.cap) for li, a in snap[name].items()})
+        self.qsa_k_cmp = {li: _pad_capacity(a, 1, self.cap // gs) for li, a in snap["qsa_k_cmp"].items()}
+        self.restore_state(snap)
+        self.clear_verify_history()
+
+
+def _unpack_kv(parts: list[mx.array] | tuple, bits: int) -> mx.array:
+    return mx.dequantize(*parts, group_size=32, bits=bits) if bits else parts[0]
+
+
+def _gather_kv(parts, indices: mx.array, bits: int) -> mx.array:
+    # [B, queries, selected] -> [B * queries, KV heads, selected, D]
+    b, n, count = indices.shape
+    heads = parts[0].shape[1]
+    batches = mx.arange(b)[:, None, None, None]
+    kv_heads = mx.arange(heads)[None, None, :, None]
+    rows = [a[batches, kv_heads, indices[:, :, None, :]].reshape(b * n, heads, count, -1)
+            for a in parts]
+    return _unpack_kv(rows, bits)
+
+
+def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budget: int, bits: int):
+    b, heads, length, dim = q.shape
+    end = start + length
+    scale = dim ** -0.5
+    if end <= budget:
+        k, v = (_unpack_kv([a[:, :, :end] for a in parts], bits) for parts in (k_parts, v_parts))
+        # Metal's vector SDPA (up to eight queries) accumulates at the same
+        # precision as the gathered decode path. "causal" aligns to the right.
+        tiles = []
+        for t in range(0, length, 8):
+            hi = min(t + 8, length)
+            tiles.append(mx.fast.scaled_dot_product_attention(q[:, :, t:hi], k[:, :, :start + hi],
+                                                              v[:, :, :start + hi], scale=scale,
+                                                              mask="causal" if hi - t > 1 else None))
+        return tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=2)
+
+    offsets = mx.arange(gs)
+    outputs = []
+    # At production head dimensions, gathering 16 queries' K and V together
+    # would use 64 MiB. Rank 16 at once, then materialize only what fits.
+    row_bytes = sum(a.shape[-1] * a.itemsize for parts in (k_parts, v_parts) for a in parts)
+    if bits:
+        row_bytes += 2 * dim * q.itemsize
+    gather_bytes = b * k_parts[0].shape[1] * (budget + gs) * row_bytes
+    gather_tile = max(1, min(16, (16 << 20) // gather_bytes))
+    keys = (groups[:, :end // gs].astype(mx.float32).transpose(0, 2, 1)
+            if end // gs > budget // gs else None)
+    # Each query has a different gather. Fold the query tile into the SDPA batch.
+    for t in range(0, length, 16):
+        n = min(16, length - t)
+        counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
+        complete = counts // gs
+        n_groups = (start + t + n) // gs
+        keep = min(budget // gs, n_groups)
+        candidates = mx.arange(n_groups)
+        if keep == n_groups:
+            selected = mx.broadcast_to(candidates, (b, n, keep))
+        else:
+            # [B, tile * indexer heads, D] avoids broadcasting all keys across queries.
+            iq_tile = iq[:, t:t + n].reshape(b, n * iq.shape[2], -1).astype(mx.float32)
+            scores = mx.maximum(iq_tile @ keys[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
+            scores = mx.where(candidates < complete, scores, -mx.inf)
+            # Stable ties select the same groups regardless of prefill chunk boundaries.
+            selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
+        tokens = (selected[..., None] * gs + offsets).reshape(b, n, keep * gs)
+        tails = mx.broadcast_to(complete * gs + offsets, (b, n, gs))
+        indices = mx.concatenate([tokens, tails], axis=-1)
+        valid = mx.concatenate([tokens < complete * gs, tails < counts], axis=-1)
+        indices = mx.minimum(indices, end - 1)
+        for lo in range(0, n, gather_tile):
+            hi = min(lo + gather_tile, n)
+            batch = b * (hi - lo)
+            qt = q[:, :, t + lo:t + hi].transpose(0, 2, 1, 3).reshape(batch, heads, 1, dim)
+            kt, vt = (_gather_kv(parts, indices[:, lo:hi], bits) for parts in (k_parts, v_parts))
+            out = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=scale,
+                                                       mask=valid[:, lo:hi].reshape(batch, 1, 1, -1))
+            if length > gather_tile:
+                mx.eval(out)
+            outputs.append(out.reshape(b, hi - lo, heads, dim).transpose(0, 2, 1, 3))
+            del kt, vt
+    return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
 
 
 class Qwen4DecoderLayerMLX:
@@ -1178,7 +1356,7 @@ class Qwen4DecoderLayerMLX:
         if state is None:
             state = mx.zeros((B, st_len, C), dtype=x_btc.dtype)
         cat = mx.concatenate([state, x_btc], axis=1)
-        new_state = cat[:, -st_len:, :]
+        new_state = mx.array(cat[:, -st_len:, :])
         cat_f = cat.astype(mx.float32)
         out = mx.zeros((B, T, C), dtype=mx.float32)
         for ki in range(K):
@@ -1198,6 +1376,8 @@ class Qwen4DecoderLayerMLX:
         )
         if cache is not None:
             cache.ple_ctx[self.layer_idx] = new_ctx
+            if record_hist:
+                cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
 
         emb_np = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
         emb = mx.array(emb_np, dtype=hidden_states.dtype)
@@ -1238,6 +1418,7 @@ class Qwen4DecoderLayerMLX:
         if (
             B == 1
             and 1 <= T <= 4
+            and mx.default_device() == mx.gpu
             and cache is not None
             and self.cfg.linear_conv_kernel_dim == 4
             and DK == DV
@@ -1258,7 +1439,7 @@ class Qwen4DecoderLayerMLX:
             for t in range(T):
                 x_gdn, c_st_f = _q4_gdn_pre_k(
                     inputs=[mixed_qkv[0, t].astype(mx.float32), c_st_f, self.conv_w],
-                    template=[("CD", CD), ("HK", HK), ("DK", DK)],
+                    template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
                     grid=(CD, 1, 1),
                     threadgroup=(DK, 1, 1),
                     output_shapes=[(CD,), (3, CD)],
@@ -1274,7 +1455,7 @@ class Qwen4DecoderLayerMLX:
                 )
                 (core_f,) = post_k(
                     inputs=[y_gdn, z_raw[0, t].astype(mx.float32), nw_f],
-                    template=[("DV", DV)],
+                    template=[("DV", DV), ("ACT", x.dtype)],
                     grid=(HV * DV, 1, 1),
                     threadgroup=(DV, 1, 1),
                     output_shapes=[(HV * DV,)],
@@ -1374,12 +1555,9 @@ class Qwen4DecoderLayerMLX:
         cos_table: mx.array,
         sin_table: mx.array,
         *,
-        k_dict: dict[int, mx.array | None] | None,
-        v_dict: dict[int, mx.array | None] | None,
-        raw_dict: dict[int, mx.array | None] | None,
-        cmp_dict: dict[int, mx.array | None] | None,
+        cache: Qwen4CacheMLX | None,
         start_pos: int,
-        cap: int,
+        record_hist: bool = False,
     ) -> mx.array:
         B, T, _ = x.shape
         q_raw, k_raw, v_raw = self.qkv_fused(x)
@@ -1399,99 +1577,40 @@ class Qwen4DecoderLayerMLX:
         iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
         ik = iqk[..., iq_dim:].reshape(B, T, self.cfg.indexer_head_dim)
 
-        if k_dict is not None:
-            assert v_dict is not None and raw_dict is not None and cmp_dict is not None
-            kb = k_dict.get(self.layer_idx)
-            if kb is None:
-                kb = mx.zeros((B, self.cfg.num_key_value_heads, cap, self.cfg.head_dim), dtype=k_new.dtype)
-                vb = mx.zeros((B, self.cfg.num_key_value_heads, cap, self.cfg.head_dim), dtype=v_new.dtype)
-                rb = mx.zeros((B, cap, self.cfg.indexer_head_dim), dtype=ik.dtype)
-                cb = mx.zeros((B, cap // gs, self.cfg.indexer_head_dim), dtype=ik.dtype)
-            else:
-                vb = v_dict[self.layer_idx]
-                rb = raw_dict[self.layer_idx]
-                cb = cmp_dict[self.layer_idx]
-
-            kb[:, :, start_pos:end_pos, :] = k_new
-            vb[:, :, start_pos:end_pos, :] = v_new
-            rb[:, start_pos:end_pos, :] = ik
-
-            g_lo = start_pos // gs
-            g_hi = end_pos // gs
-            if g_hi > g_lo:
-                n_ng = g_hi - g_lo
-                gk = rb[:, g_lo * gs : g_hi * gs, :].reshape(B, n_ng, gs, self.cfg.indexer_head_dim)
-                gk_m = qwen4_rms_norm_mx(mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype), self.idx_k_norm, self.cfg.rms_norm_eps)
-                g_starts = mx.arange(g_lo * gs, g_hi * gs, gs, dtype=mx.int32)
-                gcos = mx.broadcast_to(mx.expand_dims(cos_table[g_starts], axis=0), (B, n_ng, cos_table.shape[-1]))
-                gsin = mx.broadcast_to(mx.expand_dims(sin_table[g_starts], axis=0), (B, n_ng, sin_table.shape[-1]))
-                gk_r = _apply_partial_rope_mx(mx.expand_dims(gk_m, axis=2), None, gcos, gsin, axis=2).squeeze(2)
-                cb[:, g_lo:g_hi, :] = gk_r
-
-            k_dict[self.layer_idx] = kb
-            v_dict[self.layer_idx] = vb
-            raw_dict[self.layer_idx] = rb
-            cmp_dict[self.layer_idx] = cb
-            k_all = kb[:, :, :end_pos, :]
-            v_all = vb[:, :, :end_pos, :]
-            all_g = cb[:, :g_hi, :] if g_hi > 0 else None
+        li = self.layer_idx
+        g_lo, g_hi = start_pos // gs, end_pos // gs
+        ik_ext = ik
+        if cache is not None:
+            k_parts, v_parts = cache.append_kv(li, start_pos, k_new, v_new)
+            if li not in cache.qsa_k_raw:
+                cache.qsa_k_raw[li] = mx.zeros((B, cache.raw_ring, ik.shape[-1]), dtype=ik.dtype)
+                cache.qsa_k_cmp[li] = mx.zeros((B, cache.cap // gs, ik.shape[-1]), dtype=ik.dtype)
+            ring = cache.qsa_k_raw[li]
+            if start_pos % gs:
+                prev = mx.arange(g_lo * gs, start_pos) % cache.raw_ring
+                ik_ext = mx.concatenate([mx.take(ring, prev, axis=1), ik], axis=1)
+            if record_hist:
+                cache.qsa_raw_hist[li] = (ring, ik)
+            cache.qsa_k_raw[li] = _write_ring(ring, ik, start_pos)
         else:
-            k_all, v_all = k_new, v_new
-            n_full = T // gs
-            if n_full > 0:
-                gk = ik[:, : n_full * gs, :].reshape(B, n_full, gs, self.cfg.indexer_head_dim)
-                gk_m = qwen4_rms_norm_mx(mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype), self.idx_k_norm, self.cfg.rms_norm_eps)
-                g_starts = mx.arange(start_pos, start_pos + n_full * gs, gs, dtype=mx.int32)
-                gcos = mx.broadcast_to(mx.expand_dims(cos_table[g_starts], axis=0), (B, n_full, cos_table.shape[-1]))
-                gsin = mx.broadcast_to(mx.expand_dims(sin_table[g_starts], axis=0), (B, n_full, sin_table.shape[-1]))
-                all_g = _apply_partial_rope_mx(mx.expand_dims(gk_m, axis=2), None, gcos, gsin, axis=2).squeeze(2)
-            else:
-                all_g = None
+            k_parts, v_parts = (k_new,), (v_new,)
 
-        kv_len = end_pos if k_dict is not None else T
-        scale = self.cfg.head_dim ** -0.5
-        if kv_len <= self.cfg.indexer_budget:
-            if T == 1:
-                attn_out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale)
-            elif start_pos == 0:
-                attn_out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask="causal")
-            else:
-                q_pos = mx.arange(start_pos, end_pos)[:, None]
-                k_pos = mx.arange(kv_len)[None, :]
-                mask = mx.where(k_pos <= q_pos, mx.array(0.0, dtype=q.dtype), mx.array(-1e9, dtype=q.dtype))
-                attn_out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask=mask)
-        else:
-            # Pure-GPU QSA top-k compressed group mask (zero mx.eval!)
-            assert all_g is not None
-            n_grp = all_g.shape[1]
-            sc = mx.sum(
-                mx.maximum(mx.matmul(iq.astype(mx.float32), mx.expand_dims(all_g.astype(mx.float32).transpose(0, 2, 1), axis=1)), 0.0),
-                axis=-2,
-            ) / math.sqrt(self.cfg.indexer_head_dim)  # [B, T, n_grp]
-            q_counts = mx.arange(start_pos + 1, end_pos + 1).reshape(1, T, 1)
-            comp_g = q_counts // gs
-            cand = mx.arange(n_grp).reshape(1, 1, n_grp)
-            sc = mx.where(cand < comp_g, sc, mx.array(-1e9, dtype=mx.float32))
-            g_budget = min(self.cfg.indexer_budget // gs, n_grp)
-            if g_budget >= n_grp:
-                g_keep = cand < comp_g
-            else:
-                top_g = mx.argpartition(-sc, g_budget, axis=-1)[..., :g_budget]  # [B, T, g_budget]
-                g_mask = mx.zeros((B, T, n_grp), dtype=mx.float32)
-                g_mask = mx.put_along_axis(g_mask, top_g, mx.ones((B, T, g_budget), dtype=mx.float32), axis=-1)
-                g_keep = (g_mask > 0.0) & (cand < comp_g)
-            # Expand group mask -> token mask [B, T, kv_len]
-            tok_grp = mx.repeat(g_keep, gs, axis=-1)
-            if tok_grp.shape[-1] < kv_len:
-                tok_grp = mx.concatenate([tok_grp, mx.zeros((B, T, kv_len - tok_grp.shape[-1]), dtype=mx.bool_)], axis=-1)
-            else:
-                tok_grp = tok_grp[..., :kv_len]
-            k_ar = mx.arange(kv_len).reshape(1, 1, kv_len)
-            tail_keep = (k_ar >= (comp_g * gs)) & (k_ar < q_counts)
-            keep = mx.expand_dims(tok_grp | tail_keep, axis=1)  # [B, 1, T, kv_len]
-            mask = mx.where(keep, mx.array(0.0, dtype=q.dtype), mx.array(-1e9, dtype=q.dtype))
-            attn_out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask=mask)
+        groups = None
+        if g_hi > g_lo:
+            n = g_hi - g_lo
+            gk = ik_ext[:, :n * gs].reshape(B, n, gs, ik.shape[-1])
+            pooled = mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype)
+            pooled = qwen4_rms_norm_mx(pooled, self.idx_k_norm, self.cfg.rms_norm_eps)
+            starts = mx.arange(g_lo * gs, g_hi * gs, gs)
+            groups = _apply_partial_rope_mx(pooled[:, :, None], None,
+                                             cos_table[starts][None], sin_table[starts][None], axis=2).squeeze(2)
+            if cache is not None:
+                cache.qsa_k_cmp[li][:, g_lo:g_hi] = groups
+        if cache is not None:
+            groups = cache.qsa_k_cmp[li]
 
+        attn_out = _qsa_attention(q, iq, groups, k_parts, v_parts, start=start_pos, gs=gs,
+                                  budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0)
         attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
         return self.o_proj(attn_out)
 
@@ -1506,7 +1625,6 @@ class Qwen4DecoderLayerMLX:
         cache: Qwen4CacheMLX | None,
         *,
         start_pos: int,
-        cap: int,
         record_hist: bool = False,
     ) -> mx.array:
         if self.has_ple:
@@ -1516,13 +1634,8 @@ class Qwen4DecoderLayerMLX:
         if self.layer_type == "linear_attention":
             a_out = self._run_gdn(h_in, cache, record_hist=record_hist)
         else:
-            if cache is not None:
-                kd, vd, rd, cd = cache.k_cache, cache.v_cache, cache.qsa_k_raw, cache.qsa_k_cmp
-            else:
-                kd = vd = rd = cd = None
             a_out = self._run_full_attn_common(
-                h_in, cos, sin, cos_table, sin_table,
-                k_dict=kd, v_dict=vd, raw_dict=rd, cmp_dict=cd, start_pos=start_pos, cap=cap,
+                h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
             )
         hidden_states = _hc_combine_c(hyper_in, a_out, inj)
 
@@ -1540,8 +1653,11 @@ class Qwen4MLXModel:
         router_mode: str | None = None,
         cold_cache_mb: int = 256,
         ple_ram_mb: float = 0.0,
+        kv_mode: str | None = None,
     ):
+        self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.packed_dir = Path(packed_dir)
+        self._prefix_identity = uuid4().hex
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
         self.config = Qwen4Config.from_dict(json.loads((self.packed_dir / "config.json").read_text()))
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
@@ -1615,7 +1731,7 @@ class Qwen4MLXModel:
             self.cold_store.close()
 
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
-        return Qwen4CacheMLX(self.config, max_seq=max_seq)
+        return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode)
 
     def __call__(
         self,
@@ -1625,7 +1741,10 @@ class Qwen4MLXModel:
         *,
         ids_np: np.ndarray | None = None,
         record_hist: bool = False,
+        logits_mode: str = "all",
     ):
+        if logits_mode not in ("all", "last", "none"):
+            raise ValueError("logits_mode must be 'all', 'last', or 'none'")
         B, T = input_ids.shape
         if ids_np is None:
             ids_np = np.array(input_ids, dtype=np.int64)
@@ -1633,10 +1752,7 @@ class Qwen4MLXModel:
         end_pos = start_pos + T
         self._ensure_rope(end_pos + self.config.indexer_compress_ratio + 16)
         if cache is not None:
-            cache.ensure_capacity(end_pos + self.config.indexer_compress_ratio, batch_size=B)
-            cap = cache.cap
-        else:
-            cap = end_pos + self.config.indexer_compress_ratio
+            cache.ensure_capacity(end_pos, batch_size=B)
 
         x = self.embed.lookup_np(ids_np)
         cos = mx.expand_dims(self.cos_table[start_pos:end_pos], axis=0)
@@ -1644,12 +1760,52 @@ class Qwen4MLXModel:
         h = mx.tile(x, (1, 1, self.config.hc_count))
 
         for layer in self.layers:
-            h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache, start_pos=start_pos, cap=cap, record_hist=record_hist)
+            h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache, start_pos=start_pos, record_hist=record_hist)
         h_final = self.final_mixer(h)
         if cache is not None:
             cache.seen_tokens += T
-        logits = self.lm_head(h_final)
+        logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
         return (logits, h_final) if return_hidden else logits
+
+    def prefill(
+        self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int = 512,
+        drafter: Qwen4DrafterMLX | None = None, d_kv: Qwen4DrafterCacheMLX | None = None,
+        output_head: bool = True,
+    ):
+        """Append a prompt or suffix, returning its last-token logits and hidden state."""
+        ids = np.asarray(prompt_ids, dtype=np.int64)
+        if ids.ndim == 1:
+            ids = ids[None]
+        if ids.ndim != 2 or ids.shape[1] == 0:
+            raise ValueError("Qwen4 prefill requires a nonempty prompt")
+        if (drafter is None) != (d_kv is None):
+            raise ValueError("Pass both drafter and d_kv for incremental drafter prefill")
+        if d_kv is not None and (d_kv.seen != max(0, cache.seen_tokens - 1)
+                                 or (cache.seen_tokens and d_kv.last_hidden is None)):
+            raise ValueError("Target and drafter prefill must resume at the same prefix")
+        step = chunk if chunk and chunk > 0 else 512
+        logits = h_cur = None
+        for i in range(0, ids.shape[1], step):
+            part = ids[:, i:i + step]
+            last = i + part.shape[1] == ids.shape[1]
+            need_hidden = drafter is not None or (last and output_head)
+            result = self(mx.array(part, dtype=mx.int32), cache, return_hidden=need_hidden, ids_np=part,
+                          logits_mode="last" if last and output_head else "none")
+            if need_hidden:
+                logits, h = result
+                h_cur = mx.array(h[:, -1:])
+                if d_kv is not None:
+                    if d_kv.last_hidden is None:
+                        tokens, previous = part[:, 1:], h[:, :-1]
+                    else:
+                        tokens = part
+                        previous = mx.concatenate([d_kv.last_hidden, h[:, :-1]], axis=1)
+                    if tokens.shape[1]:
+                        drafter.step(self.embed.lookup_np(tokens), previous, kv_cache=d_kv)
+                    d_kv.last_hidden = h_cur
+            pending = (d_kv.k, d_kv.v) if d_kv is not None else ()
+            cache.materialize(logits, h_cur, *pending)
+        return logits, h_cur
 
 
 class Qwen4DrafterCacheMLX:
@@ -1659,20 +1815,41 @@ class Qwen4DrafterCacheMLX:
         self.n_layers = n_layers
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
-        self.cap = max(256, int(max_seq))
+        self.cap = max(1, int(max_seq))
         self.seen = 0
+        self.last_hidden: mx.array | None = None
         self.k = [mx.zeros((1, n_kv_heads, self.cap, head_dim), dtype=mx.bfloat16) for _ in range(n_layers)]
         self.v = [mx.zeros((1, n_kv_heads, self.cap, head_dim), dtype=mx.bfloat16) for _ in range(n_layers)]
 
-    def ensure_capacity(self, needed: int) -> None:
+    def ensure_capacity(self, needed: int, batch_size: int | None = None) -> None:
+        if batch_size is not None and self.k[0].shape[0] != batch_size:
+            if self.seen:
+                raise ValueError("Qwen4 drafter cache batch size changed during inference")
+            self.cap = max(self.cap, needed)
+            shape = (batch_size, self.n_kv_heads, self.cap, self.head_dim)
+            self.k = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
+            self.v = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
         if needed <= self.cap:
             return
-        new_cap = max(self.cap * 2, needed + 128)
-        pad_len = new_cap - self.cap
-        for li in range(self.n_layers):
-            self.k[li] = mx.concatenate([self.k[li], mx.zeros((1, self.n_kv_heads, pad_len, self.head_dim), dtype=mx.bfloat16)], axis=2)
-            self.v[li] = mx.concatenate([self.v[li], mx.zeros((1, self.n_kv_heads, pad_len, self.head_dim), dtype=mx.bfloat16)], axis=2)
+        new_cap = _grown_capacity(self.cap, needed)
+        for buffers in (self.k, self.v):
+            for li in range(self.n_layers):
+                buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
         self.cap = new_cap
+
+    def snapshot_cpu(self) -> dict[str, Any]:
+        snap = {"seen": self.seen, "last_hidden": self.last_hidden,
+                "k": [mx.array(a[:, :, :self.seen]) for a in self.k],
+                "v": [mx.array(a[:, :, :self.seen]) for a in self.v]}
+        mx.eval(snap)
+        return snap
+
+    def restore_from_snapshot(self, snap: dict[str, Any]) -> None:
+        self.seen = snap["seen"]
+        self.cap = max(self.cap, self.seen)
+        self.k = [_pad_capacity(a, 2, self.cap) for a in snap["k"]]
+        self.v = [_pad_capacity(a, 2, self.cap) for a in snap["v"]]
+        self.last_hidden = snap["last_hidden"]
 
 
 def _repack_nvfp4r_to_mlx_q4(lin: PackedQwen4LinearMLX) -> tuple[mx.array, mx.array, mx.array]:
@@ -1692,11 +1869,54 @@ def _repack_nvfp4r_to_mlx_q4(lin: PackedQwen4LinearMLX) -> tuple[mx.array, mx.ar
     return wq, sc, bi
 
 
+def _drafter_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
+    """Lower-right causal attention for a chunk appended after any length of prefix."""
+    b, heads, length, dim = q.shape
+    end = k.shape[2]
+    if length == 1 or end <= 2048:
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal" if length > 1 else None)
+    if mx.default_device() == mx.gpu:
+        try:
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal", force_fused=True)
+        except ValueError as exc:
+            if "no fused kernel" not in str(exc):
+                raise
+
+    # CPU and head sizes without a Metal flash-attention kernel. Merge key tiles
+    # with online softmax so even the fallback has bounded score storage.
+    kv_heads = k.shape[1]
+    reps = heads // kv_heads
+    outputs = []
+    for i in range(0, length, 64):
+        n = min(64, length - i)
+        qt = q[:, :, i:i + n].astype(mx.float32).reshape(b, kv_heads, reps * n, dim)
+        positions = mx.arange(end - length + i, end - length + i + n)[:, None]
+        stop = end - length + i + n
+        maximum = mx.full((b, kv_heads, reps * n, 1), -mx.inf)
+        denom = mx.zeros_like(maximum)
+        total = mx.zeros_like(qt)
+        for j in range(0, stop, 2048):
+            hi = min(j + 2048, stop)
+            kt, vt = k[:, :, j:hi].astype(mx.float32), v[:, :, j:hi].astype(mx.float32)
+            scores = (qt @ kt.swapaxes(-1, -2) * scale).reshape(b, kv_heads, reps, n, hi - j)
+            scores = mx.where(mx.arange(j, hi) <= positions, scores, -mx.inf).reshape(b, kv_heads, reps * n, hi - j)
+            m = mx.maximum(maximum, mx.max(scores, axis=-1, keepdims=True))
+            rescale = mx.exp(maximum - m)
+            weights = mx.exp(scores - m)
+            total = total * rescale + weights @ vt
+            denom = denom * rescale + mx.sum(weights, axis=-1, keepdims=True)
+            maximum = m
+            mx.eval(total, denom, maximum)
+        outputs.append((total / denom).reshape(b, heads, n, dim).astype(q.dtype))
+    return mx.concatenate(outputs, axis=2)
+
+
 class Qwen4DrafterMLX:
     """51.9 MB 4-bit `nvfp4r` 2-layer Eagle-3 speculative drafter on Apple Silicon MLX."""
 
     def __init__(self, drafter_dir: str | Path):
         p = Path(drafter_dir)
+        self._prefix_identity = uuid4().hex
         self.cfg = json.loads((p / "config.json").read_text())
         self.d_model = int(self.cfg["d_model"])
         self.n_heads = int(self.cfg["n_heads"])
@@ -1753,13 +1973,7 @@ class Qwen4DrafterMLX:
         if kv_cache is not None:
             pos = kv_cache.seen
             end = pos + T
-            kv_cache.ensure_capacity(end)
-            if T > 1 and pos > 0:
-                q_p = mx.arange(pos, end)[:, None]
-                k_p = mx.arange(end)[None, :]
-                c_mask = mx.where(k_p <= q_p, mx.array(0.0, dtype=x.dtype), mx.array(-1e9, dtype=x.dtype))
-            else:
-                c_mask = None
+            kv_cache.ensure_capacity(end, batch_size=B)
         for bi, blk in enumerate(self.blocks):
             u = self._rms(x, blk["norm1"])
             q = blk["q_proj"](u).reshape(B, T, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -1770,14 +1984,9 @@ class Qwen4DrafterMLX:
                 kv_cache.v[bi][:, :, pos:end, :] = v
                 k_all = kv_cache.k[bi][:, :, :end, :]
                 v_all = kv_cache.v[bi][:, :, :end, :]
-                if T == 1:
-                    att = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale)
-                elif pos == 0:
-                    att = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask="causal")
-                else:
-                    att = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=scale, mask=c_mask)
             else:
-                att = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal" if T > 1 else None)
+                k_all, v_all = k, v
+            att = _drafter_attention(q, k_all, v_all, scale)
             att = att.transpose(0, 2, 1, 3).reshape(B, T, D)
             x = x + blk["o_proj"](att)
             m = self._rms(x, blk["norm2"])
@@ -1814,6 +2023,7 @@ def load_qwen4(
     path_or_dir: str | Path,
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
+    kv_mode: str | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -1822,9 +2032,17 @@ def load_qwen4(
         p,
         router_mode=router_mode,
         ple_ram_mb=ple_ram_mb,
+        kv_mode=kv_mode,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok
+
+
+class Qwen4PromptCache(CudaPromptCache):
+    """In-memory exact-prefix snapshots using the shared match/store LRU."""
+
+    def __init__(self, max_entries: int = 2, min_tokens: int = 256):
+        super().__init__(max_entries=max_entries, min_tokens=min_tokens)
 
 
 def stream_qwen4(
@@ -1838,28 +2056,39 @@ def stream_qwen4(
     eos_ids: set[int] | None = None,
     drafter: Qwen4DrafterMLX | None = None,
     draft_steps: int = 3,
+    prefill_chunk: int = 512,
+    prompt_cache: Qwen4PromptCache | None = None,
     stats_out: dict[str, Any] | None = None,
 ) -> Iterator[list[int]]:
     eos = eos_ids or {model.config.eos_token_id}
-    max_seq = max(2048, len(prompt_ids) + max_tokens + 64)
-    cache = model.make_cache(max_seq=max_seq)
-
     t0 = time.perf_counter()
-    inp_np = np.array([prompt_ids], dtype=np.int64)
-    inp = mx.array(inp_np, dtype=mx.int32)
-    logits, h_last = model(inp, cache=cache, return_hidden=True, ids_np=inp_np)
-    mx.eval(logits, h_last)
+    n = len(prompt_ids)
+    max_seq = min(n + max_tokens + 64, max(2048, n + 1024))
+    cache = model.make_cache(max_seq=max_seq)
+    drafter = drafter if temp <= 0.0 and draft_steps > 0 else None
+    d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+    reused = 0
+    if prompt_cache is not None and prompt_cache.max_entries > 0 and n - 1 >= max(1, prompt_cache.min_tokens):
+        key = json.dumps((str(model.packed_dir), model._prefix_identity, model.active_router_mode,
+                          model.kv_mode, drafter._prefix_identity if drafter is not None else None))
+        hit = prompt_cache.match(prompt_ids, model_key=key)
+        if hit is not None:
+            tokens, snap = hit
+            cache.restore_from_snapshot(snap["target"])
+            if d_kv is not None:
+                d_kv.restore_from_snapshot(snap["drafter"])
+            reused = len(tokens)
+        if reused < n - 1:
+            model.prefill(prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
+                          output_head=False)
+            snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
+            prompt_cache.store(prompt_ids[:-1], snap, model_key=key)
+    logits, h_cur = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk,
+                                  drafter=drafter, d_kv=d_kv)
     prompt_s = time.perf_counter() - t0
-
+    if stats_out is not None:
+        stats_out["prompt_cached_tokens"] = reused
     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
-    h_cur = h_last[:, -1:, :]
-    d_kv: Qwen4DrafterCacheMLX | None = None
-    if drafter is not None and temp <= 0.0 and draft_steps > 0:
-        d_kv = drafter.make_cache(max_seq=max_seq)
-        if len(prompt_ids) > 1:
-            p_emb = model.embed.lookup_np(np.array([prompt_ids[1:]], dtype=np.int64))
-            _ = drafter.step(p_emb, h_last[:, :-1, :], kv_cache=d_kv)
-            mx.eval(*d_kv.k, *d_kv.v)
 
     generated = 1
     yield [next_id]
@@ -1873,7 +2102,7 @@ def stream_qwen4(
     verify_calls = 0
 
     while generated < max_tokens:
-        k_d = min(draft_steps, max_tokens - generated) if (drafter is not None and temp <= 0.0 and draft_steps > 0) else 0
+        k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
         if k_d <= 0:
             step_np = np.array([[next_id]], dtype=np.int64)
             step_in = mx.array(step_np, dtype=mx.int32)
@@ -1907,7 +2136,6 @@ def stream_qwen4(
                 draft_ids.append(t_d)
 
             start_pos = cache.seen_tokens
-            prev_ple_ctx = {li: ctx.copy() for li, ctx in cache.ple_ctx.items() if ctx is not None} if cache.ple_ctx else None
             verify_ids = [next_id] + draft_ids
             v_np = np.array([verify_ids], dtype=np.int64)
             v_in = mx.array(v_np, dtype=mx.int32)
@@ -1933,7 +2161,9 @@ def stream_qwen4(
 
             n_keep = n_match + 1
             if n_keep < len(verify_ids):
-                cache.rollback_verify(n_keep, start_pos, prev_ple_ctx, verify_ids[:n_keep])
+                cache.rollback_verify(n_keep, start_pos)
+            else:
+                cache.clear_verify_history()
             h_cur = v_h[:, n_keep - 1 : n_keep, :]
 
             d_kv.seen = d_base + 1

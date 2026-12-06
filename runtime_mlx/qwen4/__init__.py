@@ -5,6 +5,7 @@ from .model import (
     Qwen4CacheMLX,
     Qwen4DrafterMLX,
     Qwen4MLXModel,
+    Qwen4PromptCache,
     load_qwen4,
     stream_qwen4,
 )
@@ -13,6 +14,7 @@ __all__ = [
     "Qwen4CacheMLX",
     "Qwen4DrafterMLX",
     "Qwen4MLXModel",
+    "Qwen4PromptCache",
     "load_qwen4",
     "stream_qwen4",
 ]
