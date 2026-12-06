@@ -638,6 +638,42 @@ if HAS_TRITON:
     # Fused QSA sparse-gather attention over BF16 / q8_0 / q4_0 KV
     # -----------------------------------------------------------------------
     @triton.jit
+    def _q4_qsa_score_groups_kernel(
+        IQ, K, POS, RANK, first_row, T, G,
+        sqb, sqt, sqh, sqd, skb, skg, skd, sp,
+        H: tl.constexpr, D: tl.constexpr, GS: tl.constexpr,
+        BLOCK_H: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_G: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        query = first_row + row
+        b = (query // T).to(tl.int64)
+        t = (query % T).to(tl.int64)
+        g0 = tl.program_id(1) * BLOCK_G
+        g = g0 + tl.arange(0, BLOCK_G)
+        completed = (tl.load(POS + t * sp).to(tl.int64) + 1) // GS
+        if g0 < completed:
+            h = tl.arange(0, BLOCK_H)
+            d = tl.arange(0, BLOCK_D)
+            q_ptr = IQ + b * sqb + t * sqt
+            q = tl.load(q_ptr + h[:, None] * sqh + d[None, :] * sqd,
+                        (h[:, None] < H) & (d[None, :] < D), other=0.)
+            k_ptr = K + b * skb + g.to(tl.int64) * skg
+            k = tl.load(k_ptr[:, None] + d[None, :] * skd,
+                        ((g < G) & (g < completed))[:, None] & (d[None, :] < D), other=0.)
+            if q.dtype != k.dtype:
+                q = q.to(tl.float32)
+                k = k.to(tl.float32)
+            dots = tl.dot(q, tl.trans(k), input_precision="ieee", out_dtype=tl.float32)
+            score = tl.sum(tl.maximum(dots, 0.), axis=0)
+            bits = tl.where(g < completed, score.to(tl.int32, bitcast=True), -1)
+        else:
+            bits = tl.full((BLOCK_G,), -1, tl.int32)
+        # The signed high word orders every nonnegative FP32 score above padding.
+        # The low word makes earlier IDs win ties, including ties among padding IDs.
+        rank = (bits.to(tl.int64) << 32) | (G - 1 - g).to(tl.uint32).to(tl.int64)
+        tl.store(RANK + row * G + g, rank, mask=g < G)
+
+    @triton.jit
     def _q4_kv_tile_f32(
         buf_ptr, sc_ptr,
         tok64, d_offs, m2,
@@ -670,49 +706,19 @@ if HAS_TRITON:
             x = raw * sc
         return x
 
-    @triton.jit(do_not_specialize=["ring_min_pos"])
-    def _q4_qsa_attn_kernel(
-        q_ptr,      # [B, H, T, D] any float dtype, arbitrary strides
-        k_ptr,      # [B, H_KV, CAP, D_store] bf16 / int8 / uint8 (or any float when KV_MODE == 0), arbitrary strides
-        v_ptr,
-        ks_ptr,     # [B, H_KV, CAP, D // 32] float scales (unused when KV_MODE == 0)
-        vs_ptr,
-        k_ring, v_ring, ks_ring, vs_ring,
-        topg_ptr,   # [B, T, G] int32 / int64 group IDs, arbitrary strides (unused when DENSE)
-        pos_ptr,    # [T] int32 / int64 query positions
-        tail_ptr,   # [B, T] int32 / int64 first token of each query's tail group (only when HAS_TAIL)
-        valid_ptr,  # [B, T, G] uint8 validity of each group ID (only when HAS_VALID)
-        out_ptr,    # [B, H, T, D] contiguous
-        scale,
-        G, CAP, T, ring_min_pos,
-        sqb, sqh, sqt, sqd,
-        skb, skh, skn, skd,
-        svb, svh, svn, svd,
-        sksb, sksh, sksn, sksd,
-        svsb, svsh, svsn, svsd,
-        sgb, sgt, sgg,
-        H: tl.constexpr,
-        H_KV: tl.constexpr,
-        N_REP: tl.constexpr,
-        R_PAD: tl.constexpr,
-        D: tl.constexpr,
-        D_PAD: tl.constexpr,
-        GS: tl.constexpr,
-        KV_MODE: tl.constexpr,
-        KV_SPLIT: tl.constexpr,
-        Q_SPLIT: tl.constexpr,
-        DENSE: tl.constexpr,
-        HAS_RING: tl.constexpr,
-        RING_CAP: tl.constexpr,
-        RING_MARGIN: tl.constexpr,
-        DYNAMIC_RING: tl.constexpr,
-        HAS_TAIL: tl.constexpr,
-        HAS_VALID: tl.constexpr,
-        OUT_KIND: tl.constexpr,
-        BLOCK_N: tl.constexpr,
+    @triton.jit
+    def _q4_qsa_attn_tiles(
+        inputs, strides, scale, G, CAP, T, ring_min_pos, pid, t, split,
+        H_KV: tl.constexpr, N_REP: tl.constexpr, R_PAD: tl.constexpr, D: tl.constexpr, D_PAD: tl.constexpr,
+        KV_MODE: tl.constexpr, KV_SPLIT: tl.constexpr, Q_SPLIT: tl.constexpr,
+        GS: tl.constexpr, DENSE: tl.constexpr, HAS_TAIL: tl.constexpr, HAS_VALID: tl.constexpr,
+        HAS_RING: tl.constexpr, RING_CAP: tl.constexpr, RING_MARGIN: tl.constexpr, DYNAMIC_RING: tl.constexpr,
+        NUM_SPLITS: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        t = tl.program_id(1)
+        (q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, k_ring, v_ring, ks_ring, vs_ring,
+         topg_ptr, pos_ptr, tail_ptr, valid_ptr) = inputs
+        ((sqb, sqh, sqt, sqd), (skb, skh, skn, skd), (svb, svh, svn, svd),
+         (sksb, sksh, sksn, sksd), (svsb, svsh, svsn, svsd), (sgb, sgt, sgg)) = strides
         b = pid // H_KV
         hk = pid - b * H_KV
         b64 = b.to(tl.int64)
@@ -736,7 +742,7 @@ if HAS_TRITON:
             n_end = pos + 1
         else:
             # Token slots: G selected groups of GS tokens, then one extra group holding the incomplete tail.
-            n_end = (G + 1) * GS
+            n_end = G * GS + n_tail
 
         r_offs = tl.arange(0, R_PAD)
         d_offs = tl.arange(0, D_PAD)
@@ -765,7 +771,7 @@ if HAS_TRITON:
         l_i = tl.zeros([R_PAD], dtype=tl.float32)
         acc = tl.zeros([R_PAD, D_PAD], dtype=tl.float32)
 
-        for n0 in range(0, n_end, BLOCK_N):
+        for n0 in range(split * BLOCK_N, n_end, NUM_SPLITS * BLOCK_N):
             n = n0 + n_offs
             if DENSE:
                 tok = n
@@ -827,16 +833,76 @@ if HAS_TRITON:
             acc += tl.dot(p_hi, v_hi)
             acc += tl.dot(p_lo, v_hi)
 
-        # A query with nothing to attend to yields zeros, not 0 / 0.
-        o = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
-        o_off = ((b64 * H + hk64 * N_REP + r_offs)[:, None] * T + t64) * D + d_offs[None, :]
-        if OUT_KIND == 0:
-            tl.store(out_ptr + o_off, o.to(tl.bfloat16), mask=qm)
-        else:
-            if OUT_KIND == 1:
-                tl.store(out_ptr + o_off, o, mask=qm)
-            else:
-                tl.store(out_ptr + o_off, o.to(tl.float16), mask=qm)
+        return m_i, l_i, acc
+
+    @triton.jit
+    def _q4_qsa_store(out_ptr, values, pid, t, T, HEADS: tl.constexpr):
+        N_REP: tl.constexpr = HEADS[1]
+        D: tl.constexpr = HEADS[3]
+        r = tl.arange(0, HEADS[2])
+        d = tl.arange(0, HEADS[4])
+        qh = pid.to(tl.int64) * N_REP + r
+        offsets = (qh * T + t)[:, None] * D + d[None, :]
+        tl.store(out_ptr + offsets, values.to(out_ptr.dtype.element_ty), mask=(r < N_REP)[:, None] & (d < D)[None, :])
+
+    @triton.jit(do_not_specialize=["ring_min_pos"])
+    def _q4_qsa_attn_kernel(
+        inputs, strides, scale, G, CAP, T, ring_min_pos, out_ptr,
+        HEADS: tl.constexpr, PRECISION: tl.constexpr, SELECTION: tl.constexpr, RING: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        pid, t = tl.program_id(0), tl.program_id(1)
+        _, l_i, acc = _q4_qsa_attn_tiles(inputs, strides, scale, G, CAP, T, ring_min_pos, pid, t, 0,
+                                         *HEADS, *PRECISION, *SELECTION, *RING, 1, BLOCK_N)
+        out = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
+        _q4_qsa_store(out_ptr, out, pid, t, T, HEADS)
+
+    @triton.jit(do_not_specialize=["ring_min_pos"])
+    def _q4_qsa_attn_split_kernel(
+        inputs, strides, scale, G, CAP, T, ring_min_pos, m_part, l_part, acc_part, first_head,
+        HEADS: tl.constexpr, PRECISION: tl.constexpr, SELECTION: tl.constexpr, RING: tl.constexpr,
+        NUM_SPLITS: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        head, t, s = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+        m_i, l_i, acc = _q4_qsa_attn_tiles(inputs, strides, scale, G, CAP, T, ring_min_pos, first_head + head, t, s,
+                                           *HEADS, *PRECISION, *SELECTION, *RING, NUM_SPLITS, BLOCK_N)
+        R_PAD: tl.constexpr = HEADS[2]
+        D_PAD: tl.constexpr = HEADS[4]
+        row = ((head * T + t) * NUM_SPLITS + s) * R_PAD + tl.arange(0, R_PAD)
+        tl.store(m_part + row, m_i)
+        tl.store(l_part + row, l_i)
+        tl.store(acc_part + row[:, None] * D_PAD + tl.arange(0, D_PAD)[None, :], acc)
+
+    @triton.jit
+    def _q4_qsa_attn_reduce_kernel(
+        m_part, l_part, acc_part, out_ptr, T, first_head, HEADS: tl.constexpr, NUM_SPLITS: tl.constexpr,
+    ):
+        head, t = tl.program_id(0), tl.program_id(1)
+        N_REP: tl.constexpr = HEADS[1]
+        R_PAD: tl.constexpr = HEADS[2]
+        D: tl.constexpr = HEADS[3]
+        D_PAD: tl.constexpr = HEADS[4]
+        r = tl.arange(0, R_PAD)
+        d = tl.arange(0, D_PAD)
+        base = (head * T + t) * NUM_SPLITS * R_PAD
+        s = tl.arange(0, triton.next_power_of_2(NUM_SPLITS))
+        rows = base + s[:, None] * R_PAD + r[None, :]
+        ms = tl.load(m_part + rows, mask=s[:, None] < NUM_SPLITS, other=-1.0e30)
+        ls = tl.load(l_part + rows, mask=s[:, None] < NUM_SPLITS, other=0.0)
+        gm = tl.max(tl.where(ls > 0.0, ms, -1.0e30), axis=0)
+
+        gl = tl.full((R_PAD,), 0, tl.float32)
+        result = tl.full((R_PAD, D_PAD), 0, tl.float32)
+        for i in range(NUM_SPLITS):
+            row = base + i * R_PAD + r
+            m = tl.load(m_part + row)
+            l = tl.load(l_part + row)
+            w = tl.where(l > 0.0, tl.exp(m - gm), 0.0)
+            part = tl.load(acc_part + row[:, None] * D_PAD + d[None, :],
+                           mask=(r < N_REP)[:, None] & (d < D)[None, :], other=0.0)
+            gl += l * w
+            result += part * w[:, None]
+        inv_l = tl.where(gl > 0.0, 1.0 / gl, 0.0)
+        _q4_qsa_store(out_ptr, result * inv_l[:, None], first_head + head, t, T, HEADS)
 
 
 def fused_qwen4_deltanet_decode_bt1(
@@ -1197,7 +1263,9 @@ def fused_qwen4_deltanet_prefill(
 
 
 _QSA_BLOCK_N = 32  # tokens per tile: a [32, 256] BF16 operand is 16 KB of shared memory
-_QSA_OUT_KIND = {torch.bfloat16: 0, torch.float32: 1, torch.float16: 2}
+_QSA_SPLIT_BLOCK_N = 64  # 32 independent tiles cover all 2,048 selected tokens
+_QSA_WORKSPACE_BYTES = 16 << 20
+_QSA_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _QSA_KV_DTYPE = {1: torch.int8, 2: torch.uint8}
 
 
@@ -1291,8 +1359,56 @@ def write_kv_q8_uva(k_new, v_new, pos_t, k_host, v_host, ks_host, vs_host,
             )
 
 
+def qsa_score_groups_fwd(iq, compressed, pos_t, budget, gs):
+    """Return int32 group IDs in descending score order, with earlier IDs first on ties."""
+    if not HAS_TRITON:
+        raise RuntimeError("Triton is unavailable")
+    if not iq.is_cuda or compressed.device != iq.device or pos_t.device != iq.device:
+        raise ValueError("indexer queries, compressed keys and positions must share a CUDA device")
+    if iq.ndim != 4 or compressed.ndim != 3:
+        raise ValueError("expected [B,T,H,D] indexer queries and [B,G,D] compressed keys")
+    batch, length, heads, dim = iq.shape
+    if compressed.shape[0] != batch or compressed.shape[2] != dim:
+        raise ValueError("indexer queries and compressed keys must match in batch and head dimension")
+    if pos_t.shape != (length,) or pos_t.dtype not in (torch.int32, torch.int64):
+        raise ValueError("pos_t must contain one integer position per token")
+    if iq.dtype not in _QSA_FLOAT_DTYPES or compressed.dtype not in _QSA_FLOAT_DTYPES:
+        raise ValueError("indexer queries and compressed keys must be BF16, FP16 or FP32")
+    if gs <= 0 or budget < 0:
+        raise ValueError("group size must be positive and budget nonnegative")
+    groups = compressed.shape[1]
+    keep = min(budget // gs, groups)
+    out = torch.empty((batch, length, keep), dtype=torch.int32, device=iq.device)
+    if not out.numel():
+        return out
+
+    # Tile flattened (batch, token) rows so even a large decode batch fits. Reserve
+    # half the 16 MiB budget for topk's internal workspace and allocator rounding.
+    rows = batch * length
+    row_bytes = 8 * groups + 16 * keep  # int64 ranks, topk values and indices
+    strip = min(rows, max(1, (_QSA_WORKSPACE_BYTES // 2) // row_bytes))
+    ranks = torch.empty((strip, groups), device=iq.device, dtype=torch.int64)
+    out_rows = out.view(rows, keep)
+    with torch.cuda.device(iq.device):
+        for start in range(0, rows, strip):
+            n = min(strip, rows - start)
+            _q4_qsa_score_groups_kernel[(n, triton.cdiv(groups, 128))](
+                iq, compressed, pos_t, ranks, start, length, groups,
+                *iq.stride(), *compressed.stride(), pos_t.stride(0),
+                H=heads, D=dim, GS=gs, BLOCK_H=max(16, triton.next_power_of_2(heads)),
+                BLOCK_D=max(16, triton.next_power_of_2(dim)), BLOCK_G=128,
+            )
+            # Indices already are the group IDs. Cast directly into the final output.
+            out_rows[start:start + n].copy_(ranks[:n].topk(keep, sorted=True).indices)
+    return out
+
+
 def _as_index(x: torch.Tensor) -> torch.Tensor:
     return x if x.dtype in (torch.int32, torch.int64) else x.to(torch.int32)
+
+
+def _qsa_split_decode(length, capacity, *, dense):
+    return length <= 4 and (not dense or capacity > _QSA_BLOCK_N)
 
 
 def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,
@@ -1335,7 +1451,7 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
     else:
         raise ValueError(f"kv_mode_id must be 0 (bf16), 1 (q8_0) or 2 (q4_0), got {kv_mode_id!r}")
     out_dtype = q.dtype if out_dtype is None else out_dtype
-    if out_dtype not in _QSA_OUT_KIND or not q.dtype.is_floating_point:
+    if out_dtype not in _QSA_FLOAT_DTYPES or not q.dtype.is_floating_point:
         raise ValueError(f"unsupported attention dtypes q={q.dtype} out={out_dtype}")
 
     pos = _as_index(pos_t.reshape(-1)).contiguous()
@@ -1359,19 +1475,44 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
     if B == 0 or T == 0:
         return out
     n_rep = H // h_kv
+    r_pad, d_pad = max(16, triton.next_power_of_2(n_rep)), max(16, triton.next_power_of_2(D))
+    batch_heads = B * h_kv
+    splits = 1
+    if _qsa_split_decode(T, cap, dense=dense):
+        splits = int(os.environ.get("LAMQ_QWEN4_ATTN_SPLITS", 32 if has_ring else 16))
+        if splits < 1:
+            raise ValueError("LAMQ_QWEN4_ATTN_SPLITS must be a positive integer")
+        bytes_per_split = T * r_pad * (d_pad + 2) * 4
+        splits = min(splits, max(1, (_QSA_WORKSPACE_BYTES - 1) // bytes_per_split))
+
+    inputs = (q, k_buf, v_buf, k_scale, v_scale, k_ring, v_ring, ks_ring, vs_ring, groups, pos, tail, valid)
+    strides = (q.stride(), k_buf.stride(), v_buf.stride(), k_scale.stride(), v_scale.stride(), g_strides)
+    args = (inputs, strides, float(scale), G, cap, T, ring_min_pos)
+    heads = (h_kv, n_rep, r_pad, D, d_pad)
+    meta = dict(HEADS=heads, PRECISION=(mode, kv_split, q.dtype != torch.bfloat16),
+                SELECTION=(int(gs), dense, tail_base is not None, valid_groups is not None),
+                RING=(has_ring, ring_cap, HOST_Q8_RING_MARGIN, has_ring and ring_min_pos is None), num_warps=4)
     with torch.cuda.device(q.device):
-        _q4_qsa_attn_kernel[(B * h_kv, T)](
-            q, k_buf, v_buf, k_scale, v_scale, k_ring, v_ring, ks_ring, vs_ring, groups, pos, tail, valid, out,
-            float(scale), G, cap, T, ring_min_pos,
-            *q.stride(), *k_buf.stride(), *v_buf.stride(), *k_scale.stride(), *v_scale.stride(), *g_strides,
-            H=H, H_KV=h_kv, N_REP=n_rep, R_PAD=max(16, triton.next_power_of_2(n_rep)),
-            D=D, D_PAD=max(16, triton.next_power_of_2(D)), GS=int(gs), KV_MODE=mode,
-            KV_SPLIT=kv_split, Q_SPLIT=(q.dtype != torch.bfloat16), DENSE=bool(dense),
-            HAS_TAIL=(tail_base is not None), HAS_VALID=(valid_groups is not None),
-            HAS_RING=has_ring, RING_CAP=ring_cap, RING_MARGIN=HOST_Q8_RING_MARGIN,
-            DYNAMIC_RING=(has_ring and ring_min_pos is None),
-            OUT_KIND=_QSA_OUT_KIND[out_dtype], BLOCK_N=_QSA_BLOCK_N, num_warps=4,
-        )
+        if splits == 1:
+            _q4_qsa_attn_kernel[(batch_heads, T)](*args, out, BLOCK_N=_QSA_BLOCK_N, **meta)
+            return out
+
+        # The graph pool reuses these same-stream allocations between layers. Large batches
+        # reuse one head strip as well, keeping the partials below the same workspace limit.
+        head_count = min(batch_heads, (_QSA_WORKSPACE_BYTES - 1) // (splits * bytes_per_split))
+        shape = (head_count, T, splits, r_pad)
+        m_part = torch.empty(shape, device=q.device, dtype=torch.float32)
+        l_part = torch.empty_like(m_part)
+        acc_part = torch.empty((*shape, d_pad), device=q.device, dtype=torch.float32)
+        for first in range(0, batch_heads, head_count):
+            count = min(head_count, batch_heads - first)
+            _q4_qsa_attn_split_kernel[(count, T, splits)](
+                *args, m_part, l_part, acc_part, first, NUM_SPLITS=splits, BLOCK_N=_QSA_SPLIT_BLOCK_N,
+                num_stages=1, **meta,
+            )
+            _q4_qsa_attn_reduce_kernel[(count, T)](
+                m_part, l_part, acc_part, out, T, first, HEADS=heads, NUM_SPLITS=splits, num_warps=4,
+            )
     return out
 
 
@@ -1408,8 +1549,9 @@ def qsa_sparse_attn_fwd(
     A q8 host cache can serve recent rows from four contiguous CUDA ring buffers. Pass the oldest resident
     position in `ring_min_pos` for prefill. Graph replay derives it from the last device position.
 
-    One program serves all `H // H_kv` query heads of a `(batch, kv head, query)` triple, so every K/V tile is
-    loaded and dequantized once. Sums are FP32; the result is rounded to `out_dtype` (default: `q.dtype`).
+    All `H // H_kv` query heads share each K/V tile. At one to four queries, independent programs
+    attend disjoint tiles and merge their FP32 sums in split order. Set `LAMQ_QWEN4_ATTN_SPLITS=1`
+    to use the single-stage path. The result is rounded to `out_dtype` (default: `q.dtype`).
     No host synchronization happens here, so the call can be captured in a CUDA graph and replayed after
     `pos_t`, `top_g`, `q` and the cache change in place.
     """

@@ -567,6 +567,35 @@ def _make_mini_qwen4_fixture(
     return whole_dir, split_dir, drafter_dir
 
 
+class Qwen4GroupRankingTest(unittest.TestCase):
+    def test_one_ulp_ties_and_incomplete_prefix(self):
+        from runtime_cuda.qwen4.attention import select_qsa_groups
+
+        # Scores after summing the two rectified head scores: 0, 1, 1, 1+ulp, 0, 1.
+        # Both factors of the extra FP32 ULP are normal values even in FP16.
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                iq = torch.tensor([[1, 0], [0, 2**-11]], dtype=dtype).expand(1, 4, -1, -1)
+                keys = torch.tensor([[0, -2], [-1, 2048], [1, -1], [1, 2**-12], [0, 0], [1, 0]],
+                                    dtype=dtype).unsqueeze(0)
+                pos = torch.tensor([0, 7, 15, 23])
+                got = select_qsa_groups(iq, keys, pos, 16, 4)
+                expected = torch.tensor([[[0, 1, 2, 3], [1, 0, 2, 3], [3, 1, 2, 0], [3, 1, 2, 5]]],
+                                        dtype=torch.int32)
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    def test_empty_and_full_selection_width(self):
+        from runtime_cuda.qwen4.attention import select_qsa_groups
+
+        for groups, budget, keep in ((0, 16, 0), (6, 3, 0), (6, 40, 6)):
+            with self.subTest(groups=groups, budget=budget):
+                iq = torch.zeros(2, 3, 2, 5)
+                keys = torch.ones(2, groups, 5)
+                got = select_qsa_groups(iq, keys, torch.tensor([0, 7, 23]), budget, 4)
+                expected = torch.arange(keep, dtype=torch.int32).expand(2, 3, -1)
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
 class Qwen4RuntimeParityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

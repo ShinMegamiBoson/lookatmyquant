@@ -39,6 +39,9 @@ def select_qsa_groups(iq, compressed, pos_t, budget, gs):
     Ties select the earlier group, independent of the chunk length or unused graph capacity.
     Ineligible padding IDs are always outside the query's completed prefix.
     """
+    if (iq.is_cuda and triton_kernels.HAS_TRITON and iq.dtype in triton_kernels._QSA_FLOAT_DTYPES
+            and compressed.dtype in triton_kernels._QSA_FLOAT_DTYPES):
+        return triton_kernels.qsa_score_groups_fwd(iq, compressed, pos_t, budget, gs)
     batch, length, heads, dim = iq.shape
     groups = compressed.shape[1]
     keep = min(budget // gs, groups)
@@ -126,7 +129,8 @@ def _dense_attention(q, k, v, ks, vs, pos, gs, mode_id, *, dynamic=False, **ring
     batch, heads, length, dim = q.shape
     scale = dim ** -0.5
     key_count = k.shape[2]
-    if mode_id and q.is_cuda and triton_kernels.HAS_TRITON:
+    split_decode = q.dtype in triton_kernels._QSA_FLOAT_DTYPES and triton_kernels._qsa_split_decode(length, key_count, dense=True)
+    if q.is_cuda and triton_kernels.HAS_TRITON and (mode_id or split_decode):
         return triton_kernels.qwen4_dense_quant_attn_fwd(q, k, v, ks, vs, pos, scale, mode_id, **ring)
     output_dtype = q.dtype
     if mode_id:

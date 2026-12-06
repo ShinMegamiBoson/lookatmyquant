@@ -10,6 +10,8 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +19,7 @@ from unittest.mock import patch
 import torch
 
 from runtime_cuda.qwen4 import triton_kernels as tk
+from runtime_cuda.qwen4.attention import attend, select_qsa_groups
 
 DEV = "cuda"
 GPU = torch.cuda.is_available() and tk.HAS_TRITON
@@ -25,6 +28,7 @@ MODES = {"bf16": 0, "q8_0": 1, "q4_0": 2}
 FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "test_qwen4_runtime.py"
 STAGED_ENV = "LAMQ_QWEN4_HOST_KV_STAGED"
 RING_CAP = 4096
+SPLITS_ENV = "LAMQ_QWEN4_ATTN_SPLITS"
 
 
 def quantize(x: torch.Tensor, mode_id: int):
@@ -134,6 +138,62 @@ def uva_buffers(device_buffers):
     return host, ring
 
 
+def sparse_and_dense(c, buffers, **kwargs):
+    return (
+        tk.qsa_sparse_attn_fwd(c.q, *buffers, c.top_g, c.pos, c.scale, c.gs, c.mode_id, out_dtype=torch.float32, **kwargs),
+        tk.qwen4_dense_quant_attn_fwd(c.q, *buffers, c.pos, c.scale, c.mode_id, out_dtype=torch.float32, **kwargs),
+    )
+
+
+@contextmanager
+def observe_triton_grids():
+    jit = type(tk._q4_qsa_attn_kernel)
+    launch = jit.__getitem__
+    grids = []
+
+    def record_grid(kernel, grid):
+        grids.append(grid)
+        return launch(kernel, grid)
+
+    with patch.object(jit, "__getitem__", record_grid):
+        yield grids
+
+
+def capture_attention_splits(test, c, buffers, **ring_args):
+    captures = {}
+    for override in (1, None, 16, 32):
+        with patch.dict(os.environ):
+            if override is None:
+                os.environ.pop(SPLITS_ENV, None)
+            else:
+                os.environ[SPLITS_ENV] = str(override)
+            sparse_and_dense(c, buffers, **ring_args)  # compile before capture
+            graph = torch.cuda.CUDAGraph()
+            with observe_triton_grids() as grids, torch.cuda.graph(graph):
+                outputs = sparse_and_dense(c, buffers, **ring_args)
+            # Observe the real launches. A no-op override would otherwise pass every parity comparison.
+            splits = override or (32 if ring_args else 16)
+            bh, length = buffers[0].shape[0] * buffers[0].shape[1], c.pos.numel()
+            expected = [(bh, length, splits), (bh, length)] if splits > 1 else [(bh, length)]
+            test.assertEqual(grids, expected * 2, f"split override {override}")
+            captures[override] = graph, outputs
+    return captures
+
+
+def check_attention_replays(c, captures, clean_kv):
+    q, groups, pos = (x.cpu() for x in (c.q, c.top_g, c.pos))
+    expected = [oracle(q, *clean_kv, groups, pos, c.scale, c.gs, dense=dense) for dense in (False, True)]
+    for graph, _ in captures.values():
+        graph.replay()
+    single = [o.cpu().double() for o in captures[1][1]]
+    for override, (_, outputs) in captures.items():
+        actual = [o.cpu().double() for o in outputs]
+        for kind, got, ref, baseline in zip(("sparse", "dense"), actual, expected, single):
+            label = f"{kind}, splits={override}, positions={pos.tolist()}"
+            torch.testing.assert_close(got, ref, rtol=0, atol=1e-4, msg=label)
+            torch.testing.assert_close(got, baseline, rtol=0, atol=1e-4, msg=label)
+
+
 def delta_rule_loop(q, k, v, beta, decay, S):
     """The Python reference recurrence from `Qwen4DecoderLayer._run_gdn`; returns outputs and the final state."""
     rep = v.shape[2] // q.shape[2]
@@ -174,6 +234,117 @@ class KvCodecTests(unittest.TestCase):
             limit = 127 if mode_id == 1 else 7
             error = (dequantize(got_q, got_s, mode_id) - x).abs().amax(dim=-1)
             self.assertTrue(bool((error <= x.abs().amax(dim=-1) / limit).all()), mode)
+
+
+def peak_allocation(run):
+    """Measure live PyTorch CUDA allocations above the warmed input baseline, including the output."""
+    run()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    output = run()
+    torch.cuda.synchronize()
+    return output, torch.cuda.max_memory_allocated() - baseline
+
+
+@NEEDS_GPU
+class QsaGroupScoringTests(unittest.TestCase):
+    def test_strided_fractional_queries_and_keys(self):
+        gen = torch.Generator().manual_seed(280)
+        for qdtype, kdtype in ((torch.bfloat16, torch.bfloat16), (torch.float32, torch.float32),
+                               (torch.float16, torch.bfloat16)):
+            with self.subTest(qdtype=qdtype, kdtype=kdtype):
+                iq = torch.randn(2, 8, 3, 256, generator=gen).to(DEV, qdtype).transpose(1, 2)[..., ::2]
+                keys = torch.randn(2, 523, 256, generator=gen).to(DEV, kdtype)[..., 1::2]
+                pos = torch.tensor([11, 0, 400, 0, 2087, 0], device=DEV)[::2]
+                expected = select_qsa_groups(iq.cpu(), keys.cpu(), pos.cpu(), 128, 4)
+                got = select_qsa_groups(iq, keys, pos, 128, 4)
+                torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=0)
+
+    def test_ranked_ids_on_graph_replay(self):
+        gen = torch.Generator().manual_seed(915)
+        gs, budget = 4, 2048
+        for length, groups in ((1, 65536), (4, 739)):
+            for dtype in (torch.bfloat16, torch.float32):
+                with self.subTest(length=length, groups=groups, dtype=dtype):
+                    # Integer dot products are exact. Both batches have ties, distinct keys and padded head dimensions.
+                    query = torch.randint(-2, 3, (2, length, 3, 19), generator=gen).to(dtype)
+                    query[..., 0] = 1
+                    keys = torch.randint(-2, 3, (2, groups, 19), generator=gen).to(dtype)
+                    keys[:, -1].zero_()
+                    pos = torch.arange(groups * gs - length, groups * gs, dtype=torch.int32)
+                    iq, compressed, pos_t = (x.to(DEV) for x in (query, keys, pos))
+
+                    def expected():
+                        # Independent stable sort on CPU. One query at a time avoids a [B,T,H,G] table.
+                        rows = []
+                        for t, p in enumerate(pos.tolist()):
+                            dots = query[:, t].float() @ keys.float().transpose(1, 2)
+                            scores = dots.clamp_min(0).sum(1)
+                            scores[:, (p + 1) // gs:] = -torch.inf
+                            rows.append(scores.argsort(dim=-1, descending=True, stable=True)[:, :budget // gs])
+                        return torch.stack(rows, 1).int()
+
+                    args = (iq, compressed, pos_t, budget, gs)
+                    torch.testing.assert_close(tk.qsa_score_groups_fwd(*args).cpu(), expected(), rtol=0, atol=0)
+                    with patch.object(tk, "qsa_score_groups_fwd", wraps=tk.qsa_score_groups_fwd) as fused:
+                        select_qsa_groups(*args)
+                        fused.assert_called_once_with(*args)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        out = select_qsa_groups(*args)
+
+                    # Change only keys, then only positions. Either captured pointer going stale changes the ranking.
+                    for mutation in ("initial", "keys", "positions"):
+                        if mutation == "keys":
+                            keys[:, -1, 0] = 1024
+                            compressed[:, -1].copy_(keys[:, -1])
+                        if mutation == "positions":
+                            pos.copy_(torch.arange(length) * gs)
+                            pos_t.copy_(pos)
+                        graph.replay()
+                        torch.testing.assert_close(out.cpu(), expected(), rtol=0, atol=0, msg=mutation)
+
+    def test_one_ulp_at_topk_boundary_and_empty_results(self):
+        gs, groups = 4, 1027
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            with self.subTest(dtype=dtype):
+                iq = torch.zeros(1, 1, 2, 17, dtype=dtype, device=DEV)
+                keys = torch.zeros(1, groups, 17, dtype=dtype, device=DEV)
+                iq[..., 0, 0] = 1
+                iq[..., 1, 1] = 2**-11
+                keys[..., 0] = 1
+                keys[:, -2:, 1] = 2**-12  # both late IDs outrank the earlier tied IDs by one FP32 ULP
+                if dtype == torch.float32:
+                    keys[:, -1, 0] = 1 + 2**-23  # one extra ULP in the dot-product operand itself
+                pos = torch.tensor([groups * gs - 1], dtype=torch.int64, device=DEV)
+                leading = [groups - 1, groups - 2] if dtype == torch.float32 else [groups - 2, groups - 1]
+                want = torch.tensor([[leading + [0, 1]]], dtype=torch.int32)
+                for select in (tk.qsa_score_groups_fwd, select_qsa_groups):
+                    torch.testing.assert_close(select(iq, keys, pos, 4 * gs, gs).cpu(), want, rtol=0, atol=0)
+                    for table, budget in ((keys[:, :0], gs), (keys, gs - 1)):
+                        out = select(iq, table, pos, budget, gs)
+                        self.assertEqual(out.shape, (1, 1, 0))
+                        self.assertEqual(out.dtype, torch.int32)
+                        self.assertEqual(out.device, iq.device)
+
+    def test_512_token_prefill_rankings_and_peak_workspace(self):
+        length, groups, gs, keep = 512, 32768, 4, 512
+        iq = torch.zeros(1, length, 8, 128, dtype=torch.bfloat16, device=DEV)
+        keys = torch.zeros(1, groups, 128, dtype=iq.dtype, device=DEV)
+        gids = torch.arange(groups, device=DEV)
+        # Encode each ID exactly as two BF16 digits. Even queries score group g as g, odd queries score all zero.
+        keys[0, :, 0], keys[0, :, 1] = gids // 256, gids % 256
+        iq[0, ::2, 0, :2] = torch.tensor([256, 1], device=DEV)
+        iq[0, 1::2, 0, :2] = -iq[0, ::2, 0, :2]
+        pos = torch.arange(gs * groups - length, gs * groups, dtype=torch.int32)
+        args = (iq, keys, pos.to(DEV), keep * gs, gs)
+        out, peak = peak_allocation(lambda: select_qsa_groups(*args))
+        self.assertLess(peak, 16 << 20, f"prefill group selection allocated {peak} bytes")
+        offsets = torch.arange(keep, dtype=torch.int32)
+        expected = torch.where(torch.arange(length)[:, None] % 2 == 0,
+                               (pos[:, None] + 1) // gs - 1 - offsets, offsets)
+        torch.testing.assert_close(out.cpu(), expected[None], rtol=0, atol=0)
 
 
 @NEEDS_GPU
@@ -226,6 +397,14 @@ class QsaSparseAttnTests(unittest.TestCase):
         out = run_sparse(c)
         self.assertEqual(float(out.float().abs().max()), 0.0)
 
+    def test_empty_group_list_uses_only_the_incomplete_tail(self):
+        c = make_case(13, "bf16", H=4, D=64, T=4, kv_len=7, budget=0)
+        self.assertEqual(c.top_g.shape[-1], 0)
+        ref = oracle(c.q.cpu(), c.k_ref.cpu(), c.v_ref.cpu(), c.top_g.cpu(), c.pos.cpu(), c.scale, c.gs)
+        out = run_sparse(c, out_dtype=torch.float32).cpu().double()
+        torch.testing.assert_close(out, ref, rtol=0, atol=1e-4)
+        self.assertEqual(out[:, :, 0].count_nonzero().item(), 0)
+
     def test_strided_and_expanded_inputs(self):
         for mode in MODES:
             with self.subTest(mode=mode):
@@ -272,20 +451,24 @@ class QsaSparseAttnTests(unittest.TestCase):
         self.assert_close(c, oracle(c.q, c.k_ref, c.v_ref, c.top_g, c.pos, c.scale, c.gs))
 
     def test_float32_queries_and_cache(self):
-        c = make_case(41, "bf16", H=4, D=64, T=9, kv_len=131, budget=48)
-        gen = torch.Generator().manual_seed(41)
-        c.q = torch.randn(tuple(c.q.shape), generator=gen).to(DEV) * 2.0
-        c.k, c.v = torch.randn(tuple(c.k.shape), generator=gen).to(DEV), torch.randn(tuple(c.v.shape), generator=gen).to(DEV) * 0.08
-        ref = oracle(c.q, c.k[:, :, :c.n], c.v[:, :, :c.n], c.top_g, c.pos, c.scale, c.gs)
-        out = run_sparse(c)
-        self.assertEqual(out.dtype, torch.float32)
-        self.assertLess((out.double() - ref).abs().max().item(), 1e-4)
+        for length, dim in ((4, 48), (9, 64)):
+            with self.subTest(length=length, dim=dim):
+                c = make_case(41, "bf16", H=4, D=dim, T=length, kv_len=131, budget=48)
+                gen = torch.Generator().manual_seed(41)
+                c.q = torch.randn(c.q.shape, generator=gen).to(DEV) * 2.0
+                c.k = torch.randn(c.k.shape, generator=gen).to(DEV)
+                c.v = torch.randn(c.v.shape, generator=gen).to(DEV) * 0.08
+                ref = oracle(c.q, c.k[:, :, :c.n], c.v[:, :, :c.n], c.top_g, c.pos, c.scale, c.gs)
+                for dtype in (torch.float16, torch.float32):
+                    out = run_sparse(c, out_dtype=dtype)
+                    self.assertEqual(out.dtype, dtype)
+                    self.assertLess((out.double() - ref).abs().max().item(), 2e-4 if dtype == torch.float16 else 1e-4)
 
     def test_staged_groups_with_remapped_ids(self):
         """What host-KV staging does: gather only the needed groups, then address them by staged index."""
-        for mode in ("bf16", "q8_0", "q4_0"):
-            with self.subTest(mode=mode):
-                c = make_case(51, mode, H=4, D=64, T=6, kv_len=403, budget=64)
+        for mode, length in product(MODES, (4, 6)):
+            with self.subTest(mode=mode, length=length):
+                c = make_case(51, mode, H=4, D=64, T=length, kv_len=403, budget=64)
                 c.top_g[:, 2, 5] = -1
                 ref = oracle(c.q, c.k_ref, c.v_ref, c.top_g, c.pos, c.scale, c.gs)
                 direct = self.assert_close(c, ref)
@@ -341,22 +524,84 @@ class QsaSparseAttnTests(unittest.TestCase):
                             self.assertLess((out.double() - ref).abs().max().item(), 2e-3, f"first={first}")
                             self.assertTrue(torch.equal(out, run_sparse(c)), f"first={first}")
 
-    def test_cuda_graph_replay_of_dense_wrapper(self):
+    def test_dense_and_sparse_split_graphs_against_single_stage_and_cpu(self):
         for mode in MODES:
-            with self.subTest(mode=mode):
-                c = make_case(80, mode, H=4, D=64, T=4, kv_len=2048)
-                c.q = c.q.contiguous()
-                args = (c.q, c.k, c.v, c.ks, c.vs, c.pos, c.scale, c.mode_id)
-                tk.qwen4_dense_quant_attn_fwd(*args)
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    out = tk.qwen4_dense_quant_attn_fwd(*args)
-                for first in (2044, 0, 29, 1000):
-                    c.pos.copy_(torch.arange(first, first + 4, dtype=torch.int32))
-                    graph.replay()
-                    ref = oracle(c.q, c.k_ref, c.v_ref, None, c.pos, c.scale, c.gs, dense=True)
-                    self.assertLess((out.double() - ref).abs().max().item(), 2e-3, f"first={first}")
+            for length in (1, 4):
+                with self.subTest(mode=mode, length=length):
+                    c = make_case(80, mode, B=2, H=6, D=64, T=length, kv_len=2101, budget=2048)
+                    captures = capture_attention_splits(self, c, (c.k, c.v, c.ks, c.vs))
+                    clean_kv = (c.k_ref.cpu(), c.v_ref.cpu())
+                    check_attention_replays(c, captures, clean_kv)
+                    # Change only group IDs, then only positions. Position 3 has no tail and no valid group.
+                    c.top_g.fill_(-1)
+                    check_attention_replays(c, captures, clean_kv)
+                    c.pos.copy_(torch.arange(3, 3 + length, dtype=c.pos.dtype))
+                    check_attention_replays(c, captures, clean_kv)
+
+    def test_prefill_and_short_dense_decode_use_single_stage(self):
+        with patch.dict(os.environ):
+            os.environ.pop(SPLITS_ENV, None)
+            for length, capacity in ((5, 201), (1, tk._QSA_BLOCK_N)):
+                with self.subTest(length=length, capacity=capacity):
+                    c = make_case(81, "bf16", H=4, D=64, T=length, kv_len=capacity, spare=0)
+                    with observe_triton_grids() as grids:
+                        if length == 1:
+                            tk.qwen4_dense_quant_attn_fwd(c.q, c.k, c.v, c.ks, c.vs, c.pos, c.scale, c.mode_id)
+                        else:
+                            sparse_and_dense(c, (c.k, c.v, c.ks, c.vs))
+                    self.assertEqual(grids, [(2, length)] * (1 if length == 1 else 2))
+
+    def test_runtime_dense_bf16_verify_uses_split_attention(self):
+        for length in (2, 3):
+            with self.subTest(length=length), patch.dict(os.environ, {SPLITS_ENV: "16"}):
+                c = make_case(83, "bf16", H=4, D=64, T=length, kv_len=521)
+                with observe_triton_grids() as grids:
+                    out = attend(c.q, None, None, (c.k, c.v, None, None), c.pos, 1024, c.gs, 0, None,
+                                 end=c.n, dynamic=True, sparse=False)
+                self.assertEqual(grids, [(2, length, 16), (2, length)])
+                ref = oracle(c.q.cpu(), c.k_ref.cpu(), c.v_ref.cpu(), None, c.pos.cpu(), c.scale, c.gs, dense=True)
+                torch.testing.assert_close(out.cpu().double(), ref, rtol=0, atol=2e-3)
+
+    def test_ten_captured_layers_share_split_workspace(self):
+        c = make_case(82, "q4_0", H=16, h_kv=2, D=256, T=4, kv_len=4096, budget=2048)
+        c.q = c.q.contiguous()
+        kernel = tk._q4_qsa_attn_split_kernel
+        run = kernel.run
+        partial_args = [kernel.arg_names.index(name) for name in ("m_part", "l_part", "acc_part")]
+        addresses = {}
+
+        def track_workspace(*args, **kwargs):
+            for i in partial_args:
+                buf = args[i]
+                addresses[buf.data_ptr()] = buf.nbytes
+            return run(*args, **kwargs)
+
+        with patch.dict(os.environ, {SPLITS_ENV: "32"}):
+            run_sparse(c)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            baseline = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            with patch.object(kernel, "run", track_workspace), torch.cuda.graph(graph):
+                out = c.q
+                for _ in range(10):
+                    out = tk.qsa_sparse_attn_fwd(out, c.k, c.v, c.ks, c.vs, c.top_g, c.pos, c.scale, c.gs, c.mode_id)
+            graph.replay()
+            torch.cuda.synchronize()
+            peak = torch.cuda.max_memory_allocated() - baseline
+        self.assertLess(peak, 16 << 20, f"ten 32-way verify layers allocated {peak} bytes")
+        self.assertTrue(addresses)
+        self.assertLess(sum(addresses.values()), 16 << 20)
+        self.assertTrue(bool(out.isfinite().all()))
+
+    def test_split_workspace_reused_across_batch_heads(self):
+        c = make_case(84, "q4_0", B=4, H=16, h_kv=2, D=256, T=4, kv_len=275, budget=256)
+        with patch.dict(os.environ, {SPLITS_ENV: "32"}), observe_triton_grids() as grids:
+            out = run_sparse(c, out_dtype=torch.float32)
+        # One full strip and the last KV head share the same scratch buffers.
+        self.assertEqual(grids, [(7, 4, 32), (7, 4), (1, 4, 32), (1, 4)])
+        ref = oracle(c.q.cpu(), c.k_ref.cpu(), c.v_ref.cpu(), c.top_g.cpu(), c.pos.cpu(), c.scale, c.gs)
+        torch.testing.assert_close(out.cpu().double(), ref, rtol=0, atol=1e-4)
 
 
 @NEEDS_GPU
@@ -411,19 +656,11 @@ class HostQ8KernelTests(unittest.TestCase):
 
     def assert_mixed_reads(self, T):
         self.assertTrue(tk.probe_cuda_uva(torch.device(DEV)))
-        c = make_case(202, "q8_0", H=4, D=64, T=T, kv_len=6000, budget=24)
+        c = make_case(202, "q8_0", H=4, D=64, T=T, kv_len=6000, budget=2048)
         reference = (c.k, c.v, c.ks, c.vs)
         host, ring = uva_buffers(reference)
         cpu_reference = tuple(x.cpu() for x in reference)
         ring_args = dict(k_ring=ring[0], v_ring=ring[1], ks_ring=ring[2], vs_ring=ring[3], ring_cap=RING_CAP)
-
-        def attend(buffers, **kwargs):
-            return (
-                tk.qsa_sparse_attn_fwd(c.q, *buffers, c.top_g, c.pos, c.scale, c.gs, c.mode_id,
-                                       out_dtype=torch.float32, **kwargs),
-                tk.qwen4_dense_quant_attn_fwd(c.q, *buffers, c.pos, c.scale, c.mode_id,
-                                              out_dtype=torch.float32, **kwargs),
-            )
 
         def prepare(end, *, dynamic):
             oldest = end - RING_CAP
@@ -432,7 +669,8 @@ class HostQ8KernelTests(unittest.TestCase):
             # Include cold rows, both sides of the cutoff, and a recent completed group.
             groups = sorted({0, oldest // c.gs, (ring_lo - 1) // c.gs, ring_lo // c.gs, (end - T) // c.gs - 1})
             c.top_g.fill_(-1)
-            c.top_g[..., :len(groups)] = torch.tensor(groups, dtype=c.top_g.dtype, device=DEV)
+            # Put cold and hot groups in separate splits, with empty tiles between them.
+            c.top_g[..., :len(groups) * 37:37] = torch.tensor(groups, dtype=c.top_g.dtype, device=DEV)
             slots = torch.arange(oldest, end, device=DEV) % RING_CAP
             for backing, hot, cpu, gpu in zip(host, ring, cpu_reference, reference):
                 bad = float("nan") if gpu.is_floating_point() else -127
@@ -445,21 +683,16 @@ class HostQ8KernelTests(unittest.TestCase):
                     hot.index_fill_(2, slots[:ring_lo - oldest], bad)
             return ring_lo
 
-        def compare(outputs):
-            for kind, actual, expected in zip(("sparse", "dense"), outputs, attend(reference)):
-                self.assertLess((actual - expected).abs().max().item(), 1e-4, kind)
-
         lo = prepare(6000, dynamic=False)
-        compare(attend(host, **ring_args, ring_min_pos=lo))
+        for got, want in zip(sparse_and_dense(c, host, **ring_args, ring_min_pos=lo), sparse_and_dense(c, reference)):
+            torch.testing.assert_close(got, want, rtol=0, atol=1e-4)
+        torch.cuda.synchronize()  # finish reading the backing before prepare writes to it again
         prepare(5021, dynamic=True)
-        compare(attend(host, **ring_args))  # compile the dynamic kernels before capture
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            outputs = attend(host, **ring_args)
+        captures = capture_attention_splits(self, c, host, **ring_args)
+        clean_kv = (c.k_ref.cpu(), c.v_ref.cpu())
         for end in (6000, 5021, 5998):
             prepare(end, dynamic=True)
-            graph.replay()
-            compare(outputs)  # .item() also finishes all host reads before the next prepare()
+            check_attention_replays(c, captures, clean_kv)
 
     def test_dense_and_sparse_uva_decode_replay(self):
         self.assert_mixed_reads(1)
