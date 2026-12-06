@@ -29,7 +29,7 @@ class LoadedModel:
     @property
     def context_limit(self):
         if self.engine == "turbo4" and self.target is not None:
-            return int(self.target.max_seq)
+            return int(getattr(self.target, "context_limit", self.target.max_seq))
         config = json.loads((self.path / "config.json").read_text())
         text = config.get("text_config", config)
         return int(text.get("max_position_embeddings") or text.get("model_max_length") or 32768)
@@ -309,14 +309,15 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("DSpark block size must be at least two")
     if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
-    if prefill_chunk not in (None, -1) and model.engine != "qwen4":
-        raise ValueError("--prefill-chunk on CUDA requires a Qwen4 model")
+    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4"):
+        raise ValueError("--prefill-chunk on CUDA requires a Qwen4 or Turbo4 model")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
     if model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
             temperature=temperature, seed=seed, stats_out=stats,
+            prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
         )
     elif model.engine == "qwen4":
         from .qwen4 import stream_qwen4_cuda

@@ -183,7 +183,7 @@ def test_linux_cuda_imports_without_mlx():
         "assert 'chain_L31' in preset_trees(); "
         "build_parser()"
     )
-    subprocess.check_call([sys.executable, "-c", code], env={"PYTHONPATH": root})
+    subprocess.check_call([sys.executable, "-B", "-c", code], env={"PYTHONPATH": root})
 
 
 def test_cuda_nvrtc_static_guards():
@@ -199,3 +199,10 @@ def test_cuda_nvrtc_static_guards():
         assert not re.search(r"#pragma\s+unroll\s+\d+\s*\n\s*for\s*\([^\n]*\)\s*\{[^}]*S_reg", cu), (
             f"{fname}: partial `#pragma unroll N` on `S_reg` forces local-memory spill"
         )
+
+
+if __name__ == "__main__":
+    import unittest
+
+    suite = unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in globals().items() if name.startswith("test_"))
+    raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

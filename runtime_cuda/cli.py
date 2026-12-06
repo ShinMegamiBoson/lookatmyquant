@@ -175,7 +175,7 @@ def main(argv=None):
     bench.add_argument("--drafter")
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
-    bench.add_argument("--prefill-chunk", type=int, default=None, help="Qwen4 prompt tokens per chunk (default 512)")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")
     bench.add_argument("--router-mode", default=None, help="router mode for Qwen4 RAM+Flash split packs (stock, balanced, sweetspot, turbo, fast)")
     bench.add_argument("--ple-ram-mb", type=float, default=0.0, help="optional RAM budget in MB to pin the hottest Qwen4 PLE n-gram buckets (0 = parallel pread only)")
     bench.add_argument("--draft-block-size", type=int, default=2)

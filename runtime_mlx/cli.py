@@ -54,7 +54,7 @@ def _add_runtime_args(
     )
     parser.add_argument(
         "--prefill-chunk", type=int, default=None if allow_cuda else -1,
-        help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
+        help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
     )
     parser.add_argument(
         "--global-kv",

@@ -65,6 +65,10 @@ At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With 
 
 ## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
 
+Turbo4 starts with a 4,096-token cache and grows it on demand up to the model's native 262,144-token context (12.5 GiB allocated at 262,144 capacity, 14.0 GiB peak during growth on H100).
+
+Generation processes 256 prompt tokens per chunk by default. Set `LAMQ_TURBO4_PREFILL_CHUNK` or pass `--prefill-chunk` to override it. A chunk size of 1 selects the token-by-token reference path.
+
 Install with `python -m pip install -e '.[turbo4-cuda]'` (or `pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`):
 
 ```sh
