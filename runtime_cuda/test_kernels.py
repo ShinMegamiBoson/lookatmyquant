@@ -21,7 +21,7 @@ DEV = torch.device("cuda")
 
 def _rand_trellis(rng, E, m, n, fmt):
     k, g, K, _ = FMT_PARAMS[fmt]
-    codes = torch.from_numpy(rng.integers(0, 2**32, size=(E, m, (n * k) // 32), dtype=np.uint32).view(np.int32)).to(DEV)
+    codes = torch.from_numpy(rng.integers(0, 2**32, size=(E, m, int(n * k) // 32), dtype=np.uint32).view(np.int32)).to(DEV)
     scales = torch.from_numpy(rng.uniform(0.01, 0.05, size=(E, m)).astype(np.float16)).to(DEV)
     lut = torch.from_numpy(rng.standard_normal((K, g)).astype(np.float16) * 0.5).to(DEV)
     return codes, scales, lut

@@ -22,17 +22,20 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from runtime_cuda.format_metadata import e4m3_table_np
+from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, e4m3_table_np
 from runtime_cuda.qwen4.codec import (
     ColdExpertBlobStore,
     E2M1_NP,
     ID_TO_FMT,
+    PERIODIC_RTR_KSEQ,
     PLETableReader,
     Qwen4Config,
     compute_qwen4_ngram_ids_np,
+    expert_slab_formats,
     decode_trellis_np,
     fwht_pow2_np,
     h16_matrix_np,
+    is_rtr_fmt,
     normalize_qwen4_kv,
     unpack_lm_codes_np,
     unpack_signs_np,
@@ -46,9 +49,10 @@ from ..inkling.fast_kernels import (
     UnifiedMoESide,
     build_fast_luts,
 )
+from ..inkling.kernels import trellis_dense_matmul
 
-_FAST_DENSE_FMTS = {"rtr1", "rtr2", "rtr3", "rtr4", "lm6", "lm8"}
-_FAST_MOE_FMTS = {"rtr1", "rtr2", "rtr3", "rtr4", "nvfp4r"}
+_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
+_FAST_MOE_FMTS = {*PERIODIC_RTR_KSEQ, "nvfp4r"}
 
 _E2M1_MX: mx.array | None = None
 _E4M3_MX: mx.array | None = None
@@ -71,7 +75,7 @@ def _u32_view(arr: mx.array, m: int) -> mx.array:
 _ROT_P_CACHE: dict[tuple[int, bool], tuple[int, int, mx.array]] = {}
 
 
-def _rot_apply_vec(x: mx.array, signs: mx.array, transpose: bool = False) -> mx.array:
+def _rot_apply_vec(x: mx.array, signs: mx.array, transpose: bool = False, mask: mx.array | None = None) -> mx.array:
     """Single-launch Metal normalized randomized Hadamard (`x`: `[..., n]`, `signs`: `[n]` or `[S, n]`)."""
     n = x.shape[-1]
     key = (n, transpose)
@@ -84,7 +88,13 @@ def _rot_apply_vec(x: mx.array, signs: mx.array, transpose: bool = False) -> mx.
         Pm = mx.array((P.T if transpose else P).reshape(-1))
         ent = _ROT_P_CACHE[key] = (A, p, Pm)
     A, p, Pm = ent
-    return L.rot_apply(x.astype(mx.float32), signs.astype(mx.float32), Pm, A, p, transpose)
+    return L.rot_apply(x.astype(mx.float32), signs.astype(mx.float32), Pm, A, p, transpose, mask)
+
+
+def _rotate_expert_output(y, eids, signs, mask):
+    if signs is None:
+        return y
+    return _rot_apply_vec(y, signs[eids], transpose=True, mask=mask[eids] if mask is not None else None)
 
 
 def _block16_rht_in_mx(x: mx.array, s_blk: mx.array) -> mx.array:
@@ -325,6 +335,15 @@ def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
     return (fmt in _FAST_DENSE_FMTS) and (n >= 256) and ((n % 256) == 0)
 
 
+def _dense_stage_item(fmt, m, tensors, luts):
+    item = {"fmt": fmt, "m": m, "codes": tensors["codes"], "scales": tensors["scales"]}
+    if fmt in ("lm6", "lm8"):
+        item["levels"] = tensors.get("lut", luts.get(fmt))
+    elif "lut" in tensors:
+        item["lut"] = tensors["lut"]
+    return item
+
+
 class _Qwen4DenseStage(DenseStage):
     def matmul_rotated_f16(self, x_rot_f16, T, W_cached=None):
         # The 2..8-row and prefill kernels decode weights at different precision.
@@ -385,13 +404,18 @@ def _packed_matvec_mx(
     xr = x2 if pre_rotated else _rot_apply_vec(x2, s_in, transpose=False)
     if dense_stage is not None:
         y = dense_stage.matmul_rotated_f16(xr.astype(mx.float16), T)
+    elif fmt in CUSTOM_RTR_FORMATS:
+        y = trellis_dense_matmul(
+            xr.astype(mx.float32), _u32_view(codes, m), scales.astype(mx.float16), lut.astype(mx.float16),
+            m, n, k=fmt, g=1, lut_entries=4096, hash_mult=0,
+        )
     else:
         cw = _u32_view(codes, m)
         sc = scales.astype(mx.float16)
         # Keep the decoded weights and dot-product precision identical when
         # routing sends different numbers of tokens to an expert in each chunk.
-        trellis = fmt.startswith("rtr")
-        bits = int(fmt[3:] if trellis else fmt[2:])
+        trellis = is_rtr_fmt(fmt)
+        bits = PERIODIC_RTR_KSEQ[fmt][0] if trellis else int(fmt[2:])
         gemm = L.tr_gemm_few if trellis else L.lm_gemm_few
         xr = xr.astype(mx.float16)
         tiles = [gemm(xr[i:i + L.GEMM_MAX_T], cw, lut, sc, m, n, bits)
@@ -417,7 +441,7 @@ class PackedQwen4LinearMLX:
     ):
         self.fmt = fmt
         self.m, self.n = int(shape[0]), int(shape[1])
-        self.lut = luts.get(fmt)
+        self.lut = tensors.get("lut", luts.get(fmt))
         self.codes = tensors["dense" if fmt == "fp16" else "codes"]
         self.scales = tensors.get("scales")
         self.s_in = tensors.get("s_in")
@@ -430,11 +454,9 @@ class PackedQwen4LinearMLX:
         self.row_scale = row_scale
 
         self._stage: DenseStage | None = None
-        if fast_luts is not None and _can_use_dense_stage_mx(fmt, self.n):
-            item: dict[str, Any] = {"fmt": fmt, "m": self.m, "codes": self.codes, "scales": self.scales}
-            if fmt in ("lm6", "lm8"):
-                item["levels"] = self.lut
-            self._stage = _Qwen4DenseStage([item], self.n, fast_luts)
+        self._stage_item = _dense_stage_item(fmt, self.m, tensors, luts) if _can_use_dense_stage_mx(fmt, self.n) else None
+        if fast_luts is not None and self._stage_item is not None:
+            self._stage = _Qwen4DenseStage([self._stage_item], self.n, fast_luts)
 
     def _post(self, y: mx.array, x: mx.array) -> mx.array:
         if self.row_scale is not None:
@@ -462,15 +484,10 @@ class FusedDenseStageMLX:
         self.n = linears[0].n
         self.can_fuse = (
             len(linears) >= 2
-            and all(_can_use_dense_stage_mx(lin.fmt, lin.n) and lin.n == self.n for lin in linears)
+            and all(lin._stage_item is not None and lin.n == self.n for lin in linears)
         )
         if self.can_fuse:
-            items = []
-            for lin in linears:
-                it: dict[str, Any] = {"fmt": lin.fmt, "m": lin.m, "codes": lin.codes, "scales": lin.scales}
-                if lin.fmt in ("lm6", "lm8"):
-                    it["levels"] = lin.lut
-                items.append(it)
+            items = [lin._stage_item for lin in linears]
             self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]
             self.all_same_m_rot = (len({lin.m for lin in linears}) == 1) and all(lin.s_out is not None for lin in linears)
@@ -529,6 +546,8 @@ class PackedQwen4EmbedMLX:
                 d["codes"] = np.array(st[f"b{kb}.codes"])
                 d["scales"] = np.array(st[f"b{kb}.scales"].astype(mx.float16), dtype=np.float16)
                 d["s_in"] = np.array(st[f"b{kb}.s_in"], dtype=np.float32)
+                key = f"b{kb}.lut"
+                d["lut"] = np.array(st[key], dtype=np.float32) if key in st else luts_np[fmt]
             self.buckets.append(d)
 
     def lookup_np(self, ids_np: np.ndarray) -> mx.array:
@@ -547,11 +566,11 @@ class PackedQwen4EmbedMLX:
             else:
                 c = bk["codes"][loc]
                 s = bk["scales"][loc]
-                if fmt.startswith("rtr"):
-                    Q = decode_trellis_np(c, s, self.luts_np[fmt], self.D, int(fmt[-1]))
+                if is_rtr_fmt(fmt):
+                    Q = decode_trellis_np(c, s, bk["lut"], self.D, fmt)
                 else:
                     idx = unpack_lm_codes_np(c, self.D, int(fmt[2:]))
-                    Q = self.luts_np[fmt][idx] * s.astype(np.float32)[:, None]
+                    Q = bk["lut"][idx] * s.astype(np.float32)[:, None]
                 rows = fwht_pow2_np(Q) * bk["s_in"][None, :]
             out_np[pos] = rows
         return mx.array(out_np, dtype=mx.bfloat16).reshape(*ids_np.shape, self.D)
@@ -581,6 +600,8 @@ class PackedQwen4LMHeadMLX:
                 d["codes"] = st[f"b{kb}.codes"]
                 d["scales"] = st[f"b{kb}.scales"]
                 d["s_in"] = st[f"b{kb}.s_in"]
+                if f"b{kb}.lut" in st:
+                    d["lut"] = st[f"b{kb}.lut"]
             self.buckets.append(d)
 
         full_order = np.concatenate(order_parts, axis=0)
@@ -595,12 +616,7 @@ class PackedQwen4LMHeadMLX:
         def _flush() -> None:
             if not cur_q:
                 return
-            items = []
-            for b in cur_q:
-                it: dict[str, Any] = {"fmt": b["fmt"], "m": b["m"], "codes": b["codes"], "scales": b["scales"]}
-                if b["fmt"] in ("lm6", "lm8"):
-                    it["levels"] = luts[b["fmt"]]
-                items.append(it)
+            items = [_dense_stage_item(b["fmt"], b["m"], b, luts) for b in cur_q]
             st_g = _Qwen4DenseStage(items, self.D, fast_luts)
             s_in_g = mx.stack([b["s_in"].astype(mx.float32) for b in cur_q], axis=0)
             mx.eval(s_in_g)
@@ -634,7 +650,7 @@ class PackedQwen4LMHeadMLX:
                     x2, fmt,
                     bk["dense"] if fmt == "fp16" else bk["codes"],
                     bk.get("scales"),
-                    self.luts.get(fmt),
+                    bk.get("lut", self.luts.get(fmt)),
                     bk["m"], self.D,
                     s_in=bk.get("s_in"),
                 ).astype(mx.float32)
@@ -664,7 +680,7 @@ class PackedQwen4MoEMLX:
         self.is_split = bool(layer_meta.get("is_split", False))
         pref = f"model.language_model.layers.{layer_idx}"
 
-        self.router_w = steering[f"{pref}.mlp.gate.weight"].astype(mx.bfloat16)
+        self.router_w = steering[f"{pref}.mlp.gate.weight"].astype(mx.float32)
         self.shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].astype(mx.bfloat16)
 
         def _mk(sub: str) -> PackedQwen4LinearMLX:
@@ -688,6 +704,16 @@ class PackedQwen4MoEMLX:
         self.gu_slot = np.array(layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"], dtype=np.int32)
         self.dn_slot = np.array(layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"], dtype=np.int32)
 
+        # A split pack can have a table for a format whose experts are all cold.
+        def _side_luts(side: str) -> dict[str, mx.array]:
+            prefix = f"exp.{side}."
+            overrides = {k[len(prefix):-4]: v for k, v in layer_tensors.items()
+                         if k.startswith(prefix) and k.endswith(".lut")}
+            return luts | overrides if overrides else luts
+
+        self.gu_luts = _side_luts("gu")
+        self.dn_luts = _side_luts("dn")
+
         em = layer_meta["experts"]
         self.H = int(em["hidden_size"])
         self.I = int(em["intermediate_size"])
@@ -695,28 +721,29 @@ class PackedQwen4MoEMLX:
         self.gu_slabs: dict[str, dict[str, mx.array]] = {}
         self.dn_slabs: dict[str, dict[str, mx.array]] = {}
 
-        for fmt in em["gu_formats"]:
-            d = {"codes": layer_tensors[f"exp.gu.{fmt}.codes"]}
-            if fmt == "nvfp4r":
-                d["block_scales"] = layer_tensors[f"exp.gu.{fmt}.block_scales"]
-                d["outer"] = layer_tensors[f"exp.gu.{fmt}.outer"]
-                d["s_blk"] = layer_tensors[f"exp.gu.{fmt}.s_blk"].astype(mx.float32)
-            else:
-                d["scales"] = layer_tensors[f"exp.gu.{fmt}.scales"]
-                d["s_out"] = mx.array(unpack_signs_np(np.array(layer_tensors[f"exp.gu.{fmt}.s_out_bits"]), 2 * self.I), dtype=mx.float32)
-            self.gu_slabs[fmt] = d
-
-        for fmt in em["dn_formats"]:
-            d = {"codes": layer_tensors[f"exp.dn.{fmt}.codes"]}
-            if fmt == "nvfp4r":
-                d["block_scales"] = layer_tensors[f"exp.dn.{fmt}.block_scales"]
-                d["outer"] = layer_tensors[f"exp.dn.{fmt}.outer"]
-                d["s_blk"] = layer_tensors[f"exp.dn.{fmt}.s_blk"].astype(mx.float32)
-            else:
-                d["scales"] = layer_tensors[f"exp.dn.{fmt}.scales"]
-                d["s_in"] = mx.array(unpack_signs_np(np.array(layer_tensors[f"exp.dn.{fmt}.s_in_bits"]), self.I), dtype=mx.float32)
-                d["s_out"] = mx.array(unpack_signs_np(np.array(layer_tensors[f"exp.dn.{fmt}.s_out_bits"]), self.H), dtype=mx.float32)
-            self.dn_slabs[fmt] = d
+        self._disabled_out_rot: dict[str, set[str]] = {}
+        for side, slabs, fmt_ids, slots, width in (
+            ("gu", self.gu_slabs, self.gu_fmt, self.gu_slot, 2 * self.I),
+            ("dn", self.dn_slabs, self.dn_fmt, self.dn_slot, self.H),
+        ):
+            formats, self._disabled_out_rot[side] = expert_slab_formats(
+                em[f"{side}_formats"], fmt_ids, slots, split=self.is_split,
+            )
+            for fmt in formats:
+                prefix = f"exp.{side}.{fmt}."
+                d = {"codes": layer_tensors[prefix + "codes"]}
+                if fmt == "nvfp4r":
+                    d["block_scales"] = layer_tensors[prefix + "block_scales"]
+                    d["outer"] = layer_tensors[prefix + "outer"]
+                    d["s_blk"] = layer_tensors[prefix + "s_blk"].astype(mx.float32)
+                else:
+                    d["scales"] = layer_tensors[prefix + "scales"]
+                    if side == "dn":
+                        d["s_in"] = mx.array(unpack_signs_np(layer_tensors[prefix + "s_in_bits"], self.I), dtype=mx.float32)
+                    signs = self._unpack_output_signs(side, fmt, layer_tensors.get(prefix + "s_out_bits"), width)
+                    if signs is not None:
+                        d["s_out"] = signs
+                slabs[fmt] = d
 
         # Build zero-sync single-launch Metal 4 UnifiedMoESide for whole-RAM models (H%256==0, I%256==0)
         self._fast_moe = False
@@ -729,8 +756,13 @@ class PackedQwen4MoEMLX:
         ):
             self._init_fast_mlx_moe(em, fast_luts)
 
+    def _unpack_output_signs(self, side, fmt, bits, width):
+        if bits is None or fmt in self._disabled_out_rot[side]:
+            return None
+        return mx.array(unpack_signs_np(bits, width), dtype=mx.float32)
+
     def _init_fast_mlx_moe(self, em: dict[str, Any], fast_luts: dict[str, mx.array]) -> None:
-        def _build_side(slabs_dict, fmts, fmt_arr, slot_arr, m_dim, n_dim, has_s_in: bool):
+        def _build_side(slabs_dict, luts, fmts, fmt_arr, slot_arr, m_dim, n_dim, has_s_in: bool):
             slabs_list = []
             nv_tup = None
             has_nv = "nvfp4r" in slabs_dict
@@ -744,55 +776,52 @@ class PackedQwen4MoEMLX:
 
             map_fid = np.zeros(self.E, dtype=np.int32)
             map_loc = np.zeros(self.E, dtype=np.uint32)
-            is_nv = np.zeros(self.E, dtype=bool)
-            s_out_np = np.ones((self.E, m_dim), dtype=np.float32)
             s_in_np = np.ones((self.E, n_dim), dtype=np.float32) if has_s_in else None
             s_blk_np = np.ones((self.E, 16), dtype=np.float32) if has_nv else None
 
             # Pre-extract numpy sign tables once during load
-            s_out_cache = {f: np.array(sd["s_out"], dtype=np.float32) for f, sd in slabs_dict.items() if f != "nvfp4r"}
+            s_out_cache = {f: np.array(sd["s_out"], dtype=np.float32) for f, sd in slabs_dict.items() if "s_out" in sd}
+            expert_fmts = [ID_TO_FMT[int(fid)] for fid in fmt_arr]
+            rotate_out = np.array([f in s_out_cache for f in expert_fmts], dtype=bool)
+            s_out_np = np.ones((self.E, m_dim), dtype=np.float32) if rotate_out.any() else None
             s_in_cache = {f: np.array(sd["s_in"], dtype=np.float32) for f, sd in slabs_dict.items() if f != "nvfp4r"} if has_s_in else {}
             s_blk_cache = np.array(slabs_dict["nvfp4r"]["s_blk"], dtype=np.float32) if has_nv else None
 
-            for e in range(self.E):
-                f = ID_TO_FMT[int(fmt_arr[e])]
+            for e, f in enumerate(expert_fmts):
                 loc = int(slot_arr[e])
                 map_loc[e] = loc
                 if f == "nvfp4r":
                     map_fid[e] = 7
-                    is_nv[e] = True
                     s_blk_np[e] = s_blk_cache[loc]
                 else:
                     map_fid[e] = FK_FMT_ID[f]
-                    s_out_np[e] = s_out_cache[f][loc]
+                    if rotate_out[e]:
+                        s_out_np[e] = s_out_cache[f][loc]
                     if has_s_in:
                         s_in_np[e] = s_in_cache[f][loc]
 
+            overrides = {f: table for f, table in luts.items() if table is not self.luts.get(f)}
             side = UnifiedMoESide(
                 slabs_list,
                 mx.array(map_fid),
                 mx.array(map_loc),
                 m_dim, n_dim,
-                fast_luts,
+                build_fast_luts(overrides, base=fast_luts) if overrides else fast_luts,
                 nvfp4_slab=nv_tup,
             )
-            s_out_mx = mx.array(s_out_np)
+            s_out_mx = mx.array(s_out_np) if s_out_np is not None else None
+            out_mask = mx.array(rotate_out) if s_out_np is not None and not rotate_out.all() else None
             s_in_mx = mx.array(s_in_np) if has_s_in else None
             s_blk_mx = mx.array(s_blk_np) if has_nv else None
-            is_nv_mx = mx.array(is_nv)
-            mx.eval(s_out_mx, is_nv_mx)
-            if s_in_mx is not None:
-                mx.eval(s_in_mx)
-            if s_blk_mx is not None:
-                mx.eval(s_blk_mx)
-            return side, s_out_mx, s_in_mx, s_blk_mx, is_nv_mx, has_nv
+            mx.eval([v for v in (s_out_mx, out_mask, s_in_mx, s_blk_mx) if v is not None])
+            return side, s_out_mx, out_mask, s_in_mx, s_blk_mx
 
         (
-            self._gu_side, self._gu_s_out_all, _, self._gu_s_blk_all, self._gu_is_nv, self._gu_has_nv,
-        ) = _build_side(self.gu_slabs, em["gu_formats"], self.gu_fmt, self.gu_slot, 2 * self.I, self.H, has_s_in=False)
+            self._gu_side, self._gu_s_out_all, self._gu_out_mask, _, self._gu_s_blk_all,
+        ) = _build_side(self.gu_slabs, self.gu_luts, em["gu_formats"], self.gu_fmt, self.gu_slot, 2 * self.I, self.H, has_s_in=False)
         (
-            self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_is_nv, self._dn_has_nv,
-        ) = _build_side(self.dn_slabs, em["dn_formats"], self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
+            self._dn_side, self._dn_s_out_all, self._dn_out_mask, self._dn_s_in_all, self._dn_s_blk_all,
+        ) = _build_side(self.dn_slabs, self.dn_luts, em["dn_formats"], self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
         self._fast_moe = True
 
     def _run_one_expert(self, e: int, x_e: mx.array, xr_gu: mx.array) -> mx.array:
@@ -811,8 +840,8 @@ class PackedQwen4MoEMLX:
                 )
             else:
                 gu_out = _packed_matvec_mx(
-                    xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl], self.luts[gf], 2 * self.I, self.H,
-                    s_out=gs["s_out"][g_sl], pre_rotated=True,
+                    xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl], self.gu_luts[gf], 2 * self.I, self.H,
+                    s_out=gs["s_out"][g_sl] if "s_out" in gs else None, pre_rotated=True,
                 ).astype(x_e.dtype)
             gate, up = gu_out[..., : self.I], gu_out[..., self.I :]
             mid = nn.silu(gate) * up
@@ -822,8 +851,8 @@ class PackedQwen4MoEMLX:
                     block_scales=ds["block_scales"][d_sl], outer=ds["outer"][d_sl : d_sl + 1], s_blk=ds["s_blk"][d_sl],
                 )
             return _packed_matvec_mx(
-                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.luts[df], self.H, self.I,
-                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl],
+                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.dn_luts[df], self.H, self.I,
+                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
             )
 
         assert self.cold_store is not None
@@ -836,8 +865,8 @@ class PackedQwen4MoEMLX:
             )
         else:
             gu_out = _packed_matvec_mx(
-                xr_gu, gf, mx.array(gu_d["codes"]), mx.array(gu_d["scales"]), self.luts[gf], 2 * self.I, self.H,
-                s_out=mx.array(unpack_signs_np(gu_d["s_out_bits"], 2 * self.I), dtype=mx.float32), pre_rotated=True,
+                xr_gu, gf, mx.array(gu_d["codes"]), mx.array(gu_d["scales"]), self.gu_luts[gf], 2 * self.I, self.H,
+                s_out=self._unpack_output_signs("gu", gf, gu_d.get("s_out_bits"), 2 * self.I), pre_rotated=True,
             ).astype(x_e.dtype)
         gate, up = gu_out[..., : self.I], gu_out[..., self.I :]
         mid = nn.silu(gate) * up
@@ -847,9 +876,9 @@ class PackedQwen4MoEMLX:
                 block_scales=mx.array(dn_d["block_scales"]), outer=mx.array(dn_d["outer"]), s_blk=mx.array(dn_d["s_blk"]),
             )
         return _packed_matvec_mx(
-            mid, df, mx.array(dn_d["codes"]), mx.array(dn_d["scales"]), self.luts[df], self.H, self.I,
+            mid, df, mx.array(dn_d["codes"]), mx.array(dn_d["scales"]), self.dn_luts[df], self.H, self.I,
             s_in=mx.array(unpack_signs_np(dn_d["s_in_bits"], self.I), dtype=mx.float32),
-            s_out=mx.array(unpack_signs_np(dn_d["s_out_bits"], self.H), dtype=mx.float32),
+            s_out=self._unpack_output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
         )
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
@@ -857,17 +886,18 @@ class PackedQwen4MoEMLX:
         x = hidden_states.reshape(-1, H)
         N = x.shape[0]
         k = self.cfg.num_experts_per_tok
+        kth = min(k, self.E - 1)  # argpartition needs an in-range index even when routing to every expert.
 
         sh_g, sh_u = self.shared_gu_fused(x)
         sh = self.shared_down(nn.silu(sh_g) * sh_u)
         sh = mx.sigmoid(x @ self.shared_gate_w.T) * sh
 
-        logits = x @ self.router_w.T
-        probs = mx.softmax(logits.astype(mx.float32), axis=-1)
+        logits = x.astype(mx.float32) @ self.router_w.T
+        probs = mx.softmax(logits, axis=-1)
 
         # Zero-eval-stall Metal 4 GPU UnifiedMoESide path (T=1..32, whole-RAM!)
         if self._fast_moe and (N * k) <= 256:
-            part = mx.argpartition(-probs, k, axis=-1)[:, :k]  # [N, k] uint32/int32
+            part = mx.argpartition(-probs, kth, axis=-1)[:, :k]  # [N, k] uint32/int32
             top_v = mx.take_along_axis(probs, part, axis=-1)
             if self.cfg.norm_topk_prob:
                 top_w = top_v / mx.sum(top_v, axis=-1, keepdims=True)
@@ -876,35 +906,31 @@ class PackedQwen4MoEMLX:
             eids = part.reshape(-1).astype(mx.uint32)  # [N*k]
             xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
 
-            if self._gu_has_nv:
+            if self._gu_s_blk_all is not None:
                 x_rep = mx.repeat(x, k, axis=0)
                 xr_rep = mx.repeat(xr_gu, k, axis=0)
                 x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
                 gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv)
-                gu_rot = _rot_apply_vec(gu_y, self._gu_s_out_all[eids], transpose=True)
-                gu_out = mx.where(mx.expand_dims(self._gu_is_nv[eids], axis=-1), gu_y, gu_rot).astype(x.dtype)
             else:
                 gu_y = self._gu_side(xr_gu, eids, x_div=k)
-                gu_out = _rot_apply_vec(gu_y, self._gu_s_out_all[eids], transpose=True).astype(x.dtype)
+            gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
 
             mid = _pc_swiglu_c(gu_out, self.I)  # [N*k, I]
             xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
 
-            if self._dn_has_nv:
+            if self._dn_s_blk_all is not None:
                 mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
                 dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv)
-                dn_rot = _rot_apply_vec(dn_y, self._dn_s_out_all[eids], transpose=True)
-                dn_out = mx.where(mx.expand_dims(self._dn_is_nv[eids], axis=-1), dn_y, dn_rot)
             else:
                 dn_y = self._dn_side(xr_dn, eids, x_div=1)
-                dn_out = _rot_apply_vec(dn_y, self._dn_s_out_all[eids], transpose=True)
+            dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
             return _moe_reduce_c(dn_out, top_w, sh, N, k, H).reshape(B, T, H)
 
         # Prefill / split-Flash / tiny-test fallback
         mx.eval(probs)
         probs_np = np.array(probs, dtype=np.float32)
-        part = np.argpartition(-probs_np, k, axis=-1)[:, :k]
+        part = np.argpartition(-probs_np, kth, axis=-1)[:, :k]
         top_v = np.take_along_axis(probs_np, part, axis=-1)
         ord_k = np.argsort(-top_v, axis=-1)
         idx_np = np.take_along_axis(part, ord_k, axis=-1)
@@ -1666,7 +1692,7 @@ class Qwen4MLXModel:
 
         self.luts = mx.load(str(self.packed_dir / "luts.safetensors"))
         luts_np = {k: np.array(v, dtype=np.float32) for k, v in self.luts.items()}
-        rtr_luts = {k: v.astype(mx.float16) for k, v in self.luts.items() if k.startswith("rtr")}
+        rtr_luts = {k: v.astype(mx.float16) for k, v in self.luts.items() if is_rtr_fmt(k)}
         self.fast_luts = build_fast_luts(rtr_luts)
 
         self.steering = mx.load(str(self.packed_dir / "steering.safetensors"))
@@ -1721,7 +1747,7 @@ class Qwen4MLXModel:
         if mode not in self.router_modes:
             raise ValueError(f"Unknown router mode {mode!r}; available: {self.router_modes}")
         for i, layer in enumerate(self.layers):
-            layer.mlp.router_w = self.steering[f"split.routers.{mode}.layer_{i:02d}"].astype(mx.bfloat16)
+            layer.mlp.router_w = self.steering[f"split.routers.{mode}.layer_{i:02d}"].astype(mx.float32)
         self.active_router_mode = mode
 
     def close(self) -> None:

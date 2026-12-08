@@ -4,18 +4,46 @@ from functools import lru_cache
 import numpy as np
 
 HASH_MULT_U32 = 0x9E3779B1
+# The widths run in column order. The last column's bits occupy the low end of the row.
+PERIODIC_RTR_KSEQ: dict[str, tuple[int, ...]] = {
+    "rtr1": (1,), "rtr2": (2,), "rtr3": (3,), "rtr4": (4,),
+    "rtr1p5": (1, 2), "rtr2p25": (2, 2, 2, 3), "rtr2p5": (2, 3),
+    "rtr2p75": (2, 3, 3, 3), "rtr3p5": (3, 4), "rtr5": (5,),
+}
+CUSTOM_RTR_FORMATS = frozenset(fmt for fmt, steps in PERIODIC_RTR_KSEQ.items()
+                               if len(steps) > 1 or steps[0] > 4)
+
+
+def is_rtr_fmt(fmt: str) -> bool:
+    return fmt in PERIODIC_RTR_KSEQ
+
+
+def rtr_wpr(n: int, fmt: str) -> int:
+    """Number of 32-bit words in an unpadded scalar trellis row."""
+    steps = PERIODIC_RTR_KSEQ[fmt]
+    periods, partial = divmod(n, len(steps))
+    words, tail_bits = divmod(periods * sum(steps), 32)
+    if n < 0 or partial or tail_bits:
+        raise ValueError(f"{fmt} row of {n} columns must span whole periods and whole 32-bit words")
+    return words
+
+
+def rtr_period_offsets(steps: tuple[int, ...]) -> tuple[int, ...]:
+    """Bit offset of each state relative to the low bit of its period."""
+    return tuple(sum(steps[i + 1:]) for i in range(len(steps)))
+
+
+# Inkling's on-disk IDs. Qwen4 packs have a separate numbering in qwen4/codec.py.
 ID_TO_FMT = {0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4"}
 NVFP4_FID = 7  # experts only; not a trellis format, so not in ID_TO_FMT / FMT_PARAMS
 EXPERT_FIDS = {**ID_TO_FMT, NVFP4_FID: "nvfp4"}
-# fmt -> (k bits per weight, g weights per state, K table entries, hash multiplier)
+# fmt -> (average bits per weight, weights per state, table entries, hash multiplier)
 FMT_PARAMS = {
     "ht1": (1, 4, 512, HASH_MULT_U32),
     "ht2": (2, 4, 512, HASH_MULT_U32),
     "ht3": (3, 2, 1024, HASH_MULT_U32),
-    "rtr1": (1, 1, 4096, 0),
-    "rtr2": (2, 1, 4096, 0),
-    "rtr3": (3, 1, 4096, 0),
-    "rtr4": (4, 1, 4096, 0),
+    **{fmt: (steps[0] if len(steps) == 1 else sum(steps) / len(steps), 1, 4096, 0)
+       for fmt, steps in PERIODIC_RTR_KSEQ.items()},
 }
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)

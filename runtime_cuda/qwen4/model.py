@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file as st_load_pt
 
+from ..format_metadata import CUSTOM_RTR_FORMATS
 from ..inkling.formats import (
     decode_lm,
     decode_nvfp4,
@@ -39,8 +40,11 @@ from .codec import (
     PLETableReader,
     Qwen4Config,
     compute_qwen4_ngram_ids_np,
+    expert_slab_formats,
     h16_matrix_np,
+    is_rtr_fmt,
     normalize_qwen4_kv,
+    rtr_wpr,
     unpack_signs_np,
 )
 from .triton_kernels import (
@@ -84,6 +88,11 @@ def _fast_rht_out(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 def _can_use_dense_stage(fmt: str, n: int, device: torch.device) -> bool:
     if device.type != "cuda" or fmt in ("fp16", "nvfp4r"):
         return False
+    if is_rtr_fmt(fmt):
+        try:
+            return rtr_wpr(n, fmt) > 0
+        except ValueError:
+            return False
     from ..inkling.gemv import _chunk
     k, _, _, _, ch = _chunk(fmt)
     return (n * k) % 32 == 0 and (n % ch) == 0
@@ -157,6 +166,7 @@ def _packed_matvec_or_matmul(
     outer: torch.Tensor | None = None,
     s_blk: torch.Tensor | None = None,
     dense_stage: Any = None,
+    pre_rotated: bool = False,
 ) -> torch.Tensor:
     """Compute `x @ W.T` for a single packed matrix (`x`: `[..., n]`), using Split-K DenseStageGEMV on CUDA decode."""
     orig_shape = x.shape[:-1]
@@ -177,7 +187,7 @@ def _packed_matvec_or_matmul(
         W = decode_nvfp4(codes, block_scales, outer)
         return F.linear(xr, W).to(out_dtype).reshape(*orig_shape, m)
 
-    xr = _fast_rht_in(x2, s_in)
+    xr = x2 if pre_rotated else _fast_rht_in(x2, s_in)
     if x.is_cuda and T <= 4:
         if dense_stage is not None:
             if T == 1:
@@ -187,8 +197,12 @@ def _packed_matvec_or_matmul(
         else:
             from ..inkling.gemv import packed_gemv
             y = packed_gemv(xr, codes, scales, fmt, m, n, lut)
+    elif x.is_cuda and fmt in CUSTOM_RTR_FORMATS:
+        # Prefill decodes straight into tensor-core tiles, including large vocabulary buckets.
+        from ..inkling.triton_kernels import packed_matmul
+        y = packed_matmul(xr, codes, scales, fmt, m, n, lut=lut)
     else:
-        if fmt.startswith("rtr"):
+        if is_rtr_fmt(fmt):
             W = decode_trellis(codes, scales, lut, n, fmt)
         else:
             W = decode_lm(codes, scales, lut, m, n, int(fmt[2:]))
@@ -215,7 +229,7 @@ class PackedQwen4Linear:
     ):
         self.fmt = fmt
         self.m, self.n = int(shape[0]), int(shape[1])
-        self.lut = luts.get(fmt)
+        self.lut = tensors["lut"].to(device).contiguous() if "lut" in tensors else luts.get(fmt)
         self.codes = tensors["dense" if fmt == "fp16" else "codes"].to(device).contiguous()
         self.scales = tensors["scales"].to(device).contiguous() if "scales" in tensors else None
         self.s_in = tensors["s_in"].to(device=device, dtype=torch.float32).contiguous() if "s_in" in tensors else None
@@ -320,6 +334,7 @@ class PackedQwen4Embed:
         st = st_load_pt(str(packed_dir / "embed_packed.safetensors"))
         self.row_to_bucket = st["row_to_bucket"].numpy().copy()
         self.row_to_local = st["row_to_local"].numpy().copy()
+        self.luts_cpu = {k: v.cpu().clone() for k, v in luts.items()}
         self.buckets: list[dict[str, Any]] = []
         for bm in self.meta["buckets"]:
             kb = int(bm["bucket"])
@@ -332,8 +347,9 @@ class PackedQwen4Embed:
                 d["codes"] = st[f"b{kb}.codes"].clone()
                 d["scales"] = st[f"b{kb}.scales"].clone()
                 d["s_in"] = st[f"b{kb}.s_in"].clone()
+                key = f"b{kb}.lut"
+                d["lut"] = st[key].clone() if key in st else self.luts_cpu[fmt]
             self.buckets.append(d)
-        self.luts_cpu = {k: v.cpu().clone() for k, v in luts.items()}
         self._dev_row_cache: dict[int, torch.Tensor] = {}
 
     def lookup_token_dev(self, token_id: int) -> torch.Tensor:
@@ -365,10 +381,10 @@ class PackedQwen4Embed:
             else:
                 c = bk["codes"][loc_t]
                 s = bk["scales"][loc_t]
-                if fmt.startswith("rtr"):
-                    Q = decode_trellis(c, s, self.luts_cpu[fmt], self.D, fmt)
+                if is_rtr_fmt(fmt):
+                    Q = decode_trellis(c, s, bk["lut"], self.D, fmt)
                 else:
-                    Q = decode_lm(c, s, self.luts_cpu[fmt], len(pos), self.D, int(fmt[2:]))
+                    Q = decode_lm(c, s, bk["lut"], len(pos), self.D, int(fmt[2:]))
                 W = _ref_rht_out(Q, bk["s_in"])
                 out[pos] = W.to(torch.bfloat16)
         return out.reshape(*ids_np.shape, self.D)
@@ -401,6 +417,8 @@ class PackedQwen4LMHead:
                 d["codes"] = st[f"b{kb}.codes"].to(device).contiguous()
                 d["scales"] = st[f"b{kb}.scales"].to(device).contiguous()
                 d["s_in"] = st[f"b{kb}.s_in"].to(device=device, dtype=torch.float32).contiguous()
+                key = f"b{kb}.lut"
+                d["lut"] = st[key].to(device).contiguous() if key in st else luts[fmt]
             self.buckets.append(d)
 
         # Precompute contiguous inverse gather permutation for CUDA-Graph-safe vocab assembly
@@ -418,7 +436,7 @@ class PackedQwen4LMHead:
             def _flush() -> None:
                 if not cur_q:
                     return
-                mats = [(b["fmt"], b["m"], b["codes"], b["scales"], luts[b["fmt"]]) for b in cur_q]
+                mats = [(b["fmt"], b["m"], b["codes"], b["scales"], b["lut"]) for b in cur_q]
                 st_g = DenseStageGEMV(mats, self.D, list(range(len(cur_q))))
                 s_in_g = torch.stack([b["s_in"] for b in cur_q], dim=0).contiguous()
                 self._fast_groups.append({"kind": "stage", "stage": st_g, "s_in": s_in_g, "n_mats": len(cur_q)})
@@ -450,7 +468,7 @@ class PackedQwen4LMHead:
                     x2, fmt,
                     bk["dense"] if fmt == "fp16" else bk["codes"],
                     bk.get("scales"),
-                    self.luts.get(fmt),
+                    bk.get("lut"),
                     bk["m"], self.D,
                     s_in=bk.get("s_in"),
                 ).float()
@@ -496,7 +514,7 @@ class PackedQwen4LMHead:
                 x2, fmt,
                 bk["dense"] if fmt == "fp16" else bk["codes"],
                 bk.get("scales"),
-                self.luts.get(fmt),
+                bk.get("lut"),
                 bk["m"], self.D,
                 s_in=bk.get("s_in"),
             )
@@ -550,54 +568,72 @@ class PackedQwen4MoE:
         self.gu_slot = layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"].numpy()
         self.dn_slot = layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"].numpy()
 
+        # A split pack can have a table for a format whose experts are all cold.
+        def _side_luts(side: str) -> dict[str, torch.Tensor]:
+            prefix = f"exp.{side}."
+            overrides = {k[len(prefix):-4]: v.to(device).contiguous() for k, v in layer_tensors.items()
+                         if k.startswith(prefix) and k.endswith(".lut")}
+            return luts | overrides if overrides else luts
+
+        self.gu_luts = _side_luts("gu")
+        self.dn_luts = _side_luts("dn")
+
         self.gu_slabs: dict[str, dict[str, torch.Tensor]] = {}
         self.dn_slabs: dict[str, dict[str, torch.Tensor]] = {}
         em = layer_meta["experts"]
+        self._disabled_out_rot: dict[str, set[str]] = {}
         self.H = int(em["hidden_size"])
         self.I = int(em["intermediate_size"])
         self.E = int(len(self.gu_fmt))
 
-        for fmt in em["gu_formats"]:
-            d = {"codes": layer_tensors[f"exp.gu.{fmt}.codes"].to(device).contiguous()}
-            if fmt == "nvfp4r":
-                d["block_scales"] = layer_tensors[f"exp.gu.{fmt}.block_scales"].to(device).contiguous()
-                d["outer"] = layer_tensors[f"exp.gu.{fmt}.outer"].to(device).contiguous()
-                d["s_blk"] = layer_tensors[f"exp.gu.{fmt}.s_blk"].to(device=device, dtype=torch.float32).contiguous()
-            else:
-                d["scales"] = layer_tensors[f"exp.gu.{fmt}.scales"].to(device).contiguous()
-                d["s_out"] = torch.from_numpy(unpack_signs_np(layer_tensors[f"exp.gu.{fmt}.s_out_bits"].numpy(), 2 * self.I)).to(device=device, dtype=torch.float32).contiguous()
-            self.gu_slabs[fmt] = d
-
-        for fmt in em["dn_formats"]:
-            d = {"codes": layer_tensors[f"exp.dn.{fmt}.codes"].to(device).contiguous()}
-            if fmt == "nvfp4r":
-                d["block_scales"] = layer_tensors[f"exp.dn.{fmt}.block_scales"].to(device).contiguous()
-                d["outer"] = layer_tensors[f"exp.dn.{fmt}.outer"].to(device).contiguous()
-                d["s_blk"] = layer_tensors[f"exp.dn.{fmt}.s_blk"].to(device=device, dtype=torch.float32).contiguous()
-            else:
-                d["scales"] = layer_tensors[f"exp.dn.{fmt}.scales"].to(device).contiguous()
-                d["s_in"] = torch.from_numpy(unpack_signs_np(layer_tensors[f"exp.dn.{fmt}.s_in_bits"].numpy(), self.I)).to(device=device, dtype=torch.float32).contiguous()
-                d["s_out"] = torch.from_numpy(unpack_signs_np(layer_tensors[f"exp.dn.{fmt}.s_out_bits"].numpy(), self.H)).to(device=device, dtype=torch.float32).contiguous()
-            self.dn_slabs[fmt] = d
+        for side, slabs, fmt_ids, slots, width in (
+            ("gu", self.gu_slabs, self.gu_fmt, self.gu_slot, 2 * self.I),
+            ("dn", self.dn_slabs, self.dn_fmt, self.dn_slot, self.H),
+        ):
+            formats, self._disabled_out_rot[side] = expert_slab_formats(
+                em[f"{side}_formats"], fmt_ids, slots, split=self.is_split,
+            )
+            for fmt in formats:
+                prefix = f"exp.{side}.{fmt}."
+                d = {"codes": layer_tensors[prefix + "codes"].to(device).contiguous()}
+                if fmt == "nvfp4r":
+                    d["block_scales"] = layer_tensors[prefix + "block_scales"].to(device).contiguous()
+                    d["outer"] = layer_tensors[prefix + "outer"].to(device).contiguous()
+                    d["s_blk"] = layer_tensors[prefix + "s_blk"].to(device=device, dtype=torch.float32).contiguous()
+                else:
+                    d["scales"] = layer_tensors[prefix + "scales"].to(device).contiguous()
+                    if side == "dn":
+                        bits = layer_tensors[prefix + "s_in_bits"]
+                        d["s_in"] = torch.from_numpy(unpack_signs_np(bits, self.I)).to(device=device, dtype=torch.float32).contiguous()
+                    signs = self._output_signs(side, fmt, layer_tensors.get(prefix + "s_out_bits"), width)
+                    if signs is not None:
+                        d["s_out"] = signs
+                slabs[fmt] = d
 
         # Build zero-sync single-launch MoESideGEMV for whole-RAM CUDA decode
         self._fast_moe = False
         if device.type == "cuda" and not self.is_split:
-            self._init_fast_cuda_moe(em, luts, device)
+            self._init_fast_cuda_moe(em, device)
 
-    def _init_fast_cuda_moe(self, em: dict[str, Any], luts: dict[str, torch.Tensor], device: torch.device) -> None:
+    def _output_signs(self, side: str, fmt: str, bits: torch.Tensor | np.ndarray | None, width: int) -> torch.Tensor | None:
+        # Cold-only formats can be absent from split metadata. Their payload decides the default.
+        if bits is None or fmt in self._disabled_out_rot[side]:
+            return None
+        return torch.from_numpy(unpack_signs_np(bits, width)).to(device=self.device, dtype=torch.float32).contiguous()
+
+    def _init_fast_cuda_moe(self, em: dict[str, Any], device: torch.device) -> None:
         from ..inkling.gemv import MoESideGEMV
 
         gu_non_nv = [f for f in em["gu_formats"] if f != "nvfp4r"]
         dn_non_nv = [f for f in em["dn_formats"] if f != "nvfp4r"]
-        if len(gu_non_nv) > 4 or len(dn_non_nv) > 4:
+        if max(len(gu_non_nv), len(dn_non_nv)) > MoESideGEMV.NV_SLAB:
             return
         if not all(_can_use_dense_stage(f, self.H, device) for f in gu_non_nv):
             return
         if not all(_can_use_dense_stage(f, self.I, device) for f in dn_non_nv):
             return
 
-        def _build_side(slabs_dict, non_nv_fmts, fmt_arr, slot_arr, m_dim, n_dim, has_s_in: bool):
+        def _build_side(slabs_dict, luts, non_nv_fmts, fmt_arr, slot_arr, m_dim, n_dim, has_s_in: bool):
             fmt_to_slab = {f: idx for idx, f in enumerate(non_nv_fmts)}
             slabs_list = []
             for f in non_nv_fmts:
@@ -612,8 +648,9 @@ class PackedQwen4MoE:
 
             slab_of = np.zeros(self.E, dtype=np.int32)
             loc_of = np.zeros(self.E, dtype=np.int32)
-            is_nv = np.zeros(self.E, dtype=bool)
-            s_out_all = torch.ones((self.E, m_dim), dtype=torch.float32, device=device)
+            rotated = np.array(["s_out" in slabs_dict[ID_TO_FMT[int(fid)]] for fid in fmt_arr], dtype=bool)
+            s_out_all = torch.ones((self.E, m_dim), dtype=torch.float32, device=device) if rotated.any() else None
+            out_mask = torch.from_numpy(rotated).to(device) if s_out_all is not None and not rotated.all() else None
             s_in_all = torch.ones((self.E, n_dim), dtype=torch.float32, device=device) if has_s_in else None
             s_blk_all = torch.ones((self.E, 16), dtype=torch.float32, device=device) if has_nv else None
 
@@ -623,11 +660,11 @@ class PackedQwen4MoE:
                 loc_of[e] = loc
                 if f == "nvfp4r":
                     slab_of[e] = MoESideGEMV.NV_SLAB
-                    is_nv[e] = True
                     s_blk_all[e] = slabs_dict["nvfp4r"]["s_blk"][loc]
                 else:
                     slab_of[e] = fmt_to_slab[f]
-                    s_out_all[e] = slabs_dict[f]["s_out"][loc]
+                    if rotated[e]:
+                        s_out_all[e] = slabs_dict[f]["s_out"][loc]
                     if has_s_in:
                         s_in_all[e] = slabs_dict[f]["s_in"][loc]
 
@@ -638,15 +675,26 @@ class PackedQwen4MoE:
                 m_dim, n_dim,
                 nvfp4=nv_tup,
             )
-            return side, s_out_all, s_in_all, s_blk_all, torch.from_numpy(is_nv).to(device), has_nv
+            return side, s_out_all, s_in_all, s_blk_all, out_mask, has_nv
 
         (
-            self._gu_side, self._gu_s_out_all, _, self._gu_s_blk_all, self._gu_is_nv, self._gu_has_nv,
-        ) = _build_side(self.gu_slabs, gu_non_nv, self.gu_fmt, self.gu_slot, 2 * self.I, self.H, has_s_in=False)
+            self._gu_side, self._gu_s_out_all, _, self._gu_s_blk_all, self._gu_out_mask, self._gu_has_nv,
+        ) = _build_side(self.gu_slabs, self.gu_luts, gu_non_nv, self.gu_fmt, self.gu_slot, 2 * self.I, self.H, has_s_in=False)
         (
-            self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_is_nv, self._dn_has_nv,
-        ) = _build_side(self.dn_slabs, dn_non_nv, self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
+            self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_out_mask, self._dn_has_nv,
+        ) = _build_side(self.dn_slabs, self.dn_luts, dn_non_nv, self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
         self._fast_moe = True
+
+    @staticmethod
+    def _rotate_expert_output(y: torch.Tensor, eids: torch.Tensor, signs: torch.Tensor | None,
+                              mask: torch.Tensor | None) -> torch.Tensor:
+        if signs is None:
+            return y
+        signs = signs.index_select(0, eids)
+        if mask is None:
+            return _fast_rht_out(y.unsqueeze(1), signs).squeeze(1)
+        from ..inkling.rht import rht
+        return rht(y.unsqueeze(1), signs, out=True, mask=mask.index_select(0, eids)).squeeze(1)
 
     def _run_one_expert(self, e: int, x_e: torch.Tensor, xr_gu: torch.Tensor) -> torch.Tensor:
         gf = ID_TO_FMT[int(self.gu_fmt[e])]
@@ -663,13 +711,10 @@ class PackedQwen4MoE:
                     block_scales=gs["block_scales"][g_sl], outer=gs["outer"][g_sl : g_sl + 1], s_blk=gs["s_blk"][g_sl],
                 )
             else:
-                if x_e.is_cuda and x_e.shape[0] <= 4:
-                    from ..inkling.gemv import packed_gemv
-                    gu_y = packed_gemv(xr_gu, gs["codes"][g_sl], gs["scales"][g_sl], gf, 2 * self.I, self.H, self.luts[gf])
-                else:
-                    W = decode_trellis(gs["codes"][g_sl], gs["scales"][g_sl], self.luts[gf], self.H, gf) if gf.startswith("rtr") else decode_lm(gs["codes"][g_sl], gs["scales"][g_sl], self.luts[gf], 2 * self.I, self.H, int(gf[2:]))
-                    gu_y = F.linear(xr_gu.float(), W)
-                gu_out = _fast_rht_out(gu_y, gs["s_out"][g_sl]).to(x_e.dtype)
+                gu_out = _packed_matvec_or_matmul(
+                    xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl], self.gu_luts[gf], 2 * self.I, self.H,
+                    s_out=gs["s_out"][g_sl] if "s_out" in gs else None, pre_rotated=True,
+                ).to(x_e.dtype)
             gate, up = gu_out.chunk(2, dim=-1)
             mid = F.silu(gate) * up
             if df == "nvfp4r":
@@ -678,8 +723,8 @@ class PackedQwen4MoE:
                     block_scales=ds["block_scales"][d_sl], outer=ds["outer"][d_sl : d_sl + 1], s_blk=ds["s_blk"][d_sl],
                 )
             return _packed_matvec_or_matmul(
-                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.luts[df], self.H, self.I,
-                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl],
+                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.dn_luts[df], self.H, self.I,
+                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
             )
 
         assert self.cold_store is not None
@@ -696,14 +741,11 @@ class PackedQwen4MoE:
         else:
             c_t = torch.from_numpy(gu_d["codes"]).to(self.device)
             s_t = torch.from_numpy(gu_d["scales"]).to(self.device)
-            so_t = torch.from_numpy(unpack_signs_np(gu_d["s_out_bits"], 2 * self.I)).to(device=self.device, dtype=torch.float32)
-            if x_e.is_cuda and x_e.shape[0] <= 4:
-                from ..inkling.gemv import packed_gemv
-                gu_y = packed_gemv(xr_gu, c_t, s_t, gf, 2 * self.I, self.H, self.luts[gf])
-            else:
-                W = decode_trellis(c_t, s_t, self.luts[gf], self.H, gf) if gf.startswith("rtr") else decode_lm(c_t, s_t, self.luts[gf], 2 * self.I, self.H, int(gf[2:]))
-                gu_y = F.linear(xr_gu.float(), W)
-            gu_out = _fast_rht_out(gu_y, so_t).to(x_e.dtype)
+            so_t = self._output_signs("gu", gf, gu_d.get("s_out_bits"), 2 * self.I)
+            gu_out = _packed_matvec_or_matmul(
+                xr_gu, gf, c_t, s_t, self.gu_luts[gf], 2 * self.I, self.H,
+                s_out=so_t, pre_rotated=True,
+            ).to(x_e.dtype)
         gate, up = gu_out.chunk(2, dim=-1)
         mid = F.silu(gate) * up
         if df == "nvfp4r":
@@ -718,9 +760,9 @@ class PackedQwen4MoE:
             mid, df,
             torch.from_numpy(dn_d["codes"]).to(self.device),
             torch.from_numpy(dn_d["scales"]).to(self.device),
-            self.luts[df], self.H, self.I,
+            self.dn_luts[df], self.H, self.I,
             s_in=torch.from_numpy(unpack_signs_np(dn_d["s_in_bits"], self.I)).to(device=self.device, dtype=torch.float32),
-            s_out=torch.from_numpy(unpack_signs_np(dn_d["s_out_bits"], self.H)).to(device=self.device, dtype=torch.float32),
+            s_out=self._output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
         )
 
     def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -756,22 +798,18 @@ class PackedQwen4MoE:
                     xr_rep = xr_s.repeat_interleave(K, dim=0)
                     x_nv = _block16_rht_in(x_rep, self._gu_s_blk_all.index_select(0, eids_l))
                     gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw=x_nv)
-                    gu_rot = _fast_rht_out(gu_y.unsqueeze(1), self._gu_s_out_all.index_select(0, eids_l)).squeeze(1)
-                    gu_out = torch.where(self._gu_is_nv.index_select(0, eids_l).unsqueeze(-1), gu_y, gu_rot).to(x_s.dtype)
                 else:
                     gu_y = self._gu_side(xr_s, eids, x_div=K)
-                    gu_out = _fast_rht_out(gu_y.unsqueeze(1), self._gu_s_out_all.index_select(0, eids_l)).squeeze(1).to(x_s.dtype)
+                gu_out = self._rotate_expert_output(gu_y, eids_l, self._gu_s_out_all, self._gu_out_mask).to(x_s.dtype)
 
                 mid = fused_swiglu_split(gu_out)  # [n_s*K, I]
                 xr_dn = _fast_rht_in(mid.unsqueeze(1), self._dn_s_in_all.index_select(0, eids_l)).squeeze(1)
                 if self._dn_has_nv:
                     mid_nv = _block16_rht_in(mid, self._dn_s_blk_all.index_select(0, eids_l))
                     dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw=mid_nv)
-                    dn_rot = _fast_rht_out(dn_y.unsqueeze(1), self._dn_s_out_all.index_select(0, eids_l)).squeeze(1)
-                    dn_out = torch.where(self._dn_is_nv.index_select(0, eids_l).unsqueeze(-1), dn_y, dn_rot).to(x_s.dtype)
                 else:
                     dn_y = self._dn_side(xr_dn, eids, x_div=1)
-                    dn_out = _fast_rht_out(dn_y.unsqueeze(1), self._dn_s_out_all.index_select(0, eids_l)).squeeze(1).to(x_s.dtype)
+                dn_out = self._rotate_expert_output(dn_y, eids_l, self._dn_s_out_all, self._dn_out_mask).to(x_s.dtype)
 
                 return (dn_out.view(n_s, K, H).float() * w_s.float().unsqueeze(-1)).sum(dim=1).to(x_s.dtype)
 

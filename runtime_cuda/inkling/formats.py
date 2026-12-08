@@ -2,10 +2,11 @@
 
 A port of the format as `runtime_mlx/inkling/kernels.py` and `model.py` define it:
 
-- Trellis codes (`ht1..ht3`, `rtr1..rtr4`): each row is a little-endian stream of uint32 words. For the group of `g`
-  columns starting at column `j` (last column `j + g - 1`), the 12-bit state is the window starting at bit
-  `(n - 1 - last) * k`. Bits past the last word read as zero. The table index is the state itself (`rtr*`) or
-  `(state * 0x9E3779B1 mod 2^32) >> (32 - log2 K)` (`ht*`). The group's `g` values are `lut[idx]`, times the row scale.
+- Each trellis row is a little-endian stream of uint32 words, zero-extended at the high end. The 12-bit state for a
+  scalar `rtr*` weight starts above all the bits assigned to later columns by its repeating step widths. It indexes
+  the 4,096-entry table directly. For a fixed-width hashed group ending at column `last`, the state starts at
+  `(n - 1 - last) * k` and indexes the table via `(state * 0x9E3779B1 mod 2^32) >> (32 - log2 K)`.
+  Both decoders multiply the table values by the row scale in float32.
 - Lloyd-Max codes (`lm6`, `lm8`): one index per weight, row-major; `lm6` packs 4 indices into 3 bytes. The value is
   `levels[idx]` times the row scale.
 - NVFP4 experts (format id 7, upstream 5106923): row-major E2M1 nibbles, low nibble first (`[E, m, n/2]` uint8), one
@@ -24,7 +25,10 @@ from functools import lru_cache
 import numpy as np
 import torch
 
-from ..format_metadata import E2M1, EXPERT_FIDS, FMT_PARAMS, HASH_MULT_U32, ID_TO_FMT, NVFP4_FID, e4m3_table_np
+from ..format_metadata import (
+    E2M1, EXPERT_FIDS, FMT_PARAMS, HASH_MULT_U32, ID_TO_FMT, NVFP4_FID, PERIODIC_RTR_KSEQ,
+    e4m3_table_np, is_rtr_fmt, rtr_period_offsets, rtr_wpr,
+)
 
 _MASK32 = 0xFFFFFFFF
 
@@ -136,14 +140,21 @@ def rht_out(y: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 # ----------------------------------------------------------------------------- Code decoders
 
-def trellis_states(codes: torch.Tensor, n: int, k: int, g: int) -> torch.Tensor:
-    """12-bit states `[..., m, n // g]` (int64) from codes `[..., m, n*k/32]` (int32 or uint32 bit patterns)."""
+def trellis_states(codes: torch.Tensor, n: int, k: int | str, g: int) -> torch.Tensor:
+    """Extract 12-bit states from the reversed stream, zero-extending each row independently."""
+    if isinstance(k, str):
+        steps = PERIODIC_RTR_KSEQ[k]
+        wpr = rtr_wpr(n, k)
+        base = torch.arange(n // len(steps) - 1, -1, -1, device=codes.device) * sum(steps)
+        bp = base if len(steps) == 1 else torch.stack([base + off for off in rtr_period_offsets(steps)], dim=1).reshape(n)
+    else:
+        wpr = (n * k) // 32
+        last = torch.arange(g - 1, n, g, device=codes.device, dtype=torch.int64)
+        bp = (n - 1 - last) * k
     w = codes.to(torch.int64) & _MASK32
-    wpr = w.shape[-1]
-    assert wpr == (n * k) // 32, (wpr, n, k)
+    if w.shape[-1] != wpr:
+        raise ValueError(f"Expected {wpr} words per row, got {w.shape[-1]}")
     w = torch.cat([w, torch.zeros_like(w[..., :1])], dim=-1)  # bits past the end read as zero
-    last = torch.arange(g - 1, n, g, device=codes.device, dtype=torch.int64)
-    bp = (n - 1 - last) * k
     wi, off = bp >> 5, bp & 31
     pair = w[..., wi] | (w[..., wi + 1] << 32)
     return (pair >> off) & 4095
@@ -159,7 +170,7 @@ def trellis_indices(states: torch.Tensor, K: int, hash_mult: int) -> torch.Tenso
 def decode_trellis(codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, n: int, fmt: str) -> torch.Tensor:
     """Dense `Q * scale` `[..., m, n]` in float32 (still in the rotated basis)."""
     k, g, K, hmult = FMT_PARAMS[fmt]
-    idx = trellis_indices(trellis_states(codes, n, k, g), K, hmult)
+    idx = trellis_indices(trellis_states(codes, n, fmt if is_rtr_fmt(fmt) else k, g), K, hmult)
     vals = lut.float().reshape(K, g)[idx]  # [..., m, n/g, g]
     W = vals.reshape(*idx.shape[:-1], n)
     return W * scales.float()[..., None]

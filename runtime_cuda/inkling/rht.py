@@ -23,13 +23,13 @@ _CUDA_FWHT_SRC = r"""
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 
-template <int K, bool OUT>
+template <int K, bool OUT, bool MASKED = false>
 __global__ void fwht_pow2_kernel(
     const float* __restrict__ X,
     const float* __restrict__ S,
     float* __restrict__ Y,
     int T_div, int64_t stride_x, int64_t stride_y, int64_t stride_s,
-    float inv_sqrt_n
+    float inv_sqrt_n, const bool* __restrict__ mask
 ) {
     constexpr int N = 256 * K;
     constexpr int M = 32 * K;
@@ -44,6 +44,14 @@ __global__ void fwht_pow2_kernel(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int base = tid * K;
+
+    if constexpr (MASKED) {
+        if (!mask[s_row]) {
+            #pragma unroll
+            for (int j = 0; j < K; ++j) yrow[base + j] = xrow[base + j];
+            return;
+        }
+    }
 
     float reg[K];
     #pragma unroll
@@ -120,7 +128,7 @@ __global__ void fwht_pow2_kernel(
 
 void launch_fwht_pow2(
     torch::Tensor x, torch::Tensor signs, torch::Tensor y,
-    int T_div, float inv_sqrt_n, bool is_out
+    int T_div, float inv_sqrt_n, bool is_out, std::optional<torch::Tensor> mask
 ) {
     int rows = x.size(0);
     int n = x.size(1);
@@ -130,10 +138,12 @@ void launch_fwht_pow2(
     float* yp = y.data_ptr<float>();
     dim3 grid(rows), block(256);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const bool* mp = mask ? mask->data_ptr<bool>() : nullptr;
 
     #define DISPATCH_K(KVAL) \
-        if (is_out) fwht_pow2_kernel<KVAL, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n); \
-        else fwht_pow2_kernel<KVAL, false><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n);
+        if (mp) fwht_pow2_kernel<KVAL, true, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, mp); \
+        else if (is_out) fwht_pow2_kernel<KVAL, true><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr); \
+        else fwht_pow2_kernel<KVAL, false><<<grid, block, 0, stream>>>(xp, sp, yp, T_div, sx, sy, ss, inv_sqrt_n, nullptr);
 
     if (n == 256) { DISPATCH_K(1); }
     else if (n == 512) { DISPATCH_K(2); }
@@ -157,8 +167,8 @@ def _get_cuda_fwht():
     try:
         from torch.utils.cpp_extension import load_inline
         _CUDA_FWHT_MOD = load_inline(
-            name="lamq_cuda_fwht_v1",
-            cpp_sources="void launch_fwht_pow2(torch::Tensor x, torch::Tensor signs, torch::Tensor y, int T_div, float inv_sqrt_n, bool is_out);",
+            name="lamq_cuda_fwht_v2",
+            cpp_sources="void launch_fwht_pow2(torch::Tensor x, torch::Tensor signs, torch::Tensor y, int T_div, float inv_sqrt_n, bool is_out, std::optional<torch::Tensor> mask);",
             cuda_sources=_CUDA_FWHT_SRC,
             functions=["launch_fwht_pow2"],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
@@ -173,12 +183,16 @@ def _get_cuda_fwht():
 @triton.jit
 def _fwht_pow2_kernel(
     X, S, Y, T, stride_x, stride_y, stride_s, inv_sqrt_n,
-    N: tl.constexpr, HALF: tl.constexpr, LOGN: tl.constexpr, OUT: tl.constexpr,
+    N: tl.constexpr, HALF: tl.constexpr, LOGN: tl.constexpr, OUT: tl.constexpr, Mask=None,
 ):
     r = tl.program_id(0).to(tl.int64)
     s_row = r // T
     offs = tl.arange(0, N)
     v = tl.load(X + r * stride_x + offs).to(tl.float32)
+    if Mask is not None:
+        if not tl.load(Mask + s_row):
+            tl.store(Y + r * stride_y + offs, v)
+            return
     if not OUT:
         v = v * tl.load(S + s_row * stride_s + offs).to(tl.float32)
     for _ in tl.static_range(LOGN):
@@ -194,7 +208,7 @@ def _fwht_pow2_kernel(
 @triton.jit
 def _rht_kernel(
     X, S, A, B, Y, T, stride_x, stride_y, stride_s, inv_sqrt_n,
-    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr,
+    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr, Mask=None,
 ):
     r = tl.program_id(0).to(tl.int64)
     jb = tl.program_id(1)
@@ -206,6 +220,12 @@ def _rht_kernel(
     kb = tl.arange(0, BP)
     kb_ok = kb < b
     i = ib * IB + tl.arange(0, IB)
+    oidx = i[:, None] * b + j[None, :]
+    if Mask is not None:
+        if not tl.load(Mask + s_row):
+            raw = tl.load(X + r * stride_x + oidx, mask=j_ok[None, :], other=0.0)
+            tl.store(Y + r * stride_y + oidx, raw, mask=j_ok[None, :])
+            return
     if OUT:
         Bp = tl.load(B + kb[:, None] * b + j[None, :], mask=kb_ok[:, None] & j_ok[None, :], other=0.0)
     else:
@@ -223,7 +243,6 @@ def _rht_kernel(
         else:
             Ap = tl.load(A + i[:, None] * a + kr[None, :])
         acc = tl.dot(Ap, W, acc, input_precision="tf32x3")
-    oidx = i[:, None] * b + j[None, :]
     z = acc * inv_sqrt_n
     if OUT:
         z = z * tl.load(S + s_row * stride_s + oidx, mask=j_ok[None, :], other=0.0)
@@ -242,9 +261,10 @@ def _factors(n: int, device):
     return _FACT[key]
 
 
-def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
+def rht(x: torch.Tensor, signs: torch.Tensor, out: bool, mask: torch.Tensor | None = None) -> torch.Tensor:
     """x `[S, T, n]` (or `[T, n]`), signs `[S, n]` (or `[n]`): `x[s] @ R_in(signs[s]).T` (out=False) or
-    `x[s] @ R_out(signs[s])` (out=True). Returns float32 of x's shape."""
+    `x[s] @ R_out(signs[s])` (out=True). An optional boolean mask [S] bypasses the
+    output transform for false slots. Returns float32 of x's shape."""
     shape = x.shape
     n = shape[-1]
     if x.dim() == 2:
@@ -252,6 +272,10 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
     S, T = x.shape[0], x.shape[1]
     signs = signs.reshape(-1, n)
     assert signs.shape[0] in (1, S)
+    if mask is not None:
+        assert out and signs.shape[0] == S and mask.shape == (S,)
+        assert mask.device == x.device and mask.dtype == torch.bool
+        mask = mask.contiguous()
     x2 = x.reshape(S * T, n)
     if x2.dtype != torch.float32 or x2.stride(-1) != 1:
         x2 = x2.float().contiguous()
@@ -264,7 +288,7 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
         mod = _get_cuda_fwht()
         if mod is not None:
             with torch.cuda.device(x.device):
-                mod.launch_fwht_pow2(x2, signs, y, int(t_div), float(1.0 / math.sqrt(n)), bool(out))
+                mod.launch_fwht_pow2(x2, signs, y, int(t_div), float(1.0 / math.sqrt(n)), bool(out), mask)
             return y.reshape(shape)
         if n <= 2048:
             logn = n.bit_length() - 1
@@ -272,7 +296,7 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
             with torch.cuda.device(x.device):
                 _fwht_pow2_kernel[(S * T,)](
                     x2, signs, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
-                    1.0 / math.sqrt(n), N=n, HALF=n // 2, LOGN=logn, OUT=out,
+                    1.0 / math.sqrt(n), N=n, HALF=n // 2, LOGN=logn, OUT=out, Mask=mask,
                     num_warps=nwarps,
                 )
             return y.reshape(shape)
@@ -281,14 +305,22 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool) -> torch.Tensor:
     a, b = A.shape[0], B.shape[0]
     if a < 16:
         # Smaller factorizations do not fill a tensor-core tile.
+        x3 = x2.reshape(S, T, n)
         transform = _rht_out if out else _rht_in
-        return transform(x2.reshape(S, T, n), signs[:, None, :], A, B).reshape(shape)
+        if mask is None:
+            return transform(x3, signs[:, None, :], A, B).reshape(shape)
+        # cuBLAS selects its reduction order from the full batch shape. Keep that shape
+        # under graph replay, padding bypassed slots so only rotated inputs enter cuBLAS.
+        active = mask[:, None, None]
+        padded = torch.where(active, x3, 0.0)
+        rotated = _rht_out(padded, signs[:, None, :], A, B)
+        return torch.where(active, rotated, x3).reshape(shape)
     assert a & (a - 1) == 0, a
     IB = min(a, 32)
     with torch.cuda.device(x.device):
         _rht_kernel[(S * T, triton.cdiv(b, 16), a // IB)](
             x2, signs, A, B, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
-            1.0 / math.sqrt(n), a=a, b=b, BP=max(16, triton.next_power_of_2(b)), IB=IB, KC=min(a, 32), OUT=out,
+            1.0 / math.sqrt(n), a=a, b=b, BP=max(16, triton.next_power_of_2(b)), IB=IB, KC=min(a, 32), OUT=out, Mask=mask,
             num_warps=4,
         )
     return y.reshape(shape)

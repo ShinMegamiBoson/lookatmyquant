@@ -25,8 +25,9 @@ import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -36,10 +37,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runtime_cuda.qwen4.codec import ID_TO_FMT
+from runtime_cuda.qwen4.codec import (
+    ID_TO_FMT, decode_trellis_np, fwht_pow2_np, is_rtr_fmt, rtr_wpr,
+)
 
 FMT_TO_ID = {v: k for k, v in ID_TO_FMT.items()}
 PLE_BLOCK_ROWS = 4096
+PERIODIC_FORMATS = ("rtr1p5", "rtr2p25", "rtr2p5", "rtr2p75", "rtr3p5", "rtr5")
 
 
 def _signs_from_seed(n: int, seed: int) -> np.ndarray:
@@ -110,19 +114,24 @@ def _ple_row_nbytes(fmt: str, dim: int) -> int:
         return (5 * dim) // 8 + 2
     if fmt == "lm8":
         return dim + 2
-    if fmt.startswith("rtr"):
-        k = int(fmt[-1])
-        return (dim * k) // 8 + 2
+    if is_rtr_fmt(fmt):
+        return rtr_wpr(dim, fmt) * 4 + 2
     raise ValueError(fmt)
 
 
 def _make_mini_qwen4_fixture(
     base_dir: Path, *,
-    expert_formats: tuple[str, ...] = ("rtr3", "rtr2", "rtr4", "lm6", "lm5", "lm4", "lm8", "nvfp4r"),
+    expert_formats: tuple[str, ...] | None = None,
+    periodic: bool = False,
+    v4_layout: bool = False,
 ) -> tuple[Path, Path, Path]:
     """Create tiny valid `qwen4-packed-1`, `qwen4-packed-1-split`, and `qwen4-drafter-nvfp4r-1` dirs."""
     torch.manual_seed(2026)
     rng = np.random.default_rng(2026)
+    periodic = periodic or v4_layout
+    if expert_formats is None:
+        expert_formats = ((*PERIODIC_FORMATS, "rtr2", "rtr4") if periodic else
+                          ("rtr3", "rtr2", "rtr4", "lm6", "lm5", "lm4", "lm8", "nvfp4r"))
 
     whole_dir = base_dir / "qwen4_whole"
     split_dir = base_dir / "qwen4_split"
@@ -132,19 +141,18 @@ def _make_mini_qwen4_fixture(
     drafter_dir.mkdir(parents=True)
 
     V = 256
-    H = 64
+    H = 256 if periodic else 64
     HC = 4
-    HC_LR = 32
+    HC_LR = 128 if periodic else 32
     N_LAYERS = 4
     E = 8
     TOP_K = 2
-    I_MOE = 32
-    I_SH = 32
+    I_MOE = I_SH = 256 if periodic else 32
     LIN_KH, LIN_VH, LIN_DK, LIN_DV = 2, 4, 32, 32
     FA_QH, FA_KVH, FA_HD = 4, 2, 64
     IDX_NH, IDX_KVH, IDX_HD = 2, 1, 32
     PLE_HEADS_PER_NG = 2
-    PLE_DIM = 32
+    PLE_DIM = 128 if periodic else 32
     PLE_EMBED_DIM = 4 * PLE_DIM
     PLE_NROWS = 512
 
@@ -196,6 +204,9 @@ def _make_mini_qwen4_fixture(
         luts[f"rtr{k}"] = torch.linspace(-1.5, 1.5, 1 << 12, dtype=torch.float32)
     for k in (4, 5, 6, 8):
         luts[f"lm{k}"] = torch.linspace(-1.5, 1.5, 1 << k, dtype=torch.float32)
+    if periodic:
+        for fmt in PERIODIC_FORMATS:
+            luts[fmt] = torch.from_numpy(rng.normal(0, 0.5, 4096).astype(np.float16))
     st_save_pt(luts, str(whole_dir / "luts.safetensors"))
     st_save_pt(luts, str(split_dir / "luts.safetensors"))
 
@@ -214,9 +225,8 @@ def _make_mini_qwen4_fixture(
                 "outer": torch.from_numpy(outer),
                 "s_blk": torch.from_numpy(s_blk),
             }
-        if fmt.startswith("rtr"):
-            b = int(fmt[-1])
-            n_words = (n * b) // 32
+        if is_rtr_fmt(fmt):
+            n_words = rtr_wpr(n, fmt)
             codes = r.integers(0, 1 << 32, size=(m, n_words), dtype=np.uint32).view(np.int32)
             scales = (0.02 + 0.02 * r.random(m)).astype(np.float16)
             pd: dict[str, torch.Tensor] = {
@@ -244,6 +254,14 @@ def _make_mini_qwen4_fixture(
 
     for stem, bfmts in (("embed", ("fp16", "lm8", "rtr3")), ("head", ("fp16", "lm6", "rtr2"))):
         bsizes = (32, 96, 128)
+        if v4_layout:
+            if stem == "embed":
+                bfmts, bsizes = ("fp16",), (V,)
+            else:
+                bfmts, bsizes = ("rtr4", "rtr5"), (96, V - 96)
+        elif periodic:
+            bfmts = PERIODIC_FORMATS
+            bsizes = (32, 32, 32, 32, 64, 64)
         perm = torch.randperm(V)
         r2b = np.zeros(V, dtype=np.uint8)
         r2l = np.zeros(V, dtype=np.int32)
@@ -257,6 +275,8 @@ def _make_mini_qwen4_fixture(
             r2l[rows.numpy()] = np.arange(sz, dtype=np.int32)
             tdict[f"b{kb}.rows"] = rows.to(torch.int32)
             pd = _quant_pack(sz, H, fm, seed=700 + kb, in_seed=700 + kb, out_rot=False)
+            if periodic and is_rtr_fmt(fm) and kb % 2 == 0:
+                pd["lut"] = -luts[fm]
             for k, v in pd.items():
                 tdict[f"b{kb}.{k}"] = v
             bmeta.append({"bucket": kb, "fmt": fm, "rows": sz})
@@ -269,7 +289,7 @@ def _make_mini_qwen4_fixture(
         (split_dir / f"{stem}_meta.json").write_text(json.dumps(meta, indent=2))
 
     # PLE n-gram table (512 x 32 across 4 buckets: fp16, lm6, rtr2, mean)
-    ple_fmts = ("fp16", "lm6", "rtr2", "mean")
+    ple_fmts = ("fp16", "lm6", "rtr2p25" if periodic else "rtr2", "mean")
     ple_sizes = (64, 128, 192, 128)
     ple_perm = rng.permutation(PLE_NROWS)
     ple_bids = np.empty(PLE_NROWS, dtype=np.uint8)
@@ -325,7 +345,7 @@ def _make_mini_qwen4_fixture(
     ram_mask[:, :4] = True
     split_steering["split.ram_mask"] = torch.from_numpy(ram_mask.astype(np.uint8))
 
-    lin_fmts = ["lm8", "lm6", "lm5", "lm4", "rtr4", "rtr3", "rtr2", "nvfp4r"]
+    lin_fmts = PERIODIC_FORMATS if periodic else ("lm8", "lm6", "lm5", "lm4", "rtr4", "rtr3", "rtr2", "nvfp4r")
     fmt_i = 0
 
     for li in range(N_LAYERS):
@@ -338,6 +358,8 @@ def _make_mini_qwen4_fixture(
             fm = lin_fmts[fmt_i % len(lin_fmts)]
             fmt_i += 1
             pd = _quant_pack(m, n, fm, seed=100 * li + fmt_i, in_seed=100 * li + 7, out_rot=False)
+            if periodic and fmt_i % 2 == 0:
+                pd["lut"] = torch.roll(luts[fm], fmt_i)
             for k, v in pd.items():
                 lt[f"lin.{sub}.{k}"] = v
             info: dict[str, Any] = {"fmt": fm, "shape": [m, n], "out_rot": False}
@@ -416,8 +438,10 @@ def _make_mini_qwen4_fixture(
         for e in range(E):
             gf = expert_formats[e % len(expert_formats)]
             df = expert_formats[(e + 3) % len(expert_formats)]
-            gpd = _quant_pack(2 * I_MOE, H, gf, seed=gu_seed_in + 2 * e, in_seed=gu_seed_in, out_rot=(gf != "nvfp4r"))
-            dpd = _quant_pack(H, I_MOE, df, seed=gu_seed_in + 2 * e + 1, in_seed=gu_seed_in + 2 * e + 2, out_rot=(df != "nvfp4r"))
+            gpd = _quant_pack(2 * I_MOE, H, gf, seed=gu_seed_in + 2 * e, in_seed=gu_seed_in,
+                              out_rot=not v4_layout and gf != "nvfp4r")
+            dpd = _quant_pack(H, I_MOE, df, seed=gu_seed_in + 2 * e + 1, in_seed=gu_seed_in + 2 * e + 2,
+                              out_rot=not v4_layout and df != "nvfp4r")
             gu_fmt_arr[e] = FMT_TO_ID[gf]
             gu_slot_arr[e] = len(gu_bkts.setdefault(gf, []))
             gu_bkts[gf].append((e, gpd))
@@ -432,6 +456,8 @@ def _make_mini_qwen4_fixture(
 
         gu_meta_f, dn_meta_f = {}, {}
         for fm, items in sorted(gu_bkts.items()):
+            if periodic and fm in PERIODIC_FORMATS:
+                lt[f"exp.gu.{fm}.lut"] = -luts[fm]
             lt[f"exp.gu.{fm}.eids"] = torch.tensor([e for e, _ in items], dtype=torch.int32)
             lt[f"exp.gu.{fm}.codes"] = torch.stack([d["codes"] for _, d in items])
             if fm == "nvfp4r":
@@ -440,11 +466,14 @@ def _make_mini_qwen4_fixture(
                 lt[f"exp.gu.{fm}.s_blk"] = torch.stack([d["s_blk"] for _, d in items])
             else:
                 lt[f"exp.gu.{fm}.scales"] = torch.stack([d["scales"] for _, d in items])
+            if "s_out" in items[0][1]:
                 lt[f"exp.gu.{fm}.s_out_bits"] = torch.from_numpy(
                     np.ascontiguousarray(_pack_signs(np.stack([d["s_out"].numpy() for _, d in items])))
                 )
-            gu_meta_f[fm] = {"count": len(items), "out_rot": fm != "nvfp4r"}
+            gu_meta_f[fm] = {"count": len(items), "out_rot": "s_out" in items[0][1]}
         for fm, items in sorted(dn_bkts.items()):
+            if periodic and fm in PERIODIC_FORMATS:
+                lt[f"exp.dn.{fm}.lut"] = luts[fm].flip([0])
             lt[f"exp.dn.{fm}.eids"] = torch.tensor([e for e, _ in items], dtype=torch.int32)
             lt[f"exp.dn.{fm}.codes"] = torch.stack([d["codes"] for _, d in items])
             if fm == "nvfp4r":
@@ -456,10 +485,11 @@ def _make_mini_qwen4_fixture(
                 lt[f"exp.dn.{fm}.s_in_bits"] = torch.from_numpy(
                     np.ascontiguousarray(_pack_signs(np.stack([d["s_in"].numpy() for _, d in items])))
                 )
+            if "s_out" in items[0][1]:
                 lt[f"exp.dn.{fm}.s_out_bits"] = torch.from_numpy(
                     np.ascontiguousarray(_pack_signs(np.stack([d["s_out"].numpy() for _, d in items])))
                 )
-            dn_meta_f[fm] = {"count": len(items), "out_rot": fm != "nvfp4r"}
+            dn_meta_f[fm] = {"count": len(items), "out_rot": "s_out" in items[0][1]}
 
         lmeta["experts"] = {
             "num_experts": E, "hidden_size": H, "intermediate_size": I_MOE,
@@ -468,7 +498,7 @@ def _make_mini_qwen4_fixture(
         st_save_pt({k: v.contiguous() for k, v in lt.items()}, str(whole_dir / f"layer_{li:02d}_packed.safetensors"))
         (whole_dir / f"layer_{li:02d}_meta.json").write_text(json.dumps(lmeta, indent=2))
 
-        hot_t = {k: v for k, v in lt.items() if k.startswith("lin.") or k == "exp.gu.s_in"}
+        hot_t = {k: v for k, v in lt.items() if k.startswith("lin.") or k == "exp.gu.s_in" or k.endswith(".lut")}
         hot_t["exp.gu.fmt"] = lt["exp.gu.fmt"]
         hot_t["exp.dn.fmt"] = lt["exp.dn.fmt"]
         hot_gu_slot = np.full(E, -1, dtype=np.int32)
@@ -491,7 +521,7 @@ def _make_mini_qwen4_fixture(
                     fk = f"{pref_s}.{fm}.{suf}"
                     if fk in lt:
                         hot_t[fk] = lt[fk][slots].contiguous()
-                meta_s[fm] = {"count": len(pairs), "out_rot": fm != "nvfp4r"}
+                meta_s[fm] = {"count": len(pairs), "out_rot": f"{pref_s}.{fm}.s_out_bits" in lt}
         cold_idx = {}
         off = 0
         with (split_dir / f"layer_{li:02d}_cold.bin").open("wb") as fc:
@@ -500,11 +530,12 @@ def _make_mini_qwen4_fixture(
                 gs, ds = int(gu_slot_arr[e]), int(dn_slot_arr[e])
                 parts_spec, bufs = [], []
                 for side, fm, sl in (("gu", gf, gs), ("dn", df, ds)):
-                    ks = (
-                        ("codes", "block_scales", "outer", "s_blk")
-                        if fm == "nvfp4r"
-                        else (("codes", "scales", "s_out_bits") if side == "gu" else ("codes", "scales", "s_in_bits", "s_out_bits"))
-                    )
+                    if fm == "nvfp4r":
+                        ks = ("codes", "block_scales", "outer", "s_blk")
+                    else:
+                        ks = ("codes", "scales") if side == "gu" else ("codes", "scales", "s_in_bits")
+                        if f"exp.{side}.{fm}.s_out_bits" in lt:
+                            ks += ("s_out_bits",)
                     for suf in ks:
                         ten = lt[f"exp.{side}.{fm}.{suf}"][sl].contiguous()
                         raw = ten.reshape(-1).view(torch.uint8).numpy().tobytes() if ten.dtype != torch.uint8 else ten.numpy().tobytes()
@@ -565,6 +596,337 @@ def _make_mini_qwen4_fixture(
     (drafter_dir / "manifest.json").write_text(json.dumps({"format": "qwen4-drafter-nvfp4r-1"}, indent=2))
 
     return whole_dir, split_dir, drafter_dir
+
+
+class PeriodicQwen4Test(unittest.TestCase):
+    def test_masked_output_rotation_preserves_bits(self):
+        try:
+            import mlx.core as mx
+        except ImportError:
+            mx = None
+        if mx is not None:
+            from runtime_mlx.qwen4.model import _rot_apply_vec
+        if torch.cuda.is_available():
+            from runtime_cuda.inkling.rht import rht
+        elif mx is None:
+            self.skipTest("requires CUDA or Apple MLX")
+        rng = np.random.default_rng(907)
+        mask = np.array([False, True, True, False, True, False])
+        for n in (32, 64, 96, 128, 256, 512, 1024, 1152, 2048, 2304, 4096, 8192):
+            x = rng.standard_normal((6, 3, n)).astype(np.float32)
+            x[0, 0, :2] = [-0.0, np.nan]
+            signs = rng.choice([-1, 1], (6, n)).astype(np.float32)
+            if torch.cuda.is_available():
+                with self.subTest(backend="CUDA", width=n):
+                    v, s, enabled = (torch.from_numpy(a).cuda() for a in (x, signs, mask))
+                    want = torch.where(enabled[:, None, None], rht(v, s, True), v)
+                    got = rht(v, s, True, mask=enabled)
+                    self.assertTrue(torch.equal(got.view(torch.int32), want.view(torch.int32)))
+            if mx is not None:
+                with self.subTest(backend="Metal", width=n):
+                    v = mx.array(x.reshape(-1, n))
+                    s = mx.array(signs.repeat(3, axis=0))
+                    enabled = mx.array(mask.repeat(3))
+                    want = mx.where(enabled[:, None], _rot_apply_vec(v, s, True), v)
+                    got = _rot_apply_vec(v, s, True, mask=enabled)
+                    np.testing.assert_array_equal(np.array(got).view(np.uint32), np.array(want).view(np.uint32))
+
+    def test_metal_projections_and_mixed_slabs(self):
+        try:
+            import mlx.core as mx
+        except ImportError:
+            self.skipTest("requires Apple MLX")
+        from runtime_mlx.inkling.fast_kernels import DenseStage, FMT_ID, UnifiedMoESide, build_fast_luts
+        from runtime_mlx.inkling.kernels import trellis_dense_matmul, trellis_matvec
+        from runtime_mlx.qwen4.model import PackedQwen4LinearMLX, PackedQwen4LMHeadMLX
+
+        rng = np.random.default_rng(815)
+        m = 8
+        # Two matrices of the same format use different tables within a fused head.
+        fmts = (*PERIODIC_FORMATS, PERIODIC_FORMATS[0])
+        global_luts = {f: mx.array(rng.normal(size=4096).astype(np.float16)) for f in PERIODIC_FORMATS}
+        fast_luts = build_fast_luts(global_luts)
+        for n in (256, 512, 2048):
+            items, slabs, weights, linears, tables = [], [], [], [], []
+            signs = _signs_from_seed(n, n)
+            row_ids = rng.permutation(m * len(fmts)).reshape(len(fmts), m)
+            head_tensors, buckets = {}, []
+            for i, fmt in enumerate(fmts):
+                codes = rng.integers(0, 2**32, (m, rtr_wpr(n, fmt)), dtype=np.uint32)
+                scales = rng.uniform(0.01, 0.04, m).astype(np.float16)
+                lut = global_luts[fmt] if i % 2 else mx.array(rng.normal(size=4096).astype(np.float16))
+                tables.append(lut)
+                weights.append(decode_trellis_np(codes, scales, np.array(lut), n, fmt))
+                tensors = dict(codes=mx.array(codes.view(np.int32)), scales=mx.array(scales), s_in=mx.array(signs))
+                if i % 2 == 0:
+                    tensors["lut"] = lut
+                items.append(dict(fmt=fmt, m=m, **tensors))
+                linears.append(PackedQwen4LinearMLX(fmt, (m, n), tensors, global_luts, fast_luts))
+                head_tensors.update({f"b{i}.{k}": torch.from_numpy(np.array(v)) for k, v in tensors.items()})
+                head_tensors[f"b{i}.rows"] = torch.from_numpy(row_ids[i].astype(np.int32))
+                buckets.append(dict(bucket=i, fmt=fmt, rows=m))
+                if i < len(PERIODIC_FORMATS):
+                    slabs.append((FMT_ID[fmt], mx.array(codes[None]), mx.array(scales[None]), None, None))
+            stage = DenseStage(items, n, fast_luts)
+            overrides = {f: tables[i] for i, f in enumerate(PERIODIC_FORMATS) if "lut" in items[i]}
+            side_luts = build_fast_luts(overrides, base=fast_luts)
+            for f in set(PERIODIC_FORMATS) - overrides.keys():
+                self.assertIs(side_luts[f], fast_luts[f])
+            moe = UnifiedMoESide(
+                slabs, mx.array([s[0] for s in slabs]), mx.zeros(len(slabs), mx.uint32),
+                m, n, side_luts,
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "head_meta.json").write_text(json.dumps(dict(shape=[len(fmts) * m, n], buckets=buckets)))
+                st_save_pt(head_tensors, str(root / "head_packed.safetensors"))
+                head = PackedQwen4LMHeadMLX(root, global_luts, fast_luts)
+                for t in (1, 5):
+                    with self.subTest(n=n, t=t):
+                        x = rng.normal(0, 0.0625, (t, n)).astype(np.float16)
+                        want = [x.astype(np.float64) @ w.T for w in weights]
+                        got = stage.matmul_rotated_f16(mx.array(np.broadcast_to(x, (len(fmts), t, n))), t)
+                        np.testing.assert_allclose(np.array(got), np.concatenate(want, axis=-1), atol=1e-4, rtol=0)
+                        order = np.tile([4, 2, 0, 5, 1, 3], (t, 1))
+                        routed = moe(mx.array(x), mx.array(order.flatten().astype(np.uint32)), x_div=len(slabs))
+                        want_moe = np.stack([want[e][j] for j in range(t) for e in order[j]])
+                        np.testing.assert_allclose(np.array(routed), want_moe, atol=1e-4, rtol=0)
+                        # The packed model applies the input rotation itself.
+                        model_x = rng.integers(-8, 9, (t, n)).astype(np.float32) / np.float32(8 * np.sqrt(n))
+                        rotated = fwht_pow2_np(model_x * signs)
+                        want_head = np.empty((t, len(fmts) * m), np.float32)
+                        for i, fmt in enumerate(fmts):
+                            with self.subTest(fmt=fmt, bucket=i):
+                                raw = (mx.array(x, mx.float32), items[i]["codes"].view(mx.uint32),
+                                       items[i]["scales"], tables[i])
+                                mv = trellis_matvec(*raw, mx.zeros(t, mx.uint32), m, n, fmt, 1, 4096, 0)
+                                mm = trellis_dense_matmul(*raw, m, n, fmt, 1, 4096, 0)
+                                for y in (mv, mm):
+                                    np.testing.assert_allclose(np.array(y), want[i], atol=1e-4, rtol=0)
+                                linear_ref = rotated.astype(np.float64) @ weights[i].T
+                                np.testing.assert_allclose(np.array(linears[i](mx.array(model_x))), linear_ref,
+                                                           atol=1e-4, rtol=0)
+                                want_head[:, row_ids[i]] = linear_ref
+                        np.testing.assert_allclose(np.array(head(mx.array(model_x))), want_head, atol=1e-4, rtol=0)
+
+    def test_mixed_moe_router_and_local_tables(self):
+        self._check_routed_experts(mixed_rotation=False)
+
+    def test_partial_output_rotation_matches_individual_experts(self):
+        self._check_routed_experts(mixed_rotation=True)
+
+    def _check_routed_experts(self, mixed_rotation):
+        from runtime_cuda.qwen4.codec import Qwen4Config
+        from runtime_cuda.qwen4.model import PackedQwen4MoE
+
+        try:
+            import mlx.core as mx
+        except ImportError:
+            mx = None
+        rng = np.random.default_rng(326)
+        inter, experts = 256, 256
+        luts = {f: rng.normal(size=4096).astype(np.float16) for f in PERIODIC_FORMATS}
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        pt_luts = {f: torch.from_numpy(v).to(device) for f, v in luts.items()}
+        if mx is not None:
+            from runtime_mlx.inkling.fast_kernels import build_fast_luts
+            from runtime_mlx.qwen4.model import PackedQwen4MoEMLX
+            mlx_luts = {f: mx.array(lut) for f, lut in luts.items()}
+            fast = build_fast_luts(mlx_luts)
+        for n in (256, 512, 2048):
+            lin_meta, tensors = {}, {}
+            for name, shape in (("gate_proj", (inter, n)), ("up_proj", (inter, n)), ("down_proj", (n, inter))):
+                name = f"mlp.shared_expert.{name}"
+                lin_meta[name] = dict(fmt="fp16", shape=shape)
+                tensors[f"lin.{name}.dense"] = np.zeros(shape, np.float16)
+            signs = _signs_from_seed(n, 2)
+            tensors["exp.gu.s_in"] = signs
+            em = dict(hidden_size=n, intermediate_size=inter)
+            weights, output_signs = {}, {}
+            for side, rows, cols in (("gu", 2 * inter, n), ("dn", n, inter)):
+                formats = PERIODIC_FORMATS if side == "gu" else PERIODIC_FORMATS[2:] + PERIODIC_FORMATS[:2]
+                em[f"{side}_formats"] = {f: {"count": 1, "out_rot": True} for f in formats}
+                tensors[f"exp.{side}.fmt"] = np.array([FMT_TO_ID[formats[e % len(formats)]] for e in range(experts)], np.uint8)
+                tensors[f"exp.{side}.slot"] = np.zeros(experts, np.int32)
+                for i, fmt in enumerate(formats):
+                    prefix = f"exp.{side}.{fmt}"
+                    codes = rng.integers(0, 2**32, (rows, rtr_wpr(cols, fmt)), dtype=np.uint32)
+                    sc = rng.uniform(0.02, 0.04, rows).astype(np.float16)
+                    lut = luts[fmt]
+                    if (side == "gu") == (i % 2 == 0):
+                        lut = -np.roll(lut, 413)
+                        tensors[f"{prefix}.lut"] = lut
+                    tensors[f"{prefix}.codes"] = codes[None].view(np.int32)
+                    tensors[f"{prefix}.scales"] = sc[None]
+                    # Check default-on, explicit false with stale signs, and missing signs with true metadata.
+                    case = (i + int(side == "dn")) % 3 if mixed_rotation else 0
+                    if mixed_rotation and case == 0:
+                        del em[f"{side}_formats"][fmt]["out_rot"]
+                    if case == 1:
+                        em[f"{side}_formats"][fmt]["out_rot"] = False
+                    signs_out = _signs_from_seed(rows, i + rows) if mixed_rotation else np.ones(rows, np.int8)
+                    if case != 2:
+                        tensors[f"{prefix}.s_out_bits"] = _pack_signs(signs_out[None])
+                    output_signs[side, i] = signs_out if case == 0 else None
+                    if side == "dn":
+                        tensors[f"{prefix}.s_in_bits"] = _pack_signs(np.ones((1, cols), np.int8))
+                    weights[side, i] = decode_trellis_np(codes, sc, lut, cols, fmt)
+
+            # Each token has two near-tied experts. Only FP32 can distinguish their scores.
+            router = np.zeros((experts, n), np.float32)
+            router[6 + np.arange(6), np.arange(6)] = 1 + 1/1024
+            router[(1 + np.arange(6)) % 6, np.arange(6)] = 1
+            steering = {"model.language_model.layers.0.mlp.gate.weight": router,
+                        "model.language_model.layers.0.mlp.shared_expert_gate.weight": np.zeros((1, n), np.float32)}
+            if not mixed_rotation and n == 512:
+                # Legacy manifests also listed names or counts without per-format options.
+                em["gu_formats"] = list(em["gu_formats"])
+                em["dn_formats"] = dict.fromkeys(em["dn_formats"], 1)
+            meta, cfg = dict(linears=lin_meta, experts=em), Qwen4Config(num_experts=experts, num_experts_per_tok=1)
+            pt_moe = PackedQwen4MoE(0, {k: torch.from_numpy(v) for k, v in tensors.items()}, meta,
+                                    {k: torch.from_numpy(v) for k, v in steering.items()}, pt_luts, cfg, device)
+            self.assertEqual(pt_moe._fast_moe, device.type == "cuda")
+            if mx is not None:
+                moe = PackedQwen4MoEMLX(0, {k: mx.array(v) for k, v in tensors.items()}, meta,
+                                        {k: mx.array(v) for k, v in steering.items()}, mlx_luts, fast, cfg)
+                self.assertTrue(moe._fast_moe)
+                self.assertEqual(moe.router_w.dtype, mx.float32)
+            x = rng.normal(0, 1 / np.sqrt(n), (6, n)).astype(np.float32)
+            x[:, :6] = np.eye(6)
+            ref = []
+            for e in range(6):
+                gu = fwht_pow2_np(x[e] * signs) @ weights["gu", e].T
+                if output_signs["gu", e] is not None:
+                    gu = fwht_pow2_np(gu) * output_signs["gu", e]
+                gate, up = np.split(gu, 2)
+                mid = (gate / (1 + np.exp(-gate))) * up
+                dn = fwht_pow2_np(mid) @ weights["dn", e].T
+                if output_signs["dn", e] is not None:
+                    dn = fwht_pow2_np(dn) * output_signs["dn", e]
+                ref.append(dn)
+            ref = np.stack(ref)
+            for rows in (slice(5, 6), slice(0, 5)):
+                with self.subTest(n=n, t=len(x[rows])):
+                    batch = torch.from_numpy(x[None, rows]).to(device)
+                    np.testing.assert_allclose(pt_moe(batch)[0].cpu().numpy(), ref[rows], atol=1e-4, rtol=0)
+                    if device.type == "cuda" and mixed_rotation:
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            output = pt_moe(batch)
+                        # Reuse the captured graph with tokens routed to a different set of experts.
+                        other = (np.arange(6)[rows] + 1) % 6
+                        batch.copy_(torch.from_numpy(x[None, other]).to(device))
+                        graph.replay()
+                        np.testing.assert_allclose(output[0].cpu().numpy(), ref[other], atol=1e-4, rtol=0)
+                    if mx is not None:
+                        np.testing.assert_allclose(np.array(moe(mx.array(x[None, rows])))[0], ref[rows], atol=1e-4, rtol=0)
+
+class PeriodicModelParityTest(unittest.TestCase):
+    def test_whole_and_flash_split_prefill_and_cached_decode(self):
+        self._check_periodic_model(v4_layout=False)
+
+    def test_unrotated_experts_rtr4_rtr5_head_and_dense_bf16_embed(self):
+        self._check_periodic_model(v4_layout=True)
+
+    def test_mixed_rotations_with_nvfp4_and_flash_experts(self):
+        self._check_periodic_model(v4_layout=False, mixed=True)
+
+    def _check_periodic_model(self, v4_layout, mixed=False):
+        from runtime_cuda.qwen4 import Qwen4CUDAModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            formats = (*PERIODIC_FORMATS, "rtr1p5", "nvfp4r") if mixed else None
+            whole, split, _ = _make_mini_qwen4_fixture(Path(tmp), periodic=True, v4_layout=v4_layout, expert_formats=formats)
+            if mixed:
+                # rtr1p5 has both resident and cold experts. Flags must override the signs in both files.
+                for path in (whole, split):
+                    for meta_path in path.glob("layer_*_meta.json"):
+                        meta = json.loads(meta_path.read_text())
+                        for side, fmts in (("gu", ("rtr1p5", "rtr2p25", "rtr3p5")),
+                                           ("dn", ("rtr1p5", "rtr3p5", "rtr2p25"))):
+                            for fmt in fmts:
+                                meta["experts"][f"{side}_formats"].setdefault(fmt, {"count": 0})["out_rot"] = False
+                        meta_path.write_text(json.dumps(meta))
+            pt = Qwen4CUDAModel(whole, device="cpu")
+            self.addCleanup(pt.close)
+            if v4_layout:
+                st = st_load_pt(str(whole / "embed_packed.safetensors"))
+                expected_embed = st["b0.dense"][st["row_to_local"].long()]
+                self.assertEqual(expected_embed.dtype, torch.bfloat16)
+                emb_ids = np.arange(len(expected_embed))
+                head_input = expected_embed[:5].float()
+                head_st = st_load_pt(str(whole / "head_packed.safetensors"))
+                luts = st_load_pt(str(whole / "luts.safetensors"))
+                expected_head = np.empty((5, len(emb_ids)), np.float32)
+                for i, fmt in enumerate(("rtr4", "rtr5")):
+                    prefix = f"b{i}."
+                    lut = head_st.get(prefix + "lut", luts[fmt])
+                    weights = decode_trellis_np(head_st[prefix + "codes"].numpy(), head_st[prefix + "scales"].numpy(),
+                                                lut.numpy(), head_input.shape[-1], fmt)
+                    xr = fwht_pow2_np(head_input.numpy() * head_st[prefix + "s_in"].numpy())
+                    expected_head[:, head_st[prefix + "rows"].numpy()] = xr @ weights.T
+            seq = [10, 42, 7, 2, 19, 88]
+            cache = pt.make_cache(1)
+            want = [pt.forward(torch.tensor([ids]), cache=cache).float().numpy() for ids in (seq[:5], seq[5:])]
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            for path in ((whole, split) if device == "cuda" else (split,)):
+                with self.subTest(backend=device, pack=path.name):
+                    model = Qwen4CUDAModel(path, device=device)
+                    self.addCleanup(model.close)
+                    self.assertEqual(model.layers[0].mlp._fast_moe, device == "cuda" and path == whole)
+                    if v4_layout:
+                        self.assertTrue(torch.equal(model.embed(torch.from_numpy(emb_ids)).cpu().view(torch.int16),
+                                                    expected_embed.view(torch.int16)))
+                        self.assertEqual([b["fmt"] for b in model.lm_head.buckets], ["rtr4", "rtr5"])
+                        if device == "cuda":
+                            self.assertEqual([g["kind"] for g in model.lm_head._fast_groups], ["stage"])
+                        for t in (1, 5):
+                            head = model.lm_head(head_input[:t].to(device)).cpu().numpy()
+                            np.testing.assert_allclose(head, expected_head[:t], atol=1e-4, rtol=0)
+                        with patch("runtime_cuda.qwen4.model._fast_rht_out",
+                                   side_effect=AssertionError("unexpected MoE output transform")):
+                            model.layers[0].mlp(expected_embed[:5].to(device)[None])
+                    cache = model.make_cache(1)
+                    for ids, ref in zip((seq[:5], seq[5:]), want):
+                        logits = model.forward(torch.tensor([ids], device=device), cache=cache).float().cpu().numpy()
+                        np.testing.assert_allclose(logits, ref, atol=1e-5 if device == "cpu" else 1e-2, rtol=0)
+                        np.testing.assert_array_equal(logits.argmax(-1), ref.argmax(-1))
+                    if path == split:
+                        self.assertGreater(model.cold_store.misses, 0)
+            try:
+                import mlx.core as mx
+            except ImportError:
+                return
+            from runtime_mlx.qwen4 import Qwen4MLXModel, model as mlx_model
+            for path in (whole, split):
+                with self.subTest(backend="MLX", pack=path.name):
+                    model = Qwen4MLXModel(path)
+                    self.addCleanup(model.close)
+                    self.assertEqual(model.layers[0].mlp._fast_moe, path == whole)
+                    if v4_layout:
+                        got = model.embed(mx.array(emb_ids))
+                        self.assertEqual(got.dtype, mx.bfloat16)
+                        np.testing.assert_array_equal(np.array(got.view(mx.uint16)), expected_embed.view(torch.uint16).numpy())
+                        self.assertEqual([b["fmt"] for b in model.lm_head.buckets], ["rtr4", "rtr5"])
+                        self.assertEqual([g["kind"] for g in model.lm_head._fast_groups], ["stage"])
+                        for t in (1, 5):
+                            head = np.array(model.lm_head(mx.array(head_input[:t].numpy())))
+                            np.testing.assert_allclose(head, expected_head[:t], atol=1e-4, rtol=0)
+                        rotate = mlx_model._rot_apply_vec
+                        def input_only(x, signs, transpose=False):
+                            self.assertFalse(transpose, "unexpected MoE output transform")
+                            return rotate(x, signs, transpose)
+                        with patch.object(mlx_model, "_rot_apply_vec", input_only):
+                            mx.eval(model.layers[0].mlp(got[None, :5]))
+                    cache = model.make_cache()
+                    for ids, ref in zip((seq[:5], seq[5:]), want):
+                        logits = np.array(model(mx.array([ids]), cache=cache).astype(mx.float32))
+                        np.testing.assert_allclose(logits, ref, atol=1e-2, rtol=0)
+                        np.testing.assert_array_equal(logits.argmax(-1), ref.argmax(-1))
+                    if path == split:
+                        self.assertGreater(model.cold_store.misses, 0)
+                        model.set_router_mode("sweetspot")
+                        self.assertEqual(model.layers[0].mlp.router_w.dtype, mx.float32)
 
 
 class Qwen4GroupRankingTest(unittest.TestCase):
@@ -815,7 +1177,8 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
         for alias in ("host", "q8_host"):
             self.assertEqual(normalize_qwen4_kv(alias, cuda=True), "host_q8")
 
-        with (patch("transformers.AutoTokenizer.from_pretrained"), patch("runtime_cuda.qwen4.Qwen4CUDAModel") as ctor,
+        with (patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=Mock())}),
+              patch("runtime_cuda.qwen4.Qwen4CUDAModel") as ctor,
               patch.dict(os.environ, {"LAMQ_CUDA_GLOBAL_KV": "host", "LAMQ_GLOBAL_KV": "q4"})):
             for explicit, expected in ((None, "host_q8"), ("q8", "q8_0")):
                 with open_model(self.whole_dir, global_kv=explicit):

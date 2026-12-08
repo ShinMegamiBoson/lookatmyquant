@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .formats import FMT_PARAMS
+from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_period_offsets, rtr_wpr
 
 KIND_TRELLIS, KIND_LM8, KIND_LM6, KIND_NVFP4 = 0, 1, 2, 3
 
@@ -27,6 +27,7 @@ def _packed_mm_kernel(
     x_div, stride_x, stride_y,
     KIND: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     BLOCK_T: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, PRECISE: tl.constexpr,
+    PERIOD_BITS: tl.constexpr, PERIOD_OFFSETS: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -47,8 +48,14 @@ def _packed_mm_kernel(
     for n0 in range(0, N, BLOCK_N):
         cols = n0 + tl.arange(0, BLOCK_N)
         if KIND == 0:
-            last = (cols // G) * G + (G - 1)
-            bp = (N - 1 - last) * KBITS
+            last = tl.minimum((cols // G) * G + (G - 1), N - 1)
+            if len(PERIOD_OFFSETS) > 1:
+                bp = ((N - 1 - last) // len(PERIOD_OFFSETS)) * PERIOD_BITS
+                phase = last % len(PERIOD_OFFSETS)
+                for i in tl.static_range(len(PERIOD_OFFSETS) - 1):
+                    bp += tl.where(phase == i, PERIOD_OFFSETS[i], 0)
+            else:
+                bp = (N - 1 - last) * KBITS
             wi = bp >> 5
             off = (bp & 31).to(tl.int64)
             base = C + (e * M + rows_c[:, None]) * WPR
@@ -79,7 +86,8 @@ def _packed_mm_kernel(
             v = b0 | (b1 << 8) | (b2 << 16)
             q = (v >> (sub * 6)) & 63
             w = tl.load(LEV + e * LEV_STRIDE + q).to(tl.float32)
-        x = tl.load(X + xrow[:, None] * stride_x + cols[None, :], mask=t_valid[:, None], other=0.0).to(tl.float32)
+        x = tl.load(X + xrow[:, None] * stride_x + cols[None, :],
+                    mask=t_valid[:, None] & (cols[None, :] < N), other=0.0).to(tl.float32)
         xh = x.to(tl.float16)
         wh = w.to(tl.float16)
         acc = tl.dot(xh, tl.trans(wh), acc)
@@ -153,6 +161,7 @@ def packed_matmul(
         block_pairs = torch.where(bp < T, bp, -1)
     y = out if out is not None else torch.empty(n_pairs, m, dtype=torch.float32, device=x.device)
     sb = e4m3 = scales  # dummies unless NVFP4
+    steps = PERIODIC_RTR_KSEQ.get(fmt, ())
     if fmt == "nvfp4":
         from .formats import nvfp4_tables
 
@@ -168,19 +177,22 @@ def packed_matmul(
     else:
         kind = KIND_TRELLIS
         kbits, g, K, hm = FMT_PARAMS[fmt]
-        lev, lev_stride, lut_arg, wpr = lut, 0, lut, (n * kbits) // 32
+        wpr = rtr_wpr(n, fmt) if steps else n * kbits // 32
+        kbits = steps[0] if steps else kbits
+        lev, lev_stride, lut_arg = lut, 0, lut
     grid = (triton.cdiv(m, BLOCK_M), block_expert.numel())
     with torch.cuda.device(x.device):
         _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
-                kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3)
+                kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps)
     return y
 
 
 def _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
-            kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3):
+            kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps):
     _packed_mm_kernel[grid](
         x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, sb, e4m3,
         m, n, wpr, lev_stride, x_div, x.stride(0), y.stride(0),
         KIND=kind, KBITS=kbits, G=g, LOGK=int(round(math.log2(K))), HASH=hm,
         BLOCK_T=BLOCK_T, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, PRECISE=precise,
+        PERIOD_BITS=sum(steps), PERIOD_OFFSETS=rtr_period_offsets(steps),
     )

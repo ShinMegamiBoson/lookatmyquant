@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, rtr_period_offsets, rtr_wpr
+
 
 def normalize_qwen4_kv(mode: str | None, *, cuda: bool) -> str:
     """Resolve user-facing cache names before allocating any model state."""
@@ -125,6 +127,7 @@ FMT_TO_ID = {
     "rtr1": 0, "rtr2": 1, "rtr3": 2, "rtr4": 3,
     "lm4": 4, "lm5": 5, "lm6": 6, "lm8": 7,
     "nvfp4r": 8, "fp16": 9, "mean": 10,
+    "rtr1p5": 11, "rtr2p25": 12, "rtr2p5": 13, "rtr2p75": 14, "rtr3p5": 15, "rtr5": 16,
 }
 ID_TO_FMT = {v: k for k, v in FMT_TO_ID.items()}
 PLE_BLOCK_ROWS = 4096
@@ -149,6 +152,21 @@ def unpack_signs_np(packed: np.ndarray, n: int | None = None) -> np.ndarray:
     if n is not None:
         bits = bits[..., :n]
     return np.where(bits > 0, np.int8(1), np.int8(-1))
+
+
+def expert_slab_formats(
+    format_meta: dict[str, Any] | list[str], format_ids: np.ndarray, slots: np.ndarray, *, split: bool,
+) -> tuple[tuple[str, ...], set[str]]:
+    """Return resident formats and output-rotation exclusions for both resident and cold experts."""
+    entries = format_meta.items() if isinstance(format_meta, dict) else ()
+    unrotated = {"nvfp4r"}
+    unrotated.update(fmt for fmt, info in entries if isinstance(info, dict) and not info.get("out_rot", True))
+    # Split manifests may describe a format whose codes live entirely in the cold blob.
+    if split:
+        resident = tuple(ID_TO_FMT[int(fid)] for fid in np.unique(format_ids[slots >= 0]))
+    else:
+        resident = tuple(format_meta)
+    return resident, unrotated
 
 
 def fwht_pow2_np(x: np.ndarray) -> np.ndarray:
@@ -191,15 +209,33 @@ def unpack_lm_codes_np(packed: np.ndarray, n: int, bits: int) -> np.ndarray:
     raise ValueError(f"Unsupported lm bits={bits}")
 
 
-def decode_trellis_np(packed_i32: np.ndarray, scales_f16: np.ndarray, lut_f32: np.ndarray, n: int, k: int) -> np.ndarray:
+def decode_trellis_np(
+    packed_i32: np.ndarray, scales_f16: np.ndarray, lut_f32: np.ndarray, n: int,
+    k_or_fmt: int | str | None = None, *, k: int | None = None,
+) -> np.ndarray:
     """Decode packed row-wise trellis -> float32 [..., n] in rotated basis."""
+    if k_or_fmt is None:
+        k_or_fmt = k  # legacy keyword
+    elif k is not None:
+        raise TypeError("Pass a single trellis width or format")
+    if isinstance(k_or_fmt, str):
+        steps = PERIODIC_RTR_KSEQ[k_or_fmt]
+        wpr = rtr_wpr(n, k_or_fmt)
+    elif isinstance(k_or_fmt, (int, np.integer)) and k_or_fmt > 0:
+        steps = (int(k_or_fmt),)
+        wpr = (n * steps[0] + 31) // 32
+    else:
+        raise ValueError(f"Expected a trellis format name or positive integer width, got {k_or_fmt!r}")
     u = np.ascontiguousarray(packed_i32).view(np.uint32).astype(np.uint64)
+    if u.shape[-1] != wpr:
+        raise ValueError(f"Trellis row of {n} columns needs {wpr} words, got {u.shape[-1]}")
     u = np.concatenate([u, np.zeros((*u.shape[:-1], 1), dtype=np.uint64)], axis=-1)
-    bp = (n - 1 - np.arange(n, dtype=np.int64)) * k
+    base = np.arange(n // len(steps) - 1, -1, -1, dtype=np.int64) * sum(steps)
+    bp = base if len(steps) == 1 else (base[:, None] + rtr_period_offsets(steps)).reshape(n)
     wi, off = bp >> 5, bp & 31
     pair = u[..., wi] | (u[..., wi + 1] << np.uint64(32))
     states = ((pair >> off.astype(np.uint64)) & np.uint64(4095)).astype(np.int64)
-    W = np.asarray(lut_f32, dtype=np.float32)[states]
+    W = np.asarray(lut_f32, dtype=np.float32).reshape(4096)[states]
     return W * np.asarray(scales_f16, dtype=np.float32)[..., None]
 
 
@@ -423,9 +459,8 @@ class PLETableReader:
                 mat = np.frombuffer(buf, dtype=np.uint8).reshape(len(uis), row_bytes)
                 c_bytes = np.ascontiguousarray(mat[:, :-2])
                 scales = np.ascontiguousarray(mat[:, -2:]).view(np.float16).reshape(len(uis))
-                if fmt.startswith("rtr"):
-                    k = int(fmt[-1])
-                    Q = decode_trellis_np(c_bytes.view(np.int32), scales, self.luts[fmt], self.dim, k)
+                if is_rtr_fmt(fmt):
+                    Q = decode_trellis_np(c_bytes.view(np.int32), scales, self.luts[fmt], self.dim, fmt)
                 else:
                     k = int(fmt[2:])
                     idx = unpack_lm_codes_np(c_bytes, self.dim, k)

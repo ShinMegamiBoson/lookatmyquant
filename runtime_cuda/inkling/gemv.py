@@ -1,18 +1,14 @@
 """Triton matrix-vector and small-batch kernels for packed codes (T=1 decode and T=2..16 speculative verify).
 
-The analogue of the half-warp kernels in `runtime_mlx/inkling/kernels.py`. Each row's columns are cut into chunks of
-CH columns with CH * k a multiple of 32 bits, so every chunk starts on a 32-bit word boundary and every bit position
-inside a chunk is a compile-time constant: the kernel loads a chunk's NW code words once and extracts each 12-bit
-trellis state (or k-bit Lloyd-Max index) with fixed shifts. Arithmetic is float32 FMA on CUDA cores, so results are
-exact (`rel_err < 1e-6`).
+Each lane decodes a chunk of packed weights. Fixed-rate formats use word-aligned chunks and constant shifts.
+Periodic trellises use 16 columns per chunk. The kernel aligns a window of up to four words once, then extracts
+each 12-bit state with the same constant shifts. Overlap reads past the end of a packed row return zero.
 
 Optimizations for wide GPUs (H100/B200/4090):
-  - `lm8` uses CH=16 (4 uint32 words = 128-bit coalesced load).
   - `DenseStageGEMV` automatically enables split-K on shallow-M / wide-N matrices (e.g. `[256, 8192]`) to saturate
     all SMs, and uses register-shared multi-token bodies (`T=2..4` per weight load) so speculative verify decodes
     each weight tile ONCE instead of `T` times.
-  - `MoESideGEMV` groups duplicate expert slots on GPU (CUDA-graph safe) when `S > 8`, decoding each unique active
-    expert ONCE across all tokens routed to it (up to 4 slots per group).
+  - `MoESideGEMV` selects the expert's packed slab on GPU in a single launch.
 """
 from __future__ import annotations
 
@@ -23,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .formats import FMT_PARAMS
+from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_wpr
 from .tuning import gpu_info, tuning_for
 
 
@@ -52,43 +48,70 @@ def _bits(w0, w1, w2, w3, w4, bit: tl.constexpr, width: tl.constexpr):
     return lo & ((1 << width) - 1)
 
 
+@triton.constexpr_function
+def _suffix_bits(steps, chunk, end):
+    """Number of bits after the first `end` weights of a period-aligned chunk."""
+    periods, tail = divmod(end, len(steps))
+    return (chunk // len(steps) - periods) * sum(steps) - sum(steps[:tail])
+
+
+@triton.jit
+def _align_word(lo, hi, shift):
+    pair = lo.to(tl.uint64) | (hi.to(tl.uint64) << 32)
+    return (pair >> shift).to(tl.uint32)
+
+
+@triton.jit
+def _load_chunk(row_base, c, r_ok, c_ok, nch, wpr, LM: tl.constexpr, CH_BITS: tl.constexpr, NW: tl.constexpr):
+    chunk = c if LM else nch - 1 - c
+    if CH_BITS % 32 == 0:
+        wbase = chunk * (CH_BITS // 32)
+    else:
+        bit_base = chunk * CH_BITS
+        wbase = bit_base >> 5
+    ptr = row_base[:, None] + wbase[None, :]
+    ok = r_ok[:, None] & c_ok[None, :]
+    w0 = tl.load(ptr, mask=ok, other=0).to(tl.uint32, bitcast=True)
+    w1, w2, w3, w4 = w0, w0, w0, w0
+    if NW > 1:
+        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < wpr), other=0).to(tl.uint32, bitcast=True)
+    if NW > 2:
+        w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < wpr), other=0).to(tl.uint32, bitcast=True)
+    if NW > 3:
+        w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < wpr), other=0).to(tl.uint32, bitcast=True)
+    if NW > 4:
+        w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < wpr), other=0).to(tl.uint32, bitcast=True)
+    if CH_BITS % 32 != 0:
+        shift = (bit_base & 31)[None, :]
+        w0 = _align_word(w0, w1, shift)
+        w1 = _align_word(w1, w2, shift)
+        w2 = _align_word(w2, w3, shift)
+    return w0, w1, w2, w3, w4
+
+
 @triton.jit
 def _gemv_body_t1(
     xrow, C, S, TAB, y_base, e, rows, r_ok, M, N, c_start, c_end,
-    LM: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
+    LM: tl.constexpr, KSEQ: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     CH: tl.constexpr, NW: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, SW: tl.constexpr = 12,
 ):
     """Lean T=1 single-token GEMV body (zero extra multi-token accumulators)."""
-    WPR = N * KBITS // 32
+    CH_BITS: tl.constexpr = _suffix_bits(KSEQ, CH, 0)
+    WPR = N // CH * CH_BITS // 32
     row_base = C + (e * M + tl.where(r_ok, rows, 0).to(tl.int64)) * WPR
     acc = tl.zeros((BLOCK_M, BLOCK_C), tl.float32)
     for c0 in range(c_start, c_end, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         c_ok = c < c_end
-        if LM:
-            wbase = c * (CH * KBITS // 32)
-        else:
-            wbase = (N - CH * (c + 1)) * KBITS // 32
-        ptr = row_base[:, None] + wbase[None, :]
-        ok = r_ok[:, None] & c_ok[None, :]
-        w0 = tl.load(ptr, mask=ok, other=0).to(tl.uint32, bitcast=True)
-        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < WPR), other=0).to(tl.uint32, bitcast=True)
-        w2 = w1
-        w3 = w1
-        w4 = w1
-        if NW > 2:
-            w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < WPR), other=0).to(tl.uint32, bitcast=True)
-            w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < WPR), other=0).to(tl.uint32, bitcast=True)
-        if NW > 4:
-            w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < WPR), other=0).to(tl.uint32, bitcast=True)
+        w0, w1, w2, w3, w4 = _load_chunk(row_base, c, r_ok, c_ok, N // CH, WPR, LM, CH_BITS, NW)
         col0 = c * CH
         for gi in tl.static_range(CH // G):
             if LM:
-                idx = _bits(w0, w1, w2, w3, w4, gi * KBITS, KBITS).to(tl.int32)
+                idx = _bits(w0, w1, w2, w3, w4, gi * SW, SW).to(tl.int32)
                 xv = tl.load(xrow + col0 + gi, mask=c_ok, other=0.0)
                 acc += tl.load(TAB + idx) * xv[None, :]
             else:
-                st = _bits(w0, w1, w2, w3, w4, (CH - (gi + 1) * G) * KBITS, SW)
+                st = _bits(w0, w1, w2, w3, w4, _suffix_bits(KSEQ, CH, (gi + 1) * G), SW)
                 if HASH != 0:
                     idx = (((st.to(tl.int64) * HASH) & 0xFFFFFFFF) >> (32 - LOGK)).to(tl.int32)
                 else:
@@ -111,11 +134,12 @@ def _gemv_body_t1(
 def _gemv_body_t24(
     xrow, stride_xt, C, S, TAB, y_base, stride_yt, e, rows, r_ok, M, N,
     c_start, c_end,
-    T_ACT: tl.constexpr, LM: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
+    T_ACT: tl.constexpr, LM: tl.constexpr, KSEQ: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     CH: tl.constexpr, NW: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, SW: tl.constexpr = 12,
 ):
     """Multi-token T_ACT in 2..4 GEMV body: loads and decodes each packed weight tile ONCE."""
-    WPR = N * KBITS // 32
+    CH_BITS: tl.constexpr = _suffix_bits(KSEQ, CH, 0)
+    WPR = N // CH * CH_BITS // 32
     row_base = C + (e * M + tl.where(r_ok, rows, 0).to(tl.int64)) * WPR
     acc0 = tl.zeros((BLOCK_M, BLOCK_C), tl.float32)
     acc1 = tl.zeros((BLOCK_M, BLOCK_C), tl.float32)
@@ -124,26 +148,11 @@ def _gemv_body_t24(
     for c0 in range(c_start, c_end, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         c_ok = c < c_end
-        if LM:
-            wbase = c * (CH * KBITS // 32)
-        else:
-            wbase = (N - CH * (c + 1)) * KBITS // 32
-        ptr = row_base[:, None] + wbase[None, :]
-        ok = r_ok[:, None] & c_ok[None, :]
-        w0 = tl.load(ptr, mask=ok, other=0).to(tl.uint32, bitcast=True)
-        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < WPR), other=0).to(tl.uint32, bitcast=True)
-        w2 = w1
-        w3 = w1
-        w4 = w1
-        if NW > 2:
-            w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < WPR), other=0).to(tl.uint32, bitcast=True)
-            w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < WPR), other=0).to(tl.uint32, bitcast=True)
-        if NW > 4:
-            w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < WPR), other=0).to(tl.uint32, bitcast=True)
+        w0, w1, w2, w3, w4 = _load_chunk(row_base, c, r_ok, c_ok, N // CH, WPR, LM, CH_BITS, NW)
         col0 = c * CH
         for gi in tl.static_range(CH // G):
             if LM:
-                idx = _bits(w0, w1, w2, w3, w4, gi * KBITS, KBITS).to(tl.int32)
+                idx = _bits(w0, w1, w2, w3, w4, gi * SW, SW).to(tl.int32)
                 wv = tl.load(TAB + idx)
                 xoff = col0 + gi
                 acc0 += wv * tl.load(xrow + xoff, mask=c_ok, other=0.0)[None, :]
@@ -154,7 +163,7 @@ def _gemv_body_t24(
                 if T_ACT > 3:
                     acc3 += wv * tl.load(xrow + 3 * stride_xt + xoff, mask=c_ok, other=0.0)[None, :]
             else:
-                st = _bits(w0, w1, w2, w3, w4, (CH - (gi + 1) * G) * KBITS, SW)
+                st = _bits(w0, w1, w2, w3, w4, _suffix_bits(KSEQ, CH, (gi + 1) * G), SW)
                 if HASH != 0:
                     idx = (((st.to(tl.int64) * HASH) & 0xFFFFFFFF) >> (32 - LOGK)).to(tl.int32)
                 else:
@@ -196,25 +205,26 @@ def _gemv_body_t24(
 def _gemv_body_mt(
     xrow, stride_xt, C, S, TAB, y_base, stride_yt, e, rows, r_ok, M, N,
     c_start, c_end,
-    T_ACT: tl.constexpr, LM: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
+    T_ACT: tl.constexpr, LM: tl.constexpr, KSEQ: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     CH: tl.constexpr, NW: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, SW: tl.constexpr = 12,
 ):
     if T_ACT == 1:
-        _gemv_body_t1(xrow, C, S, TAB, y_base, e, rows, r_ok, M, N, c_start, c_end, LM, KBITS, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW)
+        _gemv_body_t1(xrow, C, S, TAB, y_base, e, rows, r_ok, M, N, c_start, c_end, LM, KSEQ, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW)
     else:
         _gemv_body_t24(xrow, stride_xt, C, S, TAB, y_base, stride_yt, e, rows, r_ok, M, N, c_start, c_end,
-                       T_ACT, LM, KBITS, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW)
+                       T_ACT, LM, KSEQ, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW)
 
 
 @triton.jit
 def _gemv_body_slots(
     X, stride_x, x_div, C, S, TAB, Y, stride_y,
     s0, s1, s2, s3, e, rows, r_ok, M, N,
-    LM: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
+    LM: tl.constexpr, KSEQ: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     CH: tl.constexpr, NW: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, SW: tl.constexpr = 12,
 ):
     """Grouped MoE expert body: reads expert `e` ONCE and multiplies up to 4 routed slots `(s0, s1, s2, s3)`."""
-    WPR = N * KBITS // 32
+    CH_BITS: tl.constexpr = _suffix_bits(KSEQ, CH, 0)
+    WPR = N // CH * CH_BITS // 32
     row_base = C + (e * M + tl.where(r_ok, rows, 0).to(tl.int64)) * WPR
     NCH = N // CH
     has1 = s1 >= 0
@@ -231,26 +241,11 @@ def _gemv_body_slots(
     for c0 in range(0, NCH, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         c_ok = c < NCH
-        if LM:
-            wbase = c * (CH * KBITS // 32)
-        else:
-            wbase = (N - CH * (c + 1)) * KBITS // 32
-        ptr = row_base[:, None] + wbase[None, :]
-        ok = r_ok[:, None] & c_ok[None, :]
-        w0 = tl.load(ptr, mask=ok, other=0).to(tl.uint32, bitcast=True)
-        w1 = tl.load(ptr + 1, mask=ok & (wbase[None, :] + 1 < WPR), other=0).to(tl.uint32, bitcast=True)
-        w2 = w1
-        w3 = w1
-        w4 = w1
-        if NW > 2:
-            w2 = tl.load(ptr + 2, mask=ok & (wbase[None, :] + 2 < WPR), other=0).to(tl.uint32, bitcast=True)
-            w3 = tl.load(ptr + 3, mask=ok & (wbase[None, :] + 3 < WPR), other=0).to(tl.uint32, bitcast=True)
-        if NW > 4:
-            w4 = tl.load(ptr + 4, mask=ok & (wbase[None, :] + 4 < WPR), other=0).to(tl.uint32, bitcast=True)
+        w0, w1, w2, w3, w4 = _load_chunk(row_base, c, r_ok, c_ok, N // CH, WPR, LM, CH_BITS, NW)
         col0 = c * CH
         for gi in tl.static_range(CH // G):
             if LM:
-                idx = _bits(w0, w1, w2, w3, w4, gi * KBITS, KBITS).to(tl.int32)
+                idx = _bits(w0, w1, w2, w3, w4, gi * SW, SW).to(tl.int32)
                 wv = tl.load(TAB + idx)
                 xoff = col0 + gi
                 acc0 += wv * tl.load(xr0 + xoff, mask=c_ok, other=0.0)[None, :]
@@ -261,7 +256,7 @@ def _gemv_body_slots(
                 if has3:
                     acc3 += wv * tl.load(xr3 + xoff, mask=c_ok, other=0.0)[None, :]
             else:
-                st = _bits(w0, w1, w2, w3, w4, (CH - (gi + 1) * G) * KBITS, SW)
+                st = _bits(w0, w1, w2, w3, w4, _suffix_bits(KSEQ, CH, (gi + 1) * G), SW)
                 if HASH != 0:
                     idx = (((st.to(tl.int64) * HASH) & 0xFFFFFFFF) >> (32 - LOGK)).to(tl.int32)
                 else:
@@ -407,7 +402,7 @@ def _nvfp4_gemv_kernel(X, C, SB, OUTER, E2M1, E4M3, Y, EIDS, M, N, x_div, stride
 def _packed_gemv_kernel(
     X, C, S, TAB, Y, EIDS,
     M, N, x_div, stride_x, stride_y,
-    LM: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
+    LM: tl.constexpr, KSEQ: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     CH: tl.constexpr, NW: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, ZERO_SKIPPED: tl.constexpr,
     SW: tl.constexpr,
 ):
@@ -423,7 +418,7 @@ def _packed_gemv_kernel(
     xrow = X + (slot // x_div).to(tl.int64) * stride_x
     _gemv_body_mt(
         xrow, 0, C, S, TAB, Y + slot.to(tl.int64) * stride_y, 0, e, rows, r_ok, M, N, 0, N // CH,
-        1, LM, KBITS, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW,
+        1, LM, KSEQ, G, LOGK, HASH, CH, NW, BLOCK_M, BLOCK_C, SW,
     )
 
 
@@ -462,14 +457,20 @@ def _pack_moe_groups_kernel(EIDS, G_EID, G_SLOTS, S):
 def _moe_gemv_kernel(
     X, EIDS, SLAB_OF, LOC_OF, Y,
     C0, S0, T0, C1, S1, T1, C2, S2, T2, C3, S3, T3,
+    C4, S4, T4, C5, S5, T5, C6, S6, T6, C7, S7, T7,
     XR, CN, SN, ON, E2M1, E4M3, stride_xr,
     M, N, x_div, stride_x, stride_y,
-    K0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
-    K1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
-    K2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
-    K3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
+    KSEQ0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
+    KSEQ1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
+    KSEQ2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
+    KSEQ3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
+    KSEQ4: tl.constexpr, G4: tl.constexpr, L4: tl.constexpr, H4: tl.constexpr, CH4: tl.constexpr, NW4: tl.constexpr, SW4: tl.constexpr,
+    KSEQ5: tl.constexpr, G5: tl.constexpr, L5: tl.constexpr, H5: tl.constexpr, CH5: tl.constexpr, NW5: tl.constexpr, SW5: tl.constexpr,
+    KSEQ6: tl.constexpr, G6: tl.constexpr, L6: tl.constexpr, H6: tl.constexpr, CH6: tl.constexpr, NW6: tl.constexpr, SW6: tl.constexpr,
+    KSEQ7: tl.constexpr, G7: tl.constexpr, L7: tl.constexpr, H7: tl.constexpr, CH7: tl.constexpr, NW7: tl.constexpr, SW7: tl.constexpr,
     GROUPS: tl.constexpr, NSLAB: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, HAS_NV: tl.constexpr,
 ):
+    # Lloyd-Max slabs index with 4..8 bits. Trellis slabs always extract at least 12.
     pid_m = tl.program_id(0)
     slot = tl.program_id(1)
     if GROUPS > 1:
@@ -488,16 +489,24 @@ def _moe_gemv_kernel(
     y_slot = Y + slot.to(tl.int64) * stride_y
     if j == 0:
         if NSLAB > 0:
-            _gemv_body_mt(xrow, 0, C0, S0, T0, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH0, 1, False, K0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
+            _gemv_body_mt(xrow, 0, C0, S0, T0, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH0, 1, SW0 < 12, KSEQ0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
     elif j == 1:
         if NSLAB > 1:
-            _gemv_body_mt(xrow, 0, C1, S1, T1, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH1, 1, False, K1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
+            _gemv_body_mt(xrow, 0, C1, S1, T1, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH1, 1, SW1 < 12, KSEQ1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
     elif j == 2:
         if NSLAB > 2:
-            _gemv_body_mt(xrow, 0, C2, S2, T2, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH2, 1, False, K2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
+            _gemv_body_mt(xrow, 0, C2, S2, T2, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH2, 1, SW2 < 12, KSEQ2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
     elif j == 3:
         if NSLAB > 3:
-            _gemv_body_mt(xrow, 0, C3, S3, T3, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH3, 1, False, K3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
+            _gemv_body_mt(xrow, 0, C3, S3, T3, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH3, 1, SW3 < 12, KSEQ3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
+    elif NSLAB > 4 and j == 4:
+        _gemv_body_mt(xrow, 0, C4, S4, T4, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH4, 1, SW4 < 12, KSEQ4, G4, L4, H4, CH4, NW4, BLOCK_M, BLOCK_C, SW4)
+    elif NSLAB > 5 and j == 5:
+        _gemv_body_mt(xrow, 0, C5, S5, T5, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH5, 1, SW5 < 12, KSEQ5, G5, L5, H5, CH5, NW5, BLOCK_M, BLOCK_C, SW5)
+    elif NSLAB > 6 and j == 6:
+        _gemv_body_mt(xrow, 0, C6, S6, T6, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH6, 1, SW6 < 12, KSEQ6, G6, L6, H6, CH6, NW6, BLOCK_M, BLOCK_C, SW6)
+    elif NSLAB > 7 and j == 7:
+        _gemv_body_mt(xrow, 0, C7, S7, T7, y_slot, 0, e, rows, r_ok, M, N, 0, N // CH7, 1, SW7 < 12, KSEQ7, G7, L7, H7, CH7, NW7, BLOCK_M, BLOCK_C, SW7)
     else:
         if HAS_NV:
             xr = XR + (slot // x_div).to(tl.int64) * stride_xr
@@ -508,12 +517,17 @@ def _moe_gemv_kernel(
 def _moe_gemv_grouped_kernel(
     X, G_EID, G_SLOTS, SLAB_OF, LOC_OF, Y,
     C0, S0, T0, C1, S1, T1, C2, S2, T2, C3, S3, T3,
+    C4, S4, T4, C5, S5, T5, C6, S6, T6, C7, S7, T7,
     XR, CN, SN, ON, E2M1, E4M3, stride_xr,
     M, N, x_div, stride_x, stride_y,
-    K0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
-    K1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
-    K2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
-    K3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
+    KSEQ0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
+    KSEQ1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
+    KSEQ2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
+    KSEQ3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
+    KSEQ4: tl.constexpr, G4: tl.constexpr, L4: tl.constexpr, H4: tl.constexpr, CH4: tl.constexpr, NW4: tl.constexpr, SW4: tl.constexpr,
+    KSEQ5: tl.constexpr, G5: tl.constexpr, L5: tl.constexpr, H5: tl.constexpr, CH5: tl.constexpr, NW5: tl.constexpr, SW5: tl.constexpr,
+    KSEQ6: tl.constexpr, G6: tl.constexpr, L6: tl.constexpr, H6: tl.constexpr, CH6: tl.constexpr, NW6: tl.constexpr, SW6: tl.constexpr,
+    KSEQ7: tl.constexpr, G7: tl.constexpr, L7: tl.constexpr, H7: tl.constexpr, CH7: tl.constexpr, NW7: tl.constexpr, SW7: tl.constexpr,
     GROUPS: tl.constexpr, NSLAB: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, HAS_NV: tl.constexpr,
 ):
     """Unique-expert grouped MoE kernel: each unique active expert is loaded ONCE for up to 4 routed slots."""
@@ -540,16 +554,24 @@ def _moe_gemv_grouped_kernel(
     r_ok = rows < M
     if j == 0:
         if NSLAB > 0:
-            _gemv_body_slots(X, stride_x, x_div, C0, S0, T0, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, False, K0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
+            _gemv_body_slots(X, stride_x, x_div, C0, S0, T0, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW0 < 12, KSEQ0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
     elif j == 1:
         if NSLAB > 1:
-            _gemv_body_slots(X, stride_x, x_div, C1, S1, T1, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, False, K1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
+            _gemv_body_slots(X, stride_x, x_div, C1, S1, T1, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW1 < 12, KSEQ1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
     elif j == 2:
         if NSLAB > 2:
-            _gemv_body_slots(X, stride_x, x_div, C2, S2, T2, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, False, K2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
+            _gemv_body_slots(X, stride_x, x_div, C2, S2, T2, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW2 < 12, KSEQ2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
     elif j == 3:
         if NSLAB > 3:
-            _gemv_body_slots(X, stride_x, x_div, C3, S3, T3, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, False, K3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
+            _gemv_body_slots(X, stride_x, x_div, C3, S3, T3, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW3 < 12, KSEQ3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
+    elif NSLAB > 4 and j == 4:
+        _gemv_body_slots(X, stride_x, x_div, C4, S4, T4, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW4 < 12, KSEQ4, G4, L4, H4, CH4, NW4, BLOCK_M, BLOCK_C, SW4)
+    elif NSLAB > 5 and j == 5:
+        _gemv_body_slots(X, stride_x, x_div, C5, S5, T5, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW5 < 12, KSEQ5, G5, L5, H5, CH5, NW5, BLOCK_M, BLOCK_C, SW5)
+    elif NSLAB > 6 and j == 6:
+        _gemv_body_slots(X, stride_x, x_div, C6, S6, T6, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW6 < 12, KSEQ6, G6, L6, H6, CH6, NW6, BLOCK_M, BLOCK_C, SW6)
+    elif NSLAB > 7 and j == 7:
+        _gemv_body_slots(X, stride_x, x_div, C7, S7, T7, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, SW7 < 12, KSEQ7, G7, L7, H7, CH7, NW7, BLOCK_M, BLOCK_C, SW7)
     else:
         if HAS_NV:
             _gemv_nvfp4_slots(XR, stride_xr, x_div, CN, SN, ON, E2M1, E4M3, Y, stride_y, s0, s1, s2, s3, e, rows, r_ok, M, N, BLOCK_M, 8)
@@ -560,6 +582,9 @@ def _chunk(fmt: str):
         k = int(fmt[2:])
         return k, 1, 2, 0, {4: 16, 5: 32, 6: 16, 8: 8}[k]  # CH*k must be a multiple of 32 (lm5: 32*5=160b=5w)
     k, g, K, hm = FMT_PARAMS[fmt]
+    steps = PERIODIC_RTR_KSEQ.get(fmt, ())
+    if len(steps) > 1 or steps == (5,):
+        return k, g, K, hm, 16
     return k, g, K, hm, {1: 32, 2: 16, 3: 32, 4: 8}[k]
 
 
@@ -580,18 +605,37 @@ def rtr_multitable(lut: torch.Tensor, k: int, g: int) -> torch.Tensor:
 
 def gemv_spec(fmt: str, table: torch.Tensor):
     k, g, K, hm, CH = _chunk(fmt)
+    steps = PERIODIC_RTR_KSEQ.get(fmt, (k,))
     lm = fmt.startswith("lm")
     sw = k if lm else 12
     mt = tuning_for(table.device).multitable if table.is_cuda else {}
-    if not lm and fmt in mt:
+    if not lm and fmt in mt and len(steps) == 1 and k <= 4:
         g = mt[fmt]
         sw = 12 + (g - 1) * k
         table = rtr_multitable(table, k, g)
     if not lm and g > 1:
         table = table.to(torch.float16).contiguous().view(torch.int32 if g == 2 else torch.int64)
-    span = (CH * k - k * (1 if lm else g)) + sw
-    nw = 5 if span > 128 else (4 if span > 64 else 2)
+
+    chunk_bits = _suffix_bits(steps, CH, 0)
+    max_offset = (CH - 1) * k if lm else _suffix_bits(steps, CH, g)
+    # Chunk starts traverse multiples of gcd(chunk_bits, 32) within a word.
+    max_shift = 32 - math.gcd(chunk_bits, 32)
+    span = max_offset + sw
+    if max_shift:
+        nw = (max_shift + span + 31) // 32
+    else:
+        nw = 5 if span > 128 else (4 if span > 64 else 2)
     return lm, k, g, int(round(math.log2(K))), hm, CH, nw, sw, table
+
+
+def _kernel_spec(fmt: str, table: torch.Tensor, n: int):
+    lm, k, g, logk, hm, ch, nw, sw, table = gemv_spec(fmt, table)
+    if fmt in PERIODIC_RTR_KSEQ:
+        rtr_wpr(n, fmt)
+    else:
+        assert (n * k) % 32 == 0, (fmt, n)
+    assert n % ch == 0, (fmt, n)
+    return lm, PERIODIC_RTR_KSEQ.get(fmt, (k,)), g, logk, hm, ch, nw, sw, table
 
 
 def packed_gemv(
@@ -611,12 +655,11 @@ def packed_gemv(
     zero_skipped: bool = True,
     num_stages: int | None = None,
 ) -> torch.Tensor:
-    lm, k, g, logk, hm, CH, nw, sw, table = gemv_spec(fmt, table)
+    lm, steps, g, logk, hm, CH, nw, sw, table = _kernel_spec(fmt, table, n)
     fam = {"ht": "ht", "rt": "rt"}.get(fmt[:2], fmt)
     bm, bc, nwarp, nst = tuning_for(x.device).gemv_cfg(f"single:{fam}")
     BLOCK_M, BLOCK_C = BLOCK_M or bm, BLOCK_C or bc
     num_warps, num_stages = num_warps or nwarp, num_stages or nst
-    assert (n * k) % 32 == 0 and n % CH == 0, (fmt, n)
     if expert_ids is None:
         expert_ids = torch.zeros(x.shape[0], dtype=torch.int32, device=x.device)
     S = expert_ids.numel()
@@ -626,21 +669,22 @@ def packed_gemv(
         _packed_gemv_kernel[(S, triton.cdiv(m, BLOCK_M))](
             x, cw, scales, table, y, expert_ids,
             m, n, x_div, x.stride(0), y.stride(0),
-            LM=lm, KBITS=k, G=g, LOGK=logk, HASH=hm, SW=sw,
+            LM=lm, KSEQ=steps, G=g, LOGK=logk, HASH=hm, SW=sw,
             CH=CH, NW=nw, BLOCK_M=BLOCK_M, BLOCK_C=BLOCK_C, ZERO_SKIPPED=zero_skipped, num_warps=num_warps, num_stages=num_stages,
         )
     return y
 
 
 class MoESideGEMV:
-    """One launch for all experts of an MoE side; automatically uses unique-expert grouping for `S > 8`."""
+    """One device-side dispatch for up to eight trellis slabs and an optional NVFP4 slab."""
 
-    NV_SLAB = 4
+    # For older routing tensors, index 4 still selects NVFP4 when there are at most four trellis slabs.
+    NV_SLAB = 8
 
     def __init__(self, slabs, slab_of: torch.Tensor, loc_of: torch.Tensor, m: int, n: int, BLOCK_M: int | None = None,
                  BLOCK_C: int | None = None, nvfp4=None, num_warps: int | None = None, num_stages: int | None = None,
                  groups: int = 1):
-        assert len(slabs) <= 4 and (slabs or nvfp4 is not None)
+        assert len(slabs) <= self.NV_SLAB and (slabs or nvfp4 is not None)
         bm, bc, nwarp, nst = tuning_for(slab_of.device).gemv_cfg("moe")
         self.m, self.n, self.BLOCK_M, self.BLOCK_C = m, n, BLOCK_M or bm, BLOCK_C or bc
         self.groups = groups
@@ -656,16 +700,15 @@ class MoESideGEMV:
             nc, nsb, nout = nvfp4
             self.nv = [nc.view(torch.int32).reshape(nc.shape[0], m, n // 8), nsb.contiguous(), nout.float().contiguous(),
                        *nvfp4_tables(nc.device)]
-        for i in range(4):
+        for i in range(self.NV_SLAB):
             if slabs:
                 fmt, codes, scales, lut = slabs[min(i, len(slabs) - 1)]
-                lm, k, g, logk, hm, CH, nw, sw, table = gemv_spec(fmt, lut)
-                assert (n * k) % 32 == 0 and n % CH == 0, (fmt, n)
+                lm, steps, g, logk, hm, CH, nw, sw, table = _kernel_spec(fmt, lut, n)
                 self.ptrs += [codes, scales, table]
             else:
-                k, g, logk, hm, CH, nw, sw = 2, 4, 9, 0, 16, 2, 12
+                steps, g, logk, hm, CH, nw, sw = (2,), 4, 9, 0, 16, 2, 12
                 self.ptrs += [self.nv[0], self.nv[2], self.nv[2]]
-            self.consts.update({f"K{i}": k, f"G{i}": g, f"L{i}": logk, f"H{i}": hm, f"CH{i}": CH, f"NW{i}": nw, f"SW{i}": sw})
+            self.consts.update({f"KSEQ{i}": steps, f"G{i}": g, f"L{i}": logk, f"H{i}": hm, f"CH{i}": CH, f"NW{i}": nw, f"SW{i}": sw})
         self.nslab = len(slabs)
         if not self.has_nv:
             self.nv = [self.ptrs[0], self.ptrs[1], self.ptrs[1], self.ptrs[1], self.ptrs[1]]
@@ -715,14 +758,14 @@ def _dense_stage_mt_kernel(
     C5, S5, T5, M5, RB5, XR5, YO5,
     C6, S6, T6, M6, RB6, XR6, YO6,
     C7, S7, T7, M7, RB7, XR7, YO7,
-    LM0: tl.constexpr, K0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
-    LM1: tl.constexpr, K1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
-    LM2: tl.constexpr, K2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
-    LM3: tl.constexpr, K3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
-    LM4: tl.constexpr, K4: tl.constexpr, G4: tl.constexpr, L4: tl.constexpr, H4: tl.constexpr, CH4: tl.constexpr, NW4: tl.constexpr, SW4: tl.constexpr,
-    LM5: tl.constexpr, K5: tl.constexpr, G5: tl.constexpr, L5: tl.constexpr, H5: tl.constexpr, CH5: tl.constexpr, NW5: tl.constexpr, SW5: tl.constexpr,
-    LM6: tl.constexpr, K6: tl.constexpr, G6: tl.constexpr, L6: tl.constexpr, H6: tl.constexpr, CH6: tl.constexpr, NW6: tl.constexpr, SW6: tl.constexpr,
-    LM7: tl.constexpr, K7: tl.constexpr, G7: tl.constexpr, L7: tl.constexpr, H7: tl.constexpr, CH7: tl.constexpr, NW7: tl.constexpr, SW7: tl.constexpr,
+    LM0: tl.constexpr, KSEQ0: tl.constexpr, G0: tl.constexpr, L0: tl.constexpr, H0: tl.constexpr, CH0: tl.constexpr, NW0: tl.constexpr, SW0: tl.constexpr,
+    LM1: tl.constexpr, KSEQ1: tl.constexpr, G1: tl.constexpr, L1: tl.constexpr, H1: tl.constexpr, CH1: tl.constexpr, NW1: tl.constexpr, SW1: tl.constexpr,
+    LM2: tl.constexpr, KSEQ2: tl.constexpr, G2: tl.constexpr, L2: tl.constexpr, H2: tl.constexpr, CH2: tl.constexpr, NW2: tl.constexpr, SW2: tl.constexpr,
+    LM3: tl.constexpr, KSEQ3: tl.constexpr, G3: tl.constexpr, L3: tl.constexpr, H3: tl.constexpr, CH3: tl.constexpr, NW3: tl.constexpr, SW3: tl.constexpr,
+    LM4: tl.constexpr, KSEQ4: tl.constexpr, G4: tl.constexpr, L4: tl.constexpr, H4: tl.constexpr, CH4: tl.constexpr, NW4: tl.constexpr, SW4: tl.constexpr,
+    LM5: tl.constexpr, KSEQ5: tl.constexpr, G5: tl.constexpr, L5: tl.constexpr, H5: tl.constexpr, CH5: tl.constexpr, NW5: tl.constexpr, SW5: tl.constexpr,
+    LM6: tl.constexpr, KSEQ6: tl.constexpr, G6: tl.constexpr, L6: tl.constexpr, H6: tl.constexpr, CH6: tl.constexpr, NW6: tl.constexpr, SW6: tl.constexpr,
+    LM7: tl.constexpr, KSEQ7: tl.constexpr, G7: tl.constexpr, L7: tl.constexpr, H7: tl.constexpr, CH7: tl.constexpr, NW7: tl.constexpr, SW7: tl.constexpr,
     NSEG: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, T_ACT: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
     """Fused multi-matrix dense stage supporting register-shared `T_ACT in 1..4` and `SPLIT_K >= 1`."""
@@ -738,7 +781,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR0 * stride_x, stride_xt, C0, S0, T0, y_sk + YO0, stride_yt, 0, rows, r_ok, M0, N, c0, c1,
-                          T_ACT, LM0, K0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
+                          T_ACT, LM0, KSEQ0, G0, L0, H0, CH0, NW0, BLOCK_M, BLOCK_C, SW0)
     elif pid < RB1:
         if NSEG > 1:
             rows = (pid - RB0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -748,7 +791,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR1 * stride_x, stride_xt, C1, S1, T1, y_sk + YO1, stride_yt, 0, rows, r_ok, M1, N, c0, c1,
-                          T_ACT, LM1, K1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
+                          T_ACT, LM1, KSEQ1, G1, L1, H1, CH1, NW1, BLOCK_M, BLOCK_C, SW1)
     elif pid < RB2:
         if NSEG > 2:
             rows = (pid - RB1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -758,7 +801,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR2 * stride_x, stride_xt, C2, S2, T2, y_sk + YO2, stride_yt, 0, rows, r_ok, M2, N, c0, c1,
-                          T_ACT, LM2, K2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
+                          T_ACT, LM2, KSEQ2, G2, L2, H2, CH2, NW2, BLOCK_M, BLOCK_C, SW2)
     elif pid < RB3:
         if NSEG > 3:
             rows = (pid - RB2) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -768,7 +811,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR3 * stride_x, stride_xt, C3, S3, T3, y_sk + YO3, stride_yt, 0, rows, r_ok, M3, N, c0, c1,
-                          T_ACT, LM3, K3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
+                          T_ACT, LM3, KSEQ3, G3, L3, H3, CH3, NW3, BLOCK_M, BLOCK_C, SW3)
     elif pid < RB4:
         if NSEG > 4:
             rows = (pid - RB3) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -778,7 +821,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR4 * stride_x, stride_xt, C4, S4, T4, y_sk + YO4, stride_yt, 0, rows, r_ok, M4, N, c0, c1,
-                          T_ACT, LM4, K4, G4, L4, H4, CH4, NW4, BLOCK_M, BLOCK_C, SW4)
+                          T_ACT, LM4, KSEQ4, G4, L4, H4, CH4, NW4, BLOCK_M, BLOCK_C, SW4)
     elif pid < RB5:
         if NSEG > 5:
             rows = (pid - RB4) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -788,7 +831,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR5 * stride_x, stride_xt, C5, S5, T5, y_sk + YO5, stride_yt, 0, rows, r_ok, M5, N, c0, c1,
-                          T_ACT, LM5, K5, G5, L5, H5, CH5, NW5, BLOCK_M, BLOCK_C, SW5)
+                          T_ACT, LM5, KSEQ5, G5, L5, H5, CH5, NW5, BLOCK_M, BLOCK_C, SW5)
     elif pid < RB6:
         if NSEG > 6:
             rows = (pid - RB5) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -798,7 +841,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR6 * stride_x, stride_xt, C6, S6, T6, y_sk + YO6, stride_yt, 0, rows, r_ok, M6, N, c0, c1,
-                          T_ACT, LM6, K6, G6, L6, H6, CH6, NW6, BLOCK_M, BLOCK_C, SW6)
+                          T_ACT, LM6, KSEQ6, G6, L6, H6, CH6, NW6, BLOCK_M, BLOCK_C, SW6)
     elif pid < RB7:
         if NSEG > 7:
             rows = (pid - RB6) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -808,7 +851,7 @@ def _dense_stage_mt_kernel(
             c0 = sk * step
             c1 = tl.minimum(c0 + step, nch)
             _gemv_body_mt(X + XR7 * stride_x, stride_xt, C7, S7, T7, y_sk + YO7, stride_yt, 0, rows, r_ok, M7, N, c0, c1,
-                          T_ACT, LM7, K7, G7, L7, H7, CH7, NW7, BLOCK_M, BLOCK_C, SW7)
+                          T_ACT, LM7, KSEQ7, G7, L7, H7, CH7, NW7, BLOCK_M, BLOCK_C, SW7)
 
 
 class DenseStageGEMV:
@@ -831,14 +874,13 @@ class DenseStageGEMV:
         min_nch = 10**9
         for i in range(8):
             fmt, m, codes, scales, table = mats[min(i, len(mats) - 1)]
-            lm, k, g, logk, hm, CH, nw, sw, table = gemv_spec(fmt, table)
-            assert (n * k) % 32 == 0 and n % CH == 0, (fmt, n)
+            lm, steps, g, logk, hm, CH, nw, sw, table = _kernel_spec(fmt, table, n)
             cw = codes.view(torch.int32) if codes.dtype == torch.uint8 else codes
             if i < len(mats):
                 rb += triton.cdiv(m, BLOCK_M)
                 min_nch = min(min_nch, n // CH)
             self.args += [cw, scales, table, m, rb, x_rows[min(i, len(mats) - 1)], self.offsets[min(i, len(mats) - 1)]]
-            self.consts.update({f"LM{i}": lm, f"K{i}": k, f"G{i}": g, f"L{i}": logk, f"H{i}": hm,
+            self.consts.update({f"LM{i}": lm, f"KSEQ{i}": steps, f"G{i}": g, f"L{i}": logk, f"H{i}": hm,
                                 f"CH{i}": CH, f"NW{i}": nw, f"SW{i}": sw})
         self.blocks = rb
         self.nseg = len(mats)
