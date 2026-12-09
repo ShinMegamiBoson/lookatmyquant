@@ -18,6 +18,7 @@ import math
 import sys
 import time
 import weakref
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -26,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file as st_load_pt
 
+from .. import open_model as open_model
 from ..format_metadata import CUSTOM_RTR_FORMATS
 from ..inkling.formats import (
     decode_lm,
@@ -39,14 +41,18 @@ from .codec import (
     ID_TO_FMT,
     PLETableReader,
     Qwen4Config,
+    SplitRouters,
     compute_qwen4_ngram_ids_np,
+    expert_lut_overrides,
     expert_slab_formats,
     h16_matrix_np,
     is_rtr_fmt,
     normalize_qwen4_kv,
+    resolve_ple_table_dir,
     rtr_wpr,
     unpack_signs_np,
 )
+from .embedding import StreamingEmbedding
 from .triton_kernels import (
     HAS_TRITON,
     HOST_Q8_RING_CAP,
@@ -324,14 +330,19 @@ class FusedPackedStage:
 
 
 class PackedQwen4Embed:
-    """Bucketed quantized token embedding (`embed_packed.safetensors`) kept on CPU (0 GPU VRAM, <0.05 ms/token)."""
+    """Stream untouched 16-bit embeddings, keeping quantized buckets on the CPU."""
 
     def __init__(self, packed_dir: Path, luts: dict[str, torch.Tensor], device: torch.device):
         self.meta = json.loads((packed_dir / "embed_meta.json").read_text())
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         self.luts = luts
         self.device = device
-        st = st_load_pt(str(packed_dir / "embed_packed.safetensors"))
+        self._dev_row_cache: dict[int, torch.Tensor] = {}
+        path = packed_dir / "embed_packed.safetensors"
+        self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
+        if self._stream is not None:
+            return
+        st = st_load_pt(str(path))
         self.row_to_bucket = st["row_to_bucket"].numpy().copy()
         self.row_to_local = st["row_to_local"].numpy().copy()
         self.luts_cpu = {k: v.cpu().clone() for k, v in luts.items()}
@@ -350,7 +361,11 @@ class PackedQwen4Embed:
                 key = f"b{kb}.lut"
                 d["lut"] = st[key].clone() if key in st else self.luts_cpu[fmt]
             self.buckets.append(d)
-        self._dev_row_cache: dict[int, torch.Tensor] = {}
+
+    def close(self) -> None:
+        self._dev_row_cache.clear()
+        if self._stream is not None:
+            self._stream.close()
 
     def lookup_token_dev(self, token_id: int) -> torch.Tensor:
         """Return cached `[1, 1, D]` bfloat16 embedding on `self.device` (LRU cap 4096 rows <= 16 MB)."""
@@ -364,8 +379,11 @@ class PackedQwen4Embed:
         self._dev_row_cache[tid] = row
         return row
 
-    def lookup_cpu(self, ids_np: np.ndarray) -> torch.Tensor:
-        """Return CPU bfloat16 tensor `[*ids_np.shape, D]` without touching CUDA."""
+    def lookup(self, ids_np: np.ndarray | torch.Tensor) -> torch.Tensor:
+        """Decode rows on the CPU, preserving the stored precision of dense 16-bit embeddings."""
+        ids_np = ids_np.detach().cpu().numpy() if isinstance(ids_np, torch.Tensor) else np.asarray(ids_np)
+        if self._stream is not None:
+            return torch.from_numpy(self._stream.lookup(ids_np))
         flat = ids_np.reshape(-1)
         out = torch.empty((len(flat), self.D), dtype=torch.bfloat16)
         b_ids = self.row_to_bucket[flat]
@@ -388,6 +406,10 @@ class PackedQwen4Embed:
                 W = _ref_rht_out(Q, bk["s_in"])
                 out[pos] = W.to(torch.bfloat16)
         return out.reshape(*ids_np.shape, self.D)
+
+    def lookup_cpu(self, ids_np: np.ndarray) -> torch.Tensor:
+        """Return BF16 model activations without touching CUDA."""
+        return self.lookup(ids_np).to(torch.bfloat16)
 
     def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
         ids_np = input_ids.detach().cpu().numpy().astype(np.int64)
@@ -568,19 +590,18 @@ class PackedQwen4MoE:
         self.gu_slot = layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"].numpy()
         self.dn_slot = layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"].numpy()
 
-        # A split pack can have a table for a format whose experts are all cold.
-        def _side_luts(side: str) -> dict[str, torch.Tensor]:
-            prefix = f"exp.{side}."
-            overrides = {k[len(prefix):-4]: v.to(device).contiguous() for k, v in layer_tensors.items()
-                         if k.startswith(prefix) and k.endswith(".lut")}
+        em = layer_meta["experts"]
+
+        def _side_luts(side, format_ids):
+            overrides = expert_lut_overrides(side, em[f"{side}_formats"], format_ids, layer_tensors, luts)
+            overrides = {k: v.to(device).contiguous() for k, v in overrides.items()}
             return luts | overrides if overrides else luts
 
-        self.gu_luts = _side_luts("gu")
-        self.dn_luts = _side_luts("dn")
+        self.gu_luts = _side_luts("gu", self.gu_fmt)
+        self.dn_luts = _side_luts("dn", self.dn_fmt)
 
         self.gu_slabs: dict[str, dict[str, torch.Tensor]] = {}
         self.dn_slabs: dict[str, dict[str, torch.Tensor]] = {}
-        em = layer_meta["experts"]
         self._disabled_out_rot: dict[str, set[str]] = {}
         self.H = int(em["hidden_size"])
         self.I = int(em["intermediate_size"])
@@ -1656,6 +1677,7 @@ class Qwen4CUDAModel:
         cold_cache_mb: int = 256,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
+        ple_table: str | Path | None = None,
     ):
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
@@ -1663,49 +1685,63 @@ class Qwen4CUDAModel:
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
         self.config = Qwen4Config.from_dict(json.loads((self.packed_dir / "config.json").read_text()))
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
-        self.router_modes: list[str] = list(self.manifest.get("router_modes", []))
-        self.active_router_mode: str | None = self.manifest.get("default_router_mode")
+        if not self.is_split and router_mode is not None:
+            self.set_router_mode(router_mode)
 
         luts_raw = st_load_pt(str(self.packed_dir / "luts.safetensors"))
         self.luts = {k: v.to(self.device) for k, v in luts_raw.items()}
         luts_np = {k: v.cpu().numpy() for k, v in luts_raw.items()}
 
         self.steering = st_load_pt(str(self.packed_dir / "steering.safetensors"))
-        self.embed = PackedQwen4Embed(self.packed_dir, self.luts, self.device)
-        self.lm_head = PackedQwen4LMHead(self.packed_dir, self.luts, self.device)
-        self.ple_reader = (
-            PLETableReader(self.packed_dir, luts_np, ple_ram_mb=ple_ram_mb)
-            if (self.packed_dir / "ple_ngram.bin").exists()
-            else None
-        )
+        self._split_routers = SplitRouters(self.steering, self.manifest, self.config.num_hidden_layers)
+        self.router_modes = self.available_router_modes = self._split_routers.modes
+        self.active_router_mode = self.manifest.get("default_router_mode")
+        if self.is_split and router_mode is not None:
+            self.active_router_mode = router_mode
+        if self.is_split and self.active_router_mode is not None:
+            for i, weight in enumerate(self._split_routers.for_mode(self.active_router_mode)):
+                self.steering[f"model.language_model.layers.{i}.mlp.gate.weight"] = weight
+        ple_dir = resolve_ple_table_dir(self.packed_dir, self.manifest, ple_table)
+        if ple_dir is None and any(1 <= i <= self.config.num_hidden_layers for i in self.config.ple_layer_ids):
+            raise FileNotFoundError(f"Missing Qwen4 n-gram table for {self.packed_dir}. Set ple_table or --ple-table.")
 
-        layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
-        self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+        with ExitStack() as opened:
+            self.embed = PackedQwen4Embed(self.packed_dir, self.luts, self.device)
+            opened.callback(self.embed.close)
+            self.lm_head = PackedQwen4LMHead(self.packed_dir, self.luts, self.device)
+            self.ple_reader = PLETableReader(ple_dir, luts_np, ple_ram_mb) if ple_dir is not None else None
+            if self.ple_reader is not None:
+                opened.callback(self.ple_reader.close)
 
-        self.layers: list[Qwen4DecoderLayer] = []
-        for i in range(self.config.num_hidden_layers):
-            lt = st_load_pt(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
-            self.layers.append(Qwen4DecoderLayer(
-                i, lt, layer_metas[i], self.steering, self.luts, self.config, self.device,
-                ple_reader=self.ple_reader, cold_store=self.cold_store,
-            ))
-        # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
-        self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
+            layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
+            self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+            if self.cold_store is not None:
+                opened.callback(self.cold_store.close)
 
-        self.final_mixer = Qwen4GatedResidual(
-            "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.config, self.device, use_combine=False
-        )
+            self.layers: list[Qwen4DecoderLayer] = []
+            for i in range(self.config.num_hidden_layers):
+                lt = st_load_pt(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
+                self.layers.append(Qwen4DecoderLayer(
+                    i, lt, layer_metas[i], self.steering, self.luts, self.config, self.device,
+                    ple_reader=self.ple_reader, cold_store=self.cold_store,
+                ))
+                del lt
+            # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
+            self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
 
-        # Precompute RoPE cos/sin table (grows dynamically if seq_len > table_len)
-        rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
-        self.inv_freq = (1.0 / (self.config.rope_theta ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))).to(self.device)
-        self._rope_len = 0
-        self.cos_table: torch.Tensor = torch.empty(0, device=self.device)
-        self.sin_table: torch.Tensor = torch.empty(0, device=self.device)
-        self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
+            self.final_mixer = Qwen4GatedResidual(
+                "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.config, self.device, use_combine=False
+            )
 
-        if router_mode is not None:
-            self.set_router_mode(router_mode)
+            # Precompute RoPE cos/sin table (grows dynamically if seq_len > table_len)
+            rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
+            self.inv_freq = (1.0 / (self.config.rope_theta ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))).to(self.device)
+            self._rope_len = 0
+            self.cos_table: torch.Tensor = torch.empty(0, device=self.device)
+            self.sin_table: torch.Tensor = torch.empty(0, device=self.device)
+            self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
+
+            self._close_files = weakref.finalize(self, opened.pop_all().close)
 
     def _ensure_rope(self, needed: int) -> None:
         if needed <= self._rope_len:
@@ -1720,19 +1756,15 @@ class Qwen4CUDAModel:
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
+            if mode != "stock":
+                raise ValueError(f"Unknown router mode {mode!r} for a whole Qwen4 pack. Available mode: stock")
             return
-        if mode not in self.router_modes:
-            raise ValueError(f"Unknown router mode {mode!r}; available: {self.router_modes}")
-        for i, L in enumerate(self.layers):
-            k = f"split.routers.{mode}.layer_{i:02d}"
-            L.mlp.router_w = self.steering[k].to(device=self.device, dtype=torch.float32).contiguous()
+        for layer, weight in zip(self.layers, self._split_routers.for_mode(mode)):
+            layer.mlp.router_w = weight.to(device=self.device, dtype=torch.float32).contiguous()
         self.active_router_mode = mode
 
     def close(self) -> None:
-        if self.ple_reader is not None:
-            self.ple_reader.close()
-        if self.cold_store is not None:
-            self.cold_store.close()
+        self._close_files()
 
     def resolve_kv_mode(self, max_seq: int, *, batch_size: int = 1) -> str:
         if self.kv_mode != "auto":
@@ -2204,12 +2236,16 @@ def _sample_next(logits: torch.Tensor, temp: float = 0.0, top_p: float = 1.0, to
     return int(torch.multinomial(probs, 1).item())
 
 
+Qwen4PackedModel = Qwen4CUDAModel
+
+
 def load_qwen4_cuda(
     path_or_dir: str | Path,
     device: str = "cuda",
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     kv_mode: str | None = None,
+    ple_table: str | Path | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -2220,6 +2256,7 @@ def load_qwen4_cuda(
         router_mode=router_mode,
         ple_ram_mb=ple_ram_mb,
         kv_mode=kv_mode,
+        ple_table=ple_table,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok
@@ -2253,9 +2290,11 @@ def stream_qwen4_cuda(
     previous_hidden = None
     save_prefix = None
     if prompt_cache is not None and len(prompt_ids) > 1:
-        key = f"{model.packed_dir.resolve()}|router={model.active_router_mode}|kv={cache.kv_mode}"
-        if active_drafter is not None:
-            key += f"|draft={active_drafter.packed_dir.resolve()}"
+        key = json.dumps((
+            str(model.packed_dir.resolve()), model.active_router_mode, cache.kv_mode,
+            model.ple_reader.cache_identity if model.ple_reader is not None else None,
+            str(active_drafter.packed_dir.resolve()) if active_drafter is not None else None,
+        ))
         hit = prompt_cache.match(prompt_ids, model_key=key)
         if hit is not None:
             tokens, state = hit

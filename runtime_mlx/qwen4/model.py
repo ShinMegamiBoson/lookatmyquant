@@ -14,6 +14,9 @@ from __future__ import annotations
 import json
 import math
 import time
+import weakref
+from functools import lru_cache
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
@@ -30,16 +33,20 @@ from runtime_cuda.qwen4.codec import (
     PERIODIC_RTR_KSEQ,
     PLETableReader,
     Qwen4Config,
+    SplitRouters,
     compute_qwen4_ngram_ids_np,
+    expert_lut_overrides,
     expert_slab_formats,
     decode_trellis_np,
     fwht_pow2_np,
     h16_matrix_np,
     is_rtr_fmt,
     normalize_qwen4_kv,
+    resolve_ple_table_dir,
     unpack_lm_codes_np,
     unpack_signs_np,
 )
+from runtime_cuda.qwen4.embedding import StreamingEmbedding
 
 from .. import lamq as L
 from ..prompt_cache_disk import CudaPromptCache
@@ -47,6 +54,13 @@ from ..inkling.fast_kernels import (
     DenseStage,
     FMT_ID as FK_FMT_ID,
     UnifiedMoESide,
+    _is_m4,
+    _lut_inputs,
+    _make_moe_plan_only_kernel,
+    _make_unified_moe_kernel,
+    _moe_kernel_fids,
+    _moe_scalar_fids,
+    _u32,
     build_fast_luts,
 )
 from ..inkling.kernels import trellis_dense_matmul
@@ -543,13 +557,16 @@ class FusedDenseStageMLX:
 
 
 class PackedQwen4EmbedMLX:
-    """CPU-side zero-Metal-RAM packed embedding lookup (pure NumPy decode, <0.1 ms/token)."""
+    """Stream untouched 16-bit embeddings, keeping quantized buckets on the CPU."""
 
     def __init__(self, packed_dir: Path, luts_np: dict[str, np.ndarray]):
         self.meta = json.loads((packed_dir / "embed_meta.json").read_text())
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
-        self.luts_np = luts_np
-        st = mx.load(str(packed_dir / "embed_packed.safetensors"))
+        path = packed_dir / "embed_packed.safetensors"
+        self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
+        if self._stream is not None:
+            return
+        st = mx.load(str(path))
         self.row_to_bucket = np.array(st["row_to_bucket"], dtype=np.uint8)
         self.row_to_local = np.array(st["row_to_local"], dtype=np.int32)
         self.buckets: list[dict[str, Any]] = []
@@ -567,7 +584,15 @@ class PackedQwen4EmbedMLX:
                 d["lut"] = np.array(st[key], dtype=np.float32) if key in st else luts_np[fmt]
             self.buckets.append(d)
 
-    def lookup_np(self, ids_np: np.ndarray) -> mx.array:
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.close()
+
+    def lookup(self, ids_np: np.ndarray | mx.array) -> mx.array:
+        """Decode rows, preserving the stored precision of dense 16-bit embeddings."""
+        ids_np = np.asarray(ids_np)
+        if self._stream is not None:
+            return mx.array(self._stream.lookup(ids_np))
         flat = ids_np.reshape(-1)
         out_np = np.empty((len(flat), self.D), dtype=np.float32)
         b_ids = self.row_to_bucket[flat]
@@ -591,6 +616,10 @@ class PackedQwen4EmbedMLX:
                 rows = fwht_pow2_np(Q) * bk["s_in"][None, :]
             out_np[pos] = rows
         return mx.array(out_np, dtype=mx.bfloat16).reshape(*ids_np.shape, self.D)
+
+    def lookup_np(self, ids_np: np.ndarray) -> mx.array:
+        """Return BF16 model activations."""
+        return self.lookup(ids_np).astype(mx.bfloat16)
 
     def __call__(self, input_ids: mx.array) -> mx.array:
         return self.lookup_np(np.array(input_ids, dtype=np.int64))
@@ -680,6 +709,68 @@ class PackedQwen4LMHeadMLX:
         return packed_logits[:, self.inv_perm].reshape(*orig, self.V)
 
 
+_MAX_ROUTED_SLOTS = 256  # The grouped Metal kernel encodes each slot index in one byte.
+
+
+@lru_cache(maxsize=_MAX_ROUTED_SLOTS)
+def _single_expert_plan(count: int) -> mx.array:
+    """The grouped prefill kernel's routing plan when every row uses slot zero."""
+    plan = _make_moe_plan_only_kernel((0,), plan_cap=_MAX_ROUTED_SLOTS, n_experts=1)(
+        inputs=[mx.zeros(count, mx.uint32), _u32(0), _u32(count)],
+        grid=(128, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(1 + 2 * _MAX_ROUTED_SLOTS,)], output_dtypes=[mx.uint32],
+    )[0]
+    mx.eval(plan)
+    return plan
+
+
+class _StreamedMoESide:
+    """Bind the whole-pack Metal kernel directly to one hot or streamed expert's buffers."""
+
+    def __init__(self, formats, luts, fast_luts, m, n):
+        self.m, self.n = m, n
+        by_id = {FK_FMT_ID[f]: f for f in formats if is_rtr_fmt(f)}
+        self.fids = _moe_kernel_fids(by_id, n)
+        self.tables = _lut_inputs(fast_luts)
+        self.nv_tables = [fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"]]
+        scalar_fids = _moe_scalar_fids(self.fids)
+        if scalar_fids:
+            empty = mx.zeros(4096, mx.float16)
+            self.tables[-1] = mx.concatenate([
+                luts[by_id[fid]].astype(mx.float16).reshape(4096) if fid in by_id else empty
+                for fid in scalar_fids
+            ])
+            mx.eval(self.tables[-1])
+
+    def __call__(self, xr, fmt, weights, routed_slots):
+        # Select the same accumulation order as the whole pack for the original token batch.
+        count = xr.shape[0]
+        x = xr.astype(mx.float16).reshape(-1)
+        if fmt == "nvfp4r":
+            fid = FK_FMT_ID["nvfp4"]
+            fids, scales = (fid,), self.tables[0]
+            extra = [x, weights["block_scales"], _u32(0), weights["outer"].reshape(1), *self.nv_tables]
+        else:
+            fid = FK_FMT_ID[fmt]
+            fids, scales, extra = self.fids, weights["scales"].astype(mx.float16), []
+        if routed_slots <= 8:
+            sg, ntg = (4, 60) if _is_m4() else (8, 160)
+            kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg)
+            route = [mx.zeros(count, mx.uint32), _u32(self.m, count, 1, ntg)]
+        else:
+            sg, ntg = 8, 160
+            lpr = 16 if _is_m4() and self.n == 2304 and routed_slots > 32 else 8
+            kernel = _make_unified_moe_kernel(self.n, fids, "grouped", rps=2 if _is_m4() else 4, sg=sg, lpr=lpr)
+            plan = _single_expert_plan(count)
+            route = [plan, _u32(self.m, 1, ntg, 1 + plan.size // 2)]
+        return kernel(
+            inputs=[x, weights["codes"].view(mx.uint32), scales, _u32(fid), _u32(0), _u32(0),
+                    *self.tables, *route, *extra],
+            grid=(ntg * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(count, self.m)], output_dtypes=[mx.float32],
+        )[0]
+
+
 class PackedQwen4MoEMLX:
     """256-expert MoE + gated shared expert with zero-eval-stall single-launch `UnifiedMoESide` on Metal 4."""
 
@@ -725,24 +816,27 @@ class PackedQwen4MoEMLX:
         self.gu_slot = np.array(layer_tensors["exp.gu.hot_slot" if self.is_split else "exp.gu.slot"], dtype=np.int32)
         self.dn_slot = np.array(layer_tensors["exp.dn.hot_slot" if self.is_split else "exp.dn.slot"], dtype=np.int32)
 
-        # A split pack can have a table for a format whose experts are all cold.
-        def _side_luts(side: str) -> dict[str, mx.array]:
-            prefix = f"exp.{side}."
-            overrides = {k[len(prefix):-4]: v for k, v in layer_tensors.items()
-                         if k.startswith(prefix) and k.endswith(".lut")}
+        em = layer_meta["experts"]
+
+        def _side_luts(side, format_ids):
+            overrides = expert_lut_overrides(side, em[f"{side}_formats"], format_ids, layer_tensors, luts)
             return luts | overrides if overrides else luts
 
-        self.gu_luts = _side_luts("gu")
-        self.dn_luts = _side_luts("dn")
+        self.gu_luts = _side_luts("gu", self.gu_fmt)
+        self.dn_luts = _side_luts("dn", self.dn_fmt)
 
-        em = layer_meta["experts"]
         self.H = int(em["hidden_size"])
         self.I = int(em["intermediate_size"])
         self.E = int(len(self.gu_fmt))
         self.gu_slabs: dict[str, dict[str, mx.array]] = {}
         self.dn_slabs: dict[str, dict[str, mx.array]] = {}
 
+        used = {side: {ID_TO_FMT[int(i)] for i in np.unique(ids)}
+                for side, ids in (("gu", self.gu_fmt), ("dn", self.dn_fmt))}
+        all_formats = used["gu"] | used["dn"]
+        fast_layout = self.H % 256 == 0 and self.I % 256 == 0 and all_formats <= _FAST_MOE_FMTS
         self._disabled_out_rot: dict[str, set[str]] = {}
+        self._streamed_sides = {}
         for side, slabs, fmt_ids, slots, width in (
             ("gu", self.gu_slabs, self.gu_fmt, self.gu_slot, 2 * self.I),
             ("dn", self.dn_slabs, self.dn_fmt, self.dn_slot, self.H),
@@ -750,6 +844,15 @@ class PackedQwen4MoEMLX:
             formats, self._disabled_out_rot[side] = expert_slab_formats(
                 em[f"{side}_formats"], fmt_ids, slots, split=self.is_split,
             )
+            if self.is_split and fast_layout:
+                n = self.H if side == "gu" else self.I
+                tables = self.gu_luts if side == "gu" else self.dn_luts
+                side_fast_luts = fast_luts
+                if not used[side] & CUSTOM_RTR_FORMATS:
+                    overrides = {f: tables[f] for f in used[side] if is_rtr_fmt(f) and tables[f] is not luts.get(f)}
+                    if overrides:
+                        side_fast_luts = build_fast_luts(overrides, base=fast_luts)
+                self._streamed_sides[side] = _StreamedMoESide(used[side], tables, side_fast_luts, width, n)
             for fmt in formats:
                 prefix = f"exp.{side}.{fmt}."
                 d = {"codes": layer_tensors[prefix + "codes"]}
@@ -768,14 +871,10 @@ class PackedQwen4MoEMLX:
 
         # Build zero-sync single-launch Metal 4 UnifiedMoESide for whole-RAM models (H%256==0, I%256==0)
         self._fast_moe = False
-        if (
-            not self.is_split
-            and self.H >= 256 and (self.H % 256) == 0
-            and self.I >= 256 and (self.I % 256) == 0
-            and all(f in _FAST_MOE_FMTS for f in em["gu_formats"])
-            and all(f in _FAST_MOE_FMTS for f in em["dn_formats"])
-        ):
+        if not self.is_split and fast_layout:
             self._init_fast_mlx_moe(em, fast_luts)
+        elif self.is_split:
+            mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
 
     def _unpack_output_signs(self, side, fmt, bits, width):
         if bits is None or fmt in self._disabled_out_rot[side]:
@@ -848,62 +947,45 @@ class PackedQwen4MoEMLX:
         self.dn_slabs.clear()
         self._fast_moe = True
 
-    def _run_one_expert(self, e: int, x_e: mx.array, xr_gu: mx.array) -> mx.array:
-        gf = ID_TO_FMT[int(self.gu_fmt[e])]
-        df = ID_TO_FMT[int(self.dn_fmt[e])]
-        g_sl = int(self.gu_slot[e])
-        d_sl = int(self.dn_slot[e])
-
-        if g_sl >= 0:
-            gs = self.gu_slabs[gf]
-            ds = self.dn_slabs[df]
-            if gf == "nvfp4r":
-                gu_out = _packed_matvec_mx(
-                    x_e, "nvfp4r", gs["codes"][g_sl], None, None, 2 * self.I, self.H,
-                    block_scales=gs["block_scales"][g_sl], outer=gs["outer"][g_sl : g_sl + 1], s_blk=gs["s_blk"][g_sl],
-                )
-            else:
-                gu_out = _packed_matvec_mx(
-                    xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl], self.gu_luts[gf], 2 * self.I, self.H,
-                    s_out=gs["s_out"][g_sl] if "s_out" in gs else None, pre_rotated=True,
-                ).astype(x_e.dtype)
-            gate, up = gu_out[..., : self.I], gu_out[..., self.I :]
-            mid = nn.silu(gate) * up
-            if df == "nvfp4r":
-                return _packed_matvec_mx(
-                    mid, "nvfp4r", ds["codes"][d_sl], None, None, self.H, self.I,
-                    block_scales=ds["block_scales"][d_sl], outer=ds["outer"][d_sl : d_sl + 1], s_blk=ds["s_blk"][d_sl],
-                )
-            return _packed_matvec_mx(
-                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.dn_luts[df], self.H, self.I,
-                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
-            )
-
-        assert self.cold_store is not None
-        raw = self.cold_store.get_expert_raw(self.layer_idx, e)
-        gu_d, dn_d = raw["gu"], raw["dn"]
-        if gf == "nvfp4r":
-            gu_out = _packed_matvec_mx(
-                x_e, "nvfp4r", mx.array(gu_d["codes"]), None, None, 2 * self.I, self.H,
-                block_scales=mx.array(gu_d["block_scales"]), outer=mx.array(gu_d["outer"]), s_blk=mx.array(gu_d["s_blk"]),
-            )
+    def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int) -> mx.array:
+        gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
+        if self.gu_slot[e] >= 0:
+            gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
+            dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
         else:
-            gu_out = _packed_matvec_mx(
-                xr_gu, gf, mx.array(gu_d["codes"]), mx.array(gu_d["scales"]), self.gu_luts[gf], 2 * self.I, self.H,
-                s_out=self._unpack_output_signs("gu", gf, gu_d.get("s_out_bits"), 2 * self.I), pre_rotated=True,
-            ).astype(x_e.dtype)
-        gate, up = gu_out[..., : self.I], gu_out[..., self.I :]
-        mid = nn.silu(gate) * up
-        if df == "nvfp4r":
-            return _packed_matvec_mx(
-                mid, "nvfp4r", mx.array(dn_d["codes"]), None, None, self.H, self.I,
-                block_scales=mx.array(dn_d["block_scales"]), outer=mx.array(dn_d["outer"]), s_blk=mx.array(dn_d["s_blk"]),
-            )
-        return _packed_matvec_mx(
-            mid, df, mx.array(dn_d["codes"]), mx.array(dn_d["scales"]), self.dn_luts[df], self.H, self.I,
-            s_in=mx.array(unpack_signs_np(dn_d["s_in_bits"], self.I), dtype=mx.float32),
-            s_out=self._unpack_output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
-        )
+            raw = self.cold_store.get_expert_raw(self.layer_idx, e)
+
+            def unpack(side, fmt, width):
+                parts = raw[side]
+                weights = {k: mx.array(v) for k, v in parts.items() if k not in ("s_in_bits", "s_out_bits")}
+                if "s_in_bits" in parts:
+                    weights["s_in"] = mx.array(unpack_signs_np(parts["s_in_bits"], self.I), dtype=mx.float32)
+                signs = self._unpack_output_signs(side, fmt, parts.get("s_out_bits"), width)
+                if signs is not None:
+                    weights["s_out"] = signs
+                return weights
+
+            gu = unpack("gu", gf, 2 * self.I)
+            dn = unpack("dn", df, self.H)
+
+        def project(side, fmt, weights, x, xr, m, n, tables):
+            signs = weights.get("s_out")
+            if side in self._streamed_sides:
+                if fmt == "nvfp4r":
+                    xr = _block16_rht_in_mx(x, weights["s_blk"])
+                elif xr is None:
+                    xr = _rot_apply_vec(x, weights["s_in"])
+                y = self._streamed_sides[side](xr, fmt, weights, routed_slots)
+                return _rot_apply_vec(y, signs, transpose=True) if signs is not None else y
+            if fmt == "nvfp4r":
+                return _packed_matvec_mx(x, fmt, weights["codes"], None, None, m, n,
+                                         block_scales=weights["block_scales"], outer=weights["outer"], s_blk=weights["s_blk"])
+            return _packed_matvec_mx(x if xr is None else xr, fmt, weights["codes"], weights["scales"], tables[fmt],
+                                     m, n, s_in=weights.get("s_in"), s_out=signs, pre_rotated=xr is not None)
+
+        gu_out = project("gu", gf, gu, x, xr_gu, 2 * self.I, self.H, self.gu_luts).astype(x.dtype)
+        mid = _pc_swiglu_c(gu_out, self.I)
+        return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts)
 
     def _fast_experts(self, x, part, top_w, sh):
         """Apply the routed experts to at most 256 token/expert pairs."""
@@ -945,47 +1027,40 @@ class PackedQwen4MoEMLX:
 
         logits = x.astype(mx.float32) @ self.router_w.T
         probs = mx.softmax(logits, axis=-1)
-
-        if self._fast_moe:
-            part = mx.argpartition(-probs, kth, axis=-1)[:, :k]  # [N, k] uint32/int32
-            top_v = mx.take_along_axis(probs, part, axis=-1)
-            if self.cfg.norm_topk_prob:
-                top_w = top_v / mx.sum(top_v, axis=-1, keepdims=True)
-            else:
-                top_w = top_v
-            chunk_n = max(1, 256 // k)
-            if N <= chunk_n:
-                out = self._fast_experts(x, part, top_w, sh)
-            else:
-                chunks = []
-                for start in range(0, N, chunk_n):
-                    rows = slice(start, start + chunk_n)
-                    chunks.append(self._fast_experts(x[rows], part[rows], top_w[rows], sh[rows]))
-                out = mx.concatenate(chunks, axis=0)
-            return out.reshape(B, T, H)
-
-        # Split packs and unsupported layouts keep their original slabs.
-        mx.eval(probs)
-        probs_np = np.array(probs, dtype=np.float32)
-        part = np.argpartition(-probs_np, kth, axis=-1)[:, :k]
-        top_v = np.take_along_axis(probs_np, part, axis=-1)
-        ord_k = np.argsort(-top_v, axis=-1)
-        idx_np = np.take_along_axis(part, ord_k, axis=-1)
-        w_np = np.take_along_axis(top_v, ord_k, axis=-1)
+        part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
+        top_w = mx.take_along_axis(probs, part, axis=-1)
         if self.cfg.norm_topk_prob:
-            w_np = w_np / np.sum(w_np, axis=-1, keepdims=True)
+            top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
+        run = self._fast_experts if self._fast_moe else self._stream_experts
+        chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._fast_moe or self._streamed_sides else N
+        if N <= chunk_n:
+            return run(x, part, top_w, sh).reshape(B, T, H)
+        chunks = []
+        for start in range(0, N, chunk_n):
+            rows = slice(start, start + chunk_n)
+            chunks.append(run(x[rows], part[rows], top_w[rows], sh[rows]))
+        return mx.concatenate(chunks).reshape(B, T, H)
+
+    def _stream_experts(self, x, part, top_w, sh):
+        N, H = x.shape
+        k = part.shape[1]
+        # Stream one expert at a time, then restore router order for the same reduction as whole packs.
+        ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
-        acc = [mx.zeros((1, H), dtype=mx.float32) for _ in range(N)]
-        for e in np.unique(idx_np).tolist():
-            tok_pos, k_pos = np.where(idx_np == e)
-            tok_mx = mx.array(tok_pos, dtype=mx.int32)
-            y_e = self._run_one_expert(e, x[tok_mx], xr_all[tok_mx]).astype(mx.float32)
-            for j, (tp, kp) in enumerate(zip(tok_pos.tolist(), k_pos.tolist())):
-                acc[tp] = acc[tp] + y_e[j : j + 1] * float(w_np[tp, kp])
-
-        routed_out = mx.concatenate(acc, axis=0).astype(x.dtype)
-        return (routed_out + sh).reshape(B, T, H)
+        positions, outputs = [], []
+        for e in np.unique(ids):
+            pos = np.flatnonzero(ids == e)
+            tok = mx.array(pos // k, dtype=mx.int32)
+            y = self._run_one_expert(e, x[tok], xr_all[tok], N * k).astype(mx.float32)
+            if self.gu_slot[e] < 0:
+                # Break the lazy graph's references to cold weights before staging another expert.
+                mx.eval(y)
+            positions.append(pos)
+            outputs.append(y)
+        order = mx.array(np.argsort(np.concatenate(positions)), dtype=mx.int32)
+        routed = mx.concatenate(outputs)[order]
+        return _moe_reduce_c(routed, top_w, sh, N, k, H)
 
 
 def _repack_packed_linear_to_mlx_q8(lin: PackedQwen4LinearMLX, extra_rows_bf16: mx.array | None = None) -> tuple[mx.array, mx.array, mx.array]:
@@ -1717,6 +1792,7 @@ class Qwen4MLXModel:
         cold_cache_mb: int = 256,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
+        ple_table: str | Path | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.packed_dir = Path(packed_dir)
@@ -1724,8 +1800,8 @@ class Qwen4MLXModel:
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
         self.config = Qwen4Config.from_dict(json.loads((self.packed_dir / "config.json").read_text()))
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
-        self.router_modes: list[str] = list(self.manifest.get("router_modes", []))
-        self.active_router_mode: str | None = self.manifest.get("default_router_mode")
+        if not self.is_split and router_mode is not None:
+            self.set_router_mode(router_mode)
 
         self.luts = mx.load(str(self.packed_dir / "luts.safetensors"))
         luts_np = {k: np.array(v, dtype=np.float32) for k, v in self.luts.items()}
@@ -1733,42 +1809,54 @@ class Qwen4MLXModel:
         self.fast_luts = build_fast_luts(rtr_luts)
 
         steering = mx.load(str(self.packed_dir / "steering.safetensors"))
-        self.embed = PackedQwen4EmbedMLX(self.packed_dir, luts_np)
-        self.lm_head = PackedQwen4LMHeadMLX(self.packed_dir, self.luts, self.fast_luts)
-        self.ple_reader = (
-            PLETableReader(self.packed_dir, luts_np, ple_ram_mb=ple_ram_mb)
-            if (self.packed_dir / "ple_ngram.bin").exists()
-            else None
-        )
+        self._split_routers = SplitRouters(steering, self.manifest, self.config.num_hidden_layers)
+        self.router_modes = self.available_router_modes = self._split_routers.modes
+        self.active_router_mode = self.manifest.get("default_router_mode")
+        if self.is_split and router_mode is not None:
+            self.active_router_mode = router_mode
+        if self.is_split and self.active_router_mode is not None:
+            for i, weight in enumerate(self._split_routers.for_mode(self.active_router_mode)):
+                steering[f"model.language_model.layers.{i}.mlp.gate.weight"] = weight
+        ple_dir = resolve_ple_table_dir(self.packed_dir, self.manifest, ple_table)
+        if ple_dir is None and any(1 <= i <= self.config.num_hidden_layers for i in self.config.ple_layer_ids):
+            raise FileNotFoundError(f"Missing Qwen4 n-gram table for {self.packed_dir}. Set ple_table or --ple-table.")
 
-        layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
-        self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+        with ExitStack() as opened:
+            self.embed = PackedQwen4EmbedMLX(self.packed_dir, luts_np)
+            opened.callback(self.embed.close)
+            self.lm_head = PackedQwen4LMHeadMLX(self.packed_dir, self.luts, self.fast_luts)
+            self.ple_reader = PLETableReader(ple_dir, luts_np, ple_ram_mb) if ple_dir is not None else None
+            if self.ple_reader is not None:
+                opened.callback(self.ple_reader.close)
 
-        self.layers: list[Qwen4DecoderLayerMLX] = []
-        for i in range(self.config.num_hidden_layers):
-            lt = mx.load(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
-            self.layers.append(Qwen4DecoderLayerMLX(
-                i, lt, layer_metas[i], steering, self.luts, self.fast_luts, self.config,
-                ple_reader=self.ple_reader, cold_store=self.cold_store,
-            ))
-            del lt
-            # Return the temporary slab and packing buffers before reading the next layer.
-            mx.clear_cache()
+            layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
+            self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+            if self.cold_store is not None:
+                opened.callback(self.cold_store.close)
 
-        self.final_mixer = Qwen4GatedResidualMLX(
-            "model.language_model.hyper_connection_mixer", None, None, None, steering, self.luts, self.fast_luts, self.config, use_combine=False
-        )
-        self._split_routers = {key: value for key, value in steering.items() if key.startswith("split.routers.")}
+            self.layers: list[Qwen4DecoderLayerMLX] = []
+            for i in range(self.config.num_hidden_layers):
+                lt = mx.load(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
+                self.layers.append(Qwen4DecoderLayerMLX(
+                    i, lt, layer_metas[i], steering, self.luts, self.fast_luts, self.config,
+                    ple_reader=self.ple_reader, cold_store=self.cold_store,
+                ))
+                del lt
+                # Return the temporary slab and packing buffers before reading the next layer.
+                mx.clear_cache()
 
-        rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
-        self.inv_freq = 1.0 / (self.config.rope_theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
-        self._rope_len = 0
-        self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
-        self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
-        self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
+            self.final_mixer = Qwen4GatedResidualMLX(
+                "model.language_model.hyper_connection_mixer", None, None, None, steering, self.luts, self.fast_luts, self.config, use_combine=False
+            )
 
-        if router_mode is not None:
-            self.set_router_mode(router_mode)
+            rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
+            self.inv_freq = 1.0 / (self.config.rope_theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
+            self._rope_len = 0
+            self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+            self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+            self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
+
+            self._close_files = weakref.finalize(self, opened.pop_all().close)
 
     def _ensure_rope(self, needed: int) -> None:
         if needed <= self._rope_len:
@@ -1784,18 +1872,15 @@ class Qwen4MLXModel:
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
+            if mode != "stock":
+                raise ValueError(f"Unknown router mode {mode!r} for a whole Qwen4 pack. Available mode: stock")
             return
-        if mode not in self.router_modes:
-            raise ValueError(f"Unknown router mode {mode!r}; available: {self.router_modes}")
-        for i, layer in enumerate(self.layers):
-            layer.mlp.router_w = self._split_routers[f"split.routers.{mode}.layer_{i:02d}"].astype(mx.float32)
+        for layer, weight in zip(self.layers, self._split_routers.for_mode(mode)):
+            layer.mlp.router_w = weight.astype(mx.float32)
         self.active_router_mode = mode
 
     def close(self) -> None:
-        if self.ple_reader is not None:
-            self.ple_reader.close()
-        if self.cold_store is not None:
-            self.cold_store.close()
+        self._close_files()
 
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
         return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode)
@@ -2086,11 +2171,15 @@ def _sample_next_mx(logits: mx.array, temp: float = 0.0, top_p: float = 1.0, top
     return int(np.random.choice(len(p), p=p))
 
 
+Qwen4PackedModelMLX = Qwen4MLXModel
+
+
 def load_qwen4(
     path_or_dir: str | Path,
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     kv_mode: str | None = None,
+    ple_table: str | Path | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -2100,6 +2189,7 @@ def load_qwen4(
         router_mode=router_mode,
         ple_ram_mb=ple_ram_mb,
         kv_mode=kv_mode,
+        ple_table=ple_table,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok

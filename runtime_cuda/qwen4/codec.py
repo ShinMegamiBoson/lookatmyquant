@@ -12,11 +12,66 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
 
 from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, rtr_period_offsets, rtr_wpr
+
+
+QWEN4_FULL_TABLE_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16"
+
+
+class PLETableResolutionError(RuntimeError):
+    """The selected table could not be retrieved from the Hub or its cache."""
+
+
+def local_ple_table_meta(packed_dir: Path) -> dict[str, Any] | None:
+    """Return local table metadata when the pack contains table data."""
+    meta_path = packed_dir / "ple_ngram_meta.json"
+    if not meta_path.is_file():
+        return None
+    meta = json.loads(meta_path.read_text())
+    if (packed_dir / "ple_ngram.bin").is_file():
+        return meta
+    if meta.get("format") == "bf16_sharded" and any(
+        (packed_dir / shard).is_file() for shard in meta.get("shards", [])
+    ):
+        return meta
+    return None
+
+
+def resolve_ple_table_dir(
+    packed_dir: Path, manifest: dict[str, Any] | None = None, ple_table: str | Path | None = None,
+) -> Path | None:
+    """Select an explicit table, bundled table, or manifest-declared table, in that order."""
+    packed_dir = Path(packed_dir)
+    if not ple_table:
+        if local_ple_table_meta(packed_dir) is not None:
+            return packed_dir
+        if manifest is None:
+            path = packed_dir / "manifest.json"
+            manifest = json.loads(path.read_text()) if path.is_file() else {}
+        ple_table = manifest.get("ple_table_repo")
+        if not ple_table:
+            return None
+        # A local manifest can also refer to a sibling table using a relative path.
+        local = packed_dir / ple_table
+        if local.is_dir():
+            return local
+
+    local = Path(ple_table).expanduser()
+    if local.is_dir():
+        return local
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(str(ple_table)))
+    except Exception as exc:
+        raise PLETableResolutionError(
+            f"Could not resolve PLE table {str(ple_table)!r} from Hugging Face or its local cache: {exc}"
+        ) from exc
 
 
 def normalize_qwen4_kv(mode: str | None, *, cuda: bool) -> str:
@@ -169,6 +224,48 @@ def expert_slab_formats(
     return resident, unrotated
 
 
+def expert_lut_overrides(
+    side: str, format_meta: dict[str, Any] | list[str], format_ids: np.ndarray,
+    layer_tensors: dict[str, Any], luts: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve tables for every routed format, including formats with no resident slots."""
+    overrides = {}
+    for fid in np.unique(format_ids):
+        fmt = ID_TO_FMT[int(fid)]
+        info = format_meta.get(fmt, {}) if isinstance(format_meta, dict) else {}
+        key = info.get("lut_key") if isinstance(info, dict) else None
+        local = f"exp.{side}.{fmt}.lut"
+        if key in layer_tensors:
+            overrides[fmt] = layer_tensors[key]
+        elif key and key != fmt and key in luts:
+            overrides[fmt] = luts[key]
+        elif local in layer_tensors:
+            overrides[fmt] = layer_tensors[local]
+        elif key and key != fmt:
+            raise KeyError(f"No {side} lookup table {key!r} for {fmt}")
+    return overrides
+
+
+class SplitRouters:
+    """Named router weights from steering.safetensors, in the manifest's display order."""
+
+    def __init__(self, steering: dict[str, Any], manifest: dict[str, Any], num_layers: int):
+        prefix, suffix = "split.routers.", ".layer_00"
+        self.weights = {k[len(prefix):]: v for k, v in steering.items() if k.startswith(prefix)}
+        modes = {k[:-len(suffix)] for k in self.weights if k.endswith(suffix)}
+        declared = [name for name in manifest.get("router_modes", []) if name in modes]
+        self.modes = declared + sorted(modes.difference(declared))
+        self.num_layers = num_layers
+
+    def for_mode(self, mode: str) -> list[Any]:
+        if mode not in self.modes:
+            raise ValueError(f"Unknown router mode {mode!r}; available: {self.modes}")
+        try:
+            return [self.weights[f"{mode}.layer_{i:02d}"] for i in range(self.num_layers)]
+        except KeyError as exc:
+            raise ValueError(f"Incomplete router mode {mode!r}: missing {exc.args[0]}") from exc
+
+
 def fwht_pow2_np(x: np.ndarray) -> np.ndarray:
     """Normalized Sylvester Walsh-Hadamard transform along last axis (power-of-2 n)."""
     y = np.asarray(x, dtype=np.float32).copy()
@@ -241,7 +338,7 @@ def decode_trellis_np(
 
 def decode_bf16_bytes_np(raw: bytes) -> np.ndarray:
     """Decode raw little-endian bfloat16 bytes -> float32 numpy array."""
-    u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
+    u16 = np.frombuffer(raw, dtype="<u2").astype(np.uint32)
     return (u16 << np.uint32(16)).view(np.float32)
 
 
@@ -249,9 +346,14 @@ def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     """Read exactly `size` bytes at `offset` via `os.pread` (handles short reads on large chunks)."""
     if size <= 0:
         return b""
+    first = os.pread(fd, min(size, 1 << 28), offset)
+    if len(first) == size:
+        return first
     buf = bytearray(size)
     mv = memoryview(buf)
-    done = 0
+    done = len(first)
+    mv[:done] = first
+    del first
     while done < size:
         chunk = os.pread(fd, min(size - done, 1 << 28), offset + done)
         if not chunk:
@@ -263,32 +365,83 @@ def _pread_exact(fd: int, size: int, offset: int) -> bytes:
 
 
 class PLETableReader:
-    """Zero-RAM mmap/pread reader for `ple_ngram.bin` + `ple_ngram_index.bin` (160M x 128 table).
+    """Read indexed compact tables or fixed-width BF16 shards with parallel pread.
 
-    Supports:
-      - Parallel `os.pread` (`io_workers=16`) across all cold n-gram lookups in one wave (0 MB extra RAM).
-      - Optional hot-bucket RAM pinning (`ple_ram_mb > 0`): preloads the hottest contiguous prefix of
-        frequency buckets `b00..bK` whose packed bytes fit within `ple_ram_mb` MB into RAM.
+    The RAM budget pins hot frequency buckets in compact tables. BF16 shards
+    have no frequency index and always stream with zero pinned bytes.
     """
 
     def __init__(
         self,
-        packed_dir: Path,
-        luts_np: dict[str, np.ndarray],
-        *,
-        ple_ram_mb: float = 0.0,
+        table_dir: Path | None = None,
+        luts: dict[str, np.ndarray] | None = None,
+        ram_budget_mb: float = 0.0,
         io_workers: int = 16,
+        *,
+        packed_dir: Path | None = None,
+        luts_np: dict[str, np.ndarray] | None = None,
+        ple_ram_mb: float | None = None,
     ):
-        self.dir = Path(packed_dir)
+        # The keyword-only aliases keep pre-0.6.2 reader callers compatible.
+        if table_dir is None:
+            table_dir = packed_dir
+        if table_dir is None:
+            raise TypeError("PLETableReader requires a table directory")
+        self.dir = Path(table_dir)
         self.meta = json.loads((self.dir / "ple_ngram_meta.json").read_text())
         self.num_rows = int(self.meta["num_rows"])
         self.dim = int(self.meta["dim"])
+        budget = ram_budget_mb if ple_ram_mb is None else ple_ram_mb
+        self.ple_ram_budget_bytes = max(0, int(round(float(budget) * 1e6)))
+        self.io_workers = max(1, int(io_workers))
+        self._io_pool: ThreadPoolExecutor | None = None
+        self._shard_fds: list[int] = []
+        self.pinned_buckets: list[int] = []
+        self.pinned_bytes = self.ram_hits = self.disk_reads = self.disk_bytes = 0
+        try:
+            if self.meta.get("format") == "bf16_sharded":
+                self._open_shards()
+                files = self.meta["shards"]
+            else:
+                self.luts = luts if luts is not None else (luts_np or {})
+                self._open_compact()
+                files = ["ple_ngram.bin", "ple_ngram_index.bin", "ple_ngram_meta.safetensors"]
+            # Persistent prompt snapshots include PLE activations. Identify the opened
+            # table even when a local pack is replaced in-place, without scanning its data.
+            stats = [(self.dir / name).stat() for name in ["ple_ngram_meta.json", *files]]
+            self.cache_identity = (str(self.dir.resolve()), [(s.st_ino, s.st_size, s.st_mtime_ns) for s in stats])
+            if self.io_workers > 1:
+                self._io_pool = ThreadPoolExecutor(max_workers=self.io_workers, thread_name_prefix="ple-pread")
+        except BaseException:
+            self.close()
+            raise
+
+    def _open_shards(self) -> None:
+        if self.meta.get("dtype") != "bfloat16":
+            raise ValueError("bf16_sharded PLE table requires dtype 'bfloat16'")
+        self.rows_per_shard = int(self.meta["rows_per_shard"])
+        if min(self.num_rows, self.dim, self.rows_per_shard) <= 0:
+            raise ValueError("bf16_sharded num_rows, dim and rows_per_shard must be positive")
+        self.row_bytes = self.dim * 2
+        total_bytes = self.num_rows * self.row_bytes
+        if self.meta.get("total_bytes", total_bytes) != total_bytes:
+            raise ValueError(f"bf16_sharded total_bytes must be {total_bytes}")
+        count = (self.num_rows + self.rows_per_shard - 1) // self.rows_per_shard
+        shards = self.meta.get("shards")
+        if not isinstance(shards, list) or len(shards) != count or len(set(shards)) != count:
+            raise ValueError(f"bf16_sharded table requires {count} distinct shard files")
+        for i, name in enumerate(shards):
+            fd = os.open(self.dir / name, os.O_RDONLY)
+            self._shard_fds.append(fd)
+            rows = min(self.rows_per_shard, self.num_rows - i * self.rows_per_shard)
+            size = os.fstat(fd).st_size
+            if size != rows * self.row_bytes:
+                raise ValueError(f"PLE shard {name} has {size} bytes, expected {rows * self.row_bytes}")
+
+    def _open_compact(self) -> None:
         self.block_rows = int(self.meta["block_rows"])
         self.n_buckets = int(self.meta["n_buckets"])
         self.buckets = self.meta["buckets"]
-        self.luts = luts_np
-        self.ple_ram_budget_bytes = max(0, int(round(float(ple_ram_mb) * 1e6)))
-        self.io_workers = max(1, int(io_workers))
 
         # Load per-bucket signs & mean vectors (~10 KB total)
         # Note: safetensors.numpy does not support bfloat16 directly -> read raw uint16 via torch or safetensors header
@@ -333,8 +486,6 @@ class PLETableReader:
         # Optional hot-bucket RAM pinning: preload hottest contiguous prefix b00..bK within ple_ram_mb
         self._pinned_raw: dict[int, bytes] = {}
         self._pinned_mv: dict[int, memoryview] = {}
-        self.pinned_buckets: list[int] = []
-        self.pinned_bytes: int = 0
         if self.ple_ram_budget_bytes > 0:
             for kb, em in enumerate(self.buckets):
                 fmt = em["fmt"]
@@ -355,20 +506,13 @@ class PLETableReader:
                 self.pinned_buckets.append(kb)
                 self.pinned_bytes += nbytes
 
-        # Persistent worker pool for concurrent cold pread waves (os.pread releases the GIL)
-        self._io_pool: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=self.io_workers, thread_name_prefix="ple-pread")
-            if self.io_workers > 1
-            else None
-        )
-        self.ram_hits: int = 0
-        self.disk_reads: int = 0
-        self.disk_bytes: int = 0
-
     def close(self) -> None:
         if getattr(self, "_io_pool", None) is not None:
             self._io_pool.shutdown(wait=True)
             self._io_pool = None
+        for fd in self._shard_fds:
+            os.close(fd)
+        self._shard_fds.clear()
         for mv in getattr(self, "_pinned_mv", {}).values():
             mv.release()
         self._pinned_mv = {}
@@ -389,16 +533,33 @@ class PLETableReader:
         row_bytes, off = req
         return os.pread(self._bin_fd, row_bytes, off)
 
+    def _pread_shard_row(self, row: int) -> bytes:
+        shard, local_row = divmod(row, self.rows_per_shard)
+        return _pread_exact(self._shard_fds[shard], self.row_bytes, local_row * self.row_bytes)
+
     def lookup_rows(self, row_ids: np.ndarray) -> np.ndarray:
         """Look up arbitrary row_ids [...] -> float32 [..., dim]."""
-        ids = np.asarray(row_ids, dtype=np.int64)
+        ids = np.asarray(row_ids)
+        sharded = self.meta.get("format") == "bf16_sharded"
+        if sharded and ids.size and ids.dtype.kind not in "iu":
+            raise TypeError("PLE row IDs must be integers")
+        ids = ids.astype(np.int64, copy=False)
         flat = ids.reshape(-1)
-        out = np.empty((len(flat), self.dim), dtype=np.float32)
         if len(flat) == 0:
-            return out.reshape(*ids.shape, self.dim)
+            return np.empty((*ids.shape, self.dim), dtype=np.float32)
 
         # Deduplicate row_ids within batch (common across bigrams/trigrams!)
         uniq, inv = np.unique(flat, return_inverse=True)
+        if sharded:
+            if uniq[0] < 0 or uniq[-1] >= self.num_rows:
+                raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
+            rows = uniq.tolist()
+            read = self._io_pool.map if self._io_pool is not None and len(rows) > 1 else map
+            raw = b"".join(read(self._pread_shard_row, rows))
+            self.disk_reads += len(rows)
+            self.disk_bytes += len(raw)
+            decoded = decode_bf16_bytes_np(raw).reshape(-1, self.dim)
+            return decoded[inv].reshape(*ids.shape, self.dim)
         uniq_out = np.empty((len(uniq), self.dim), dtype=np.float32)
 
         # Group by bucket for batched RHT/dequant
@@ -467,8 +628,7 @@ class PLETableReader:
                     Q = self.luts[fmt][idx] * scales.astype(np.float32)[:, None]
                 uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb][None, :]
 
-        out[:] = uniq_out[inv]
-        return out.reshape(*ids.shape, self.dim)
+        return uniq_out[inv].reshape(*ids.shape, self.dim)
 
 
 def compute_qwen4_ngram_ids_np(
@@ -535,6 +695,7 @@ class ColdExpertBlobStore:
     def __init__(self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024):
         self.dir = Path(packed_dir)
         self.max_cache_bytes = int(max_cache_bytes)
+        self._lock = Lock()
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
         self._fds: dict[int, int] = {}
@@ -543,20 +704,31 @@ class ColdExpertBlobStore:
         self.misses = 0
         self.bytes_read = 0
 
-        for li, m in enumerate(layer_metas):
-            exp = m.get("experts", {})
-            cfile = exp.get("cold_file")
-            if cfile:
-                self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
-                self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+        try:
+            for li, m in enumerate(layer_metas):
+                exp = m.get("experts", {})
+                cfile = exp.get("cold_file")
+                if cfile:
+                    self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
+                    self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
-        for fd in self._fds.values():
-            os.close(fd)
-        self._fds.clear()
+        with self._lock:
+            for fd in self._fds.values():
+                os.close(fd)
+            self._fds.clear()
+            self._cache.clear()
+            self.cur_bytes = 0
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
+        with self._lock:
+            return self._get(layer_idx, expert_id)
+
+    def _get(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         key = (layer_idx, expert_id)
         hit = self._cache.get(key)
         if hit is not None:
@@ -566,12 +738,13 @@ class ColdExpertBlobStore:
 
         self.misses += 1
         entry = self._index[layer_idx][expert_id]
-        raw = os.pread(self._fds[layer_idx], entry["nbytes"], entry["offset"])
+        raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
         self.bytes_read += len(raw)
 
         parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
         pos = 0
-        dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "float16": np.float16, "float32": np.float32}
+        dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
+                     "float16": np.float16, "float32": np.float32}
         for part in entry["parts"]:
             nb = part["nbytes"]
             dt = dtype_map[part["dtype"]]
@@ -579,9 +752,11 @@ class ColdExpertBlobStore:
             parsed[part["side"]][part["name"]] = arr
             pos += nb
 
+        if pos > self.max_cache_bytes:
+            return parsed
         self._cache[key] = parsed
-        self.cur_bytes += len(raw)
-        while self.cur_bytes > self.max_cache_bytes and len(self._cache) > 1:
+        self.cur_bytes += pos
+        while self.cur_bytes > self.max_cache_bytes:
             _, evicted = self._cache.popitem(last=False)
             ev_b = sum(a.nbytes for side in ("gu", "dn") for a in evicted[side].values())
             self.cur_bytes = max(0, self.cur_bytes - ev_b)

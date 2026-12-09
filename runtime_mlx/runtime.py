@@ -103,6 +103,12 @@ def detect_format(path: str | Path) -> str:
 
 def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     """Read model metadata without loading weights into GPU memory."""
+    from runtime_cuda.qwen4.inspection import inspect_qwen4
+
+    qwen4 = inspect_qwen4(path_or_repo)
+    if qwen4 is not None:
+        # Keep the Python dispatch family stable. manifest_format names the exact layout.
+        return {**qwen4, "format": "qwen4-packed-1"}
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
     config = json.loads((directory / "config.json").read_text())
@@ -163,20 +169,6 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         info["default_mode_mlx"] = manifest.get("default_mode_mlx")
         info["default_mode_cuda"] = manifest.get("default_mode_cuda")
         info["separate_lm_head"] = True
-    elif fmt == "qwen4-packed-1":
-        manifest = json.loads((directory / "manifest.json").read_text())
-        info["manifest_format"] = manifest.get("format")
-        info["packed_bytes"] = sum(
-            f.stat().st_size
-            for f in directory.iterdir()
-            if f.is_file() and f.name != "README.md"
-        )
-        info["ram_weights_gb"] = manifest.get("ram_weights_gb")
-        info["flash_tables_gb"] = manifest.get("flash_tables_gb")
-        info["total_weights_gb"] = manifest.get("total_weights_gb")
-        info["router_modes"] = manifest.get("router_modes")
-        info["default_router_mode"] = manifest.get("default_router_mode")
-        info["separate_lm_head"] = True
     else:
         meta = json.loads((directory / "lamq.json").read_text())
         weights = directory / "model.safetensors"
@@ -197,6 +189,7 @@ def load(
     global_kv: str | None = None,
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
+    ple_table: str | Path | None = None,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
@@ -224,6 +217,7 @@ def load(
             kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
             router_mode=router_mode,
             ple_ram_mb=float(ple_ram_mb or 0.0),
+            ple_table=ple_table,
         )
 
     from . import model as lamq_model
@@ -397,6 +391,7 @@ class Runtime:
         global_kv: str | None = None,
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
+        ple_table: str | Path | None = None,
     ) -> Runtime:
         """Load a quantized model and, optionally, a paired drafter."""
         model_path = resolve_path(model)
@@ -425,6 +420,7 @@ class Runtime:
                 global_kv=global_kv,
                 router_mode=router_mode,
                 ple_ram_mb=ple_ram_mb,
+                ple_table=ple_table,
             )
             return cls(m, tok, model_path=model_path, format_name=fmt)
 
@@ -455,6 +451,7 @@ class Runtime:
                 kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
                 router_mode=router_mode,
                 ple_ram_mb=float(ple_ram_mb or 0.0),
+                ple_table=ple_table,
             )
             draft = Qwen4DrafterMLX(drafter_path)
             return cls(

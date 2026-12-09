@@ -6,6 +6,7 @@ from .codec import Qwen4Config
 _MODEL_EXPORTS = (
     "Qwen4Cache",
     "Qwen4CUDAModel",
+    "Qwen4PackedModel",
     "Qwen4DrafterCUDA",
     "load_qwen4_cuda",
     "stream_qwen4_cuda",

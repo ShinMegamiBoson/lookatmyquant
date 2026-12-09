@@ -423,7 +423,11 @@ def _make_mini_qwen4_fixture(
             if k_s.startswith(pref):
                 split_steering[k_s] = v_s
         split_steering[f"split.routers.stock.layer_{li:02d}"] = r_stock.clone()
-        split_steering[f"split.routers.sweetspot.layer_{li:02d}"] = r_sweet.clone()
+        if v4_layout:
+            split_steering[f"split.routers.balanced.layer_{li:02d}"] = r_sweet.clone()
+            split_steering[f"split.routers.fast.layer_{li:02d}"] = -r_stock
+        else:
+            split_steering[f"split.routers.sweetspot.layer_{li:02d}"] = r_sweet.clone()
         split_steering[f"{pref}.mlp.gate.weight"] = r_stock.clone()
 
         gu_seed_in = 1000 * li + 500
@@ -522,6 +526,14 @@ def _make_mini_qwen4_fixture(
                     if fk in lt:
                         hot_t[fk] = lt[fk][slots].contiguous()
                 meta_s[fm] = {"count": len(pairs), "out_rot": f"{pref_s}.{fm}.s_out_bits" in lt}
+        if v4_layout:
+            for side, fmts, hot_meta in (("gu", gu_meta_f, hgu_m), ("dn", dn_meta_f, hdn_m)):
+                for fmt in fmts:
+                    info = hot_meta.setdefault(fmt, {"count": 0, "out_rot": False})
+                    key = f"exp.{side}.{fmt}.lut"
+                    if key in hot_t:
+                        info["lut_key"] = f"tables.layer_{li:02d}.{side}.{fmt}"
+                        hot_t[info["lut_key"]] = hot_t.pop(key)
         cold_idx = {}
         off = 0
         with (split_dir / f"layer_{li:02d}_cold.bin").open("wb") as fc:
@@ -538,6 +550,8 @@ def _make_mini_qwen4_fixture(
                             ks += ("s_out_bits",)
                     for suf in ks:
                         ten = lt[f"exp.{side}.{fm}.{suf}"][sl].contiguous()
+                        if v4_layout and suf == "codes" and ten.dtype == torch.int32:
+                            ten = ten.view(torch.uint32)
                         raw = ten.reshape(-1).view(torch.uint8).numpy().tobytes() if ten.dtype != torch.uint8 else ten.numpy().tobytes()
                         parts_spec.append({"side": side, "name": suf, "dtype": str(ten.dtype).replace("torch.", ""), "shape": list(ten.shape), "nbytes": len(raw)})
                         bufs.append(raw)
@@ -567,7 +581,9 @@ def _make_mini_qwen4_fixture(
     st_save_pt({k: v.contiguous() for k, v in split_steering.items()}, str(split_dir / "steering.safetensors"))
     (whole_dir / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1", "num_layers": N_LAYERS}, indent=2))
     (split_dir / "manifest.json").write_text(
-        json.dumps({"format": "qwen4-packed-1-split", "num_layers": N_LAYERS, "router_modes": ["stock", "sweetspot"], "default_router_mode": "stock"}, indent=2)
+        json.dumps({"format": "qwen4-packed-1-split", "num_layers": N_LAYERS,
+                    "router_modes": ["stock", "balanced" if v4_layout else "sweetspot"],
+                    "default_router_mode": "stock"}, indent=2)
     )
 
     d_st: dict[str, torch.Tensor] = {"norm_out.weight": torch.ones(H, dtype=torch.bfloat16)}
@@ -925,8 +941,160 @@ class PeriodicModelParityTest(unittest.TestCase):
                         np.testing.assert_array_equal(logits.argmax(-1), ref.argmax(-1))
                     if path == split:
                         self.assertGreater(model.cold_store.misses, 0)
-                        model.set_router_mode("sweetspot")
+                        model.set_router_mode("balanced" if v4_layout else "sweetspot")
                         self.assertEqual(model.layers[0].mlp.router_w.dtype, mx.float32)
+
+
+class PeriodicSplitRouterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cls.whole, cls.split, _ = _make_mini_qwen4_fixture(root, v4_layout=True)
+        cls.table = root / "external"
+        cls.table.mkdir()
+        rows = (torch.randn(512, 128, generator=torch.Generator().manual_seed(11)) * 0.05).bfloat16()
+        shards = []
+        for i, block in enumerate(rows.split(200)):
+            name = f"ple_ngram_shard_{i:02d}.bin"
+            (cls.table / name).write_bytes(block.view(torch.uint16).numpy().tobytes())
+            shards.append(name)
+        (cls.table / "ple_ngram_meta.json").write_text(json.dumps({
+            "format": "bf16_sharded", "dtype": "bfloat16", "num_rows": 512, "dim": 128,
+            "rows_per_shard": 200, "shards": shards, "total_bytes": rows.numel() * 2,
+        }))
+        for p in cls.split.glob("ple_ngram*"):
+            p.unlink()
+        manifest_path = cls.split / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest.update(ple_table_repo=str(cls.table), default_router_mode="balanced")
+        manifest_path.write_text(json.dumps(manifest))
+
+    def test_pytorch_cpu(self):
+        from runtime_cuda.qwen4 import Qwen4CUDAModel
+        self._check_models(lambda path, **kw: Qwen4CUDAModel(path, device="cpu", **kw),
+                           torch.tensor, lambda m, ids, cache: m.forward(ids, cache=cache).float().numpy())
+
+    def test_metal(self):
+        try:
+            import mlx.core as mx
+        except ImportError:
+            self.skipTest("MLX is unavailable")
+        from runtime_mlx.qwen4 import Qwen4MLXModel
+        self.assertEqual(mx.default_device(), mx.Device(mx.gpu))
+        self._check_models(Qwen4MLXModel, mx.array, lambda m, ids, cache: np.array(m(ids, cache=cache).astype(mx.float32)))
+
+    def test_generate_rejects_unknown_router(self):
+        try:
+            import mlx.core
+        except ImportError:
+            self.skipTest("MLX is unavailable")
+        from runtime_mlx.cli import main
+        error = StringIO()
+        with redirect_stderr(error), self.assertRaises(SystemExit) as failure:
+            main(["generate", str(self.split), "--router-mode", "missing", "-p", "hello"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("Unknown router mode 'missing'", error.getvalue())
+
+    def test_concurrent_uint32_cold_reads_share_one_cache_entry(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from runtime_cuda.qwen4.codec import ColdExpertBlobStore
+
+        meta = json.loads((self.split / "layer_00_meta.json").read_text())
+        size = meta["experts"]["cold_index"]["4"]["nbytes"]
+        store = ColdExpertBlobStore(self.split, [meta], max_cache_bytes=size)
+        self.addCleanup(store.close)
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: store.get_expert_raw(0, 4), range(8)))
+        self.assertTrue(all(result is results[0] for result in results))
+        self.assertEqual(results[0]["gu"]["codes"].dtype, np.uint32)
+        self.assertEqual((store.misses, store.hits, store.cur_bytes, store.bytes_read), (1, 7, size, size))
+        store.close()
+        self.assertEqual(store.cur_bytes, 0)
+
+    def _check_models(self, load, array, logits):
+        whole = load(self.whole, ple_table=self.table)
+        self.addCleanup(whole.close)
+        split = load(self.split)
+        self.addCleanup(split.close)
+        self.assertEqual(split.available_router_modes, ["stock", "balanced", "fast"])
+        self.assertEqual(split.cold_store.bytes_read, 0)
+        self.assertEqual(split.active_router_mode, "balanced")
+        for layer in split.layers:
+            moe = layer.mlp
+            for formats, slots, slabs, tables in ((moe.gu_fmt, moe.gu_slot, moe.gu_slabs, moe.gu_luts),
+                                                  (moe.dn_fmt, moe.dn_slot, moe.dn_slabs, moe.dn_luts)):
+                resident = {ID_TO_FMT[int(fid)] for fid in formats[slots >= 0]}
+                self.assertEqual(set(slabs), resident)
+                self.assertTrue(set(PERIODIC_FORMATS) - resident)
+                self.assertTrue(set(PERIODIC_FORMATS) <= tables.keys())
+                self.assertTrue(all("s_out" not in slab for slab in slabs.values()))
+
+        prompt = array([[10, 42, 7, 2, 19]])
+        balanced = logits(split, prompt, None)
+        banks = st_load_pt(str(self.split / "steering.safetensors"))
+        for mode in ("stock", "fast", "balanced", "stock"):
+            split.set_router_mode(mode)
+            for i, layer in enumerate(split.layers):
+                np.testing.assert_array_equal(np.asarray(layer.mlp.router_w), banks[f"split.routers.{mode}.layer_{i:02d}"].float())
+            scores = logits(split, prompt, None)
+            if mode == "balanced":
+                np.testing.assert_array_equal(scores, balanced)
+            else:
+                self.assertGreater(float(np.max(np.abs(scores - balanced))), 1e-5)
+            if mode == "fast":
+                fast = scores
+        self.assertGreater(float(np.max(np.abs(scores - fast))), 1e-5)
+        with self.assertRaisesRegex(ValueError, "Unknown router mode.*stock.*balanced.*fast"):
+            split.set_router_mode("missing")
+        self.assertEqual(split.active_router_mode, "stock")
+        with self.assertRaisesRegex(ValueError, "Unknown router mode"):
+            load(self.split, router_mode="missing")
+
+        caches = [model.make_cache() for model in (whole, split)]
+        # Two experts per token make 131 tokens span a 256-slot prefill and a six-slot tail.
+        prefill = array([list(range(131))])
+        for ids in (prefill, *(array([[token]]) for token in (88, 101, 5, 14, 18, 19))):
+            reference = logits(whole, ids, caches[0])
+            actual = logits(split, ids, caches[1])
+            np.testing.assert_allclose(actual, reference, atol=1e-5, rtol=0)
+        self.assertGreater(split.ple_reader.disk_reads, 0)
+        cold_experts = sum(np.count_nonzero(layer.mlp.gu_slot < 0) for layer in split.layers)
+        self.assertEqual(split.cold_store.misses, cold_experts)
+
+    def test_cold_experts_leave_no_resident_metal_weights(self):
+        try:
+            import mlx.core as mx
+        except ImportError:
+            self.skipTest("MLX is unavailable")
+        from runtime_mlx.qwen4 import Qwen4MLXModel
+        with patch.object(mx, "clear_cache", wraps=mx.clear_cache) as clear_cache:
+            model = Qwen4MLXModel(self.split, cold_cache_mb=0)
+        self.addCleanup(model.close)
+        self.assertGreaterEqual(clear_cache.call_count, len(model.layers))
+        moe = model.layers[0].mlp
+        # Input column i routes to experts 2*i and 2*i+1. Warm up on the resident pairs first.
+        routes = np.zeros((moe.E, moe.H), np.float32)
+        routes[np.arange(moe.E), np.arange(moe.E) // 2] = 4
+        probes = mx.array(np.eye(4, moe.H), mx.bfloat16)
+        with patch.object(moe, "router_w", mx.array(routes)):
+            for i in (0, 1):
+                mx.eval(moe(probes[None, i:i + 1]))
+            self.assertEqual(model.cold_store.bytes_read, 0)
+            mx.synchronize()
+            before = mx.get_active_memory()
+            for budget in (0, 1024 * 1024):
+                store = model.cold_store
+                store.max_cache_bytes = budget
+                misses = store.misses
+                for i in (2, 3, 2, 3):
+                    mx.eval(moe(probes[None, i:i + 1]))
+                self.assertEqual(store.misses - misses, 4 if budget else 8)
+                self.assertLessEqual(store.cur_bytes, budget)
+                # A single cold expert's codes exceed 50 KB. Only small kernel metadata may persist.
+                mx.synchronize()
+                self.assertLess(mx.get_active_memory() - before, 4096)
 
 
 class Qwen4GroupRankingTest(unittest.TestCase):

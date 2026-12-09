@@ -13,16 +13,23 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Iterator
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from functools import partial
 
-from .runtime import Chunk, Runtime, encode_prompt, inspect_model
+from runtime_cuda.cli import add_benchmark_command, add_qwen4_args, qwen4_load_kwargs
+from runtime_cuda.qwen4.codec import PLETableResolutionError
+
+from .runtime import Chunk, Runtime, encode_messages, encode_prompt, inspect_model
 
 
-def _add_runtime_args(
-    parser: argparse.ArgumentParser, *, default_max_tokens: int, allow_cuda: bool = False
-) -> None:
+def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: int) -> None:
     parser.add_argument("model", help="local model directory or Hugging Face repo ID")
+    parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
+    parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
+    parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
+    parser.add_argument("--seed", type=int, help="random seed for CUDA sampling on supported engines")
+    parser.add_argument("--draft-block-size", type=int, help="CUDA DSpark draft block size (default 2)")
     parser.add_argument(
         "--drafter",
         default=None,
@@ -31,11 +38,11 @@ def _add_runtime_args(
     parser.add_argument(
         "--mode",
         choices=("linear", "chat-fork", "copy-wide", "autodyn16", "autospec", "dense"),
-        default=None if allow_cuda else "linear",
+        default=None,
         help="MLX speculative verifier strategy (e.g. linear/chat-fork/copy-wide, or autodyn16/autospec/dense for Turbo4)",
     )
     parser.add_argument(
-        "--block-size", type=int, default=None if allow_cuda else 8, help="MLX draft block size (8 or 16)"
+        "--block-size", type=int, help="MLX draft block size (8 or 16)"
     )
     parser.add_argument(
         "--max-tokens",
@@ -53,7 +60,7 @@ def _add_runtime_args(
         help="nucleus sampling probability when --temp > 0",
     )
     parser.add_argument(
-        "--prefill-chunk", type=int, default=None if allow_cuda else -1,
+        "--prefill-chunk", type=int,
         help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
     )
     parser.add_argument(
@@ -95,17 +102,7 @@ def _add_runtime_args(
         default="full",
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
-    parser.add_argument(
-        "--router-mode",
-        default=None,
-        help="router mode for Qwen4 RAM+Flash split models (stock, balanced, sweetspot, turbo, fast)",
-    )
-    parser.add_argument(
-        "--ple-ram-mb",
-        type=float,
-        default=0.0,
-        help="optional RAM budget in MB to pin the hottest Qwen4 Layer-1 PLE n-gram buckets in memory (0 = stream all buckets via parallel pread)",
-    )
+    add_qwen4_args(parser)
     parser.add_argument(
         "--dense-drafter",
         action="store_true",
@@ -132,8 +129,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         full_vocab=args.full_vocab,
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
-        router_mode=getattr(args, "router_mode", None),
-        ple_ram_mb=getattr(args, "ple_ram_mb", 0.0),
+        **qwen4_load_kwargs(args),
     )
 
 
@@ -186,8 +182,17 @@ def _cmd_generate(args: argparse.Namespace) -> int:
 
 
 def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
-    from tokenizers.decoders import DecodeStream
+    with _cuda_session(args) as (tokenizer, stream):
+        if args.raw:
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+        else:
+            ids = encode_prompt(tokenizer, prompt, system=args.system, thinking=args.thinking)
+        yield from stream(ids)
 
+
+@contextmanager
+def _cuda_session(args: argparse.Namespace):
+    from tokenizers.decoders import DecodeStream
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
     open_kw: dict = {
@@ -200,50 +205,62 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
         open_kw["codec"] = args.codec
     if getattr(args, "global_kv", None) is not None:
         open_kw["global_kv"] = args.global_kv
-    if getattr(args, "router_mode", None) is not None:
-        open_kw["router_mode"] = args.router_mode
-    if getattr(args, "ple_ram_mb", 0.0):
-        open_kw["ple_ram_mb"] = args.ple_ram_mb
+    open_kw.update(qwen4_load_kwargs(args))
     with open_model(args.model, **open_kw) as (model, tokenizer):
-        if args.raw:
-            ids = tokenizer.encode(prompt, add_special_tokens=False)
-        else:
-            ids = encode_prompt(tokenizer, prompt, system=args.system, thinking=args.thinking)
-        context = len(ids) + args.max_tokens - 1
-        if not ids or context > model.context_limit:
-            raise ValueError("prompt is empty or prompt and generation exceed the model context")
-        if getattr(model, "engine", None) == "native":
-            model.warn_native_kv_pressure(context)
-        drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
+        engine = getattr(model, "engine", None)
+        if engine == "qwen4":
+            if args.seed is not None:
+                raise ValueError("--seed is unsupported by Qwen4 CUDA sampling")
+            if args.draft_block_size is not None:
+                raise ValueError("--draft-block-size is a DSpark option and unavailable for Qwen4 CUDA")
+            if args.engine not in (None, "auto") or args.codec != "full":
+                raise ValueError("Qwen4 CUDA requires --engine auto and --codec full")
+            if args.drafter and args.temp:
+                raise ValueError("Qwen4 speculative drafting requires --temp 0")
+        elif engine and qwen4_load_kwargs(args):
+            raise ValueError("--router-mode, --ple-ram-mb and --ple-table/--full-table require a Qwen4 model")
+        drafter = None
         stop_ids = eos_ids(model, tokenizer)
-        decoder = DecodeStream(skip_special_tokens=True)
-        stats: dict = {}
-        count, finish = 0, "length"
-        with closing(stream_tokens(
-            model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
-            drafter=drafter, draft_block_size=args.draft_block_size or 2, temperature=args.temp,
-            seed=args.seed, stats_out=stats, prefill_chunk=args.prefill_chunk,
-        )) as tokens:
-            for tid in tokens:
-                if tid in stop_ids:
-                    finish = "stop"
-                    break
-                count += 1
-                piece = decoder.step(tokenizer.backend_tokenizer, tid) or ""
-                if piece:
-                    yield Chunk(text=piece)
-        prefill_s = stats.get("prefill_seconds") or stats.get("time_to_first_token_seconds")
-        checks = stats.get("draft_checks")
-        yield Chunk(
-            text="",
-            prompt_tokens=len(ids),
-            generation_tokens=count,
-            prompt_tps=len(ids) / prefill_s if prefill_s else 0.0,
-            generation_tps=stats.get("decode_tokens_per_second") or 0.0,
-            finish_reason=finish,
-            tokens_per_check=(1 + stats["accepted_tokens"] / checks) if checks else None,
-            stats=stats,
-        )
+
+        def stream(ids):
+            nonlocal drafter
+            context = len(ids) + args.max_tokens - 1
+            if not ids or context > model.context_limit:
+                raise ValueError("prompt is empty or prompt and generation exceed the model context")
+            if engine == "native":
+                model.warn_native_kv_pressure(context)
+            # Native DSpark allocates its KV cache for a particular context.
+            if args.drafter and (drafter is None or getattr(drafter, "context", context) < context):
+                drafter = None
+                drafter = load_drafter(model, args.drafter, context=context)
+            decoder = DecodeStream(skip_special_tokens=True)
+            stats: dict = {}
+            count, finish = 0, "length"
+            with closing(stream_tokens(
+                model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
+                drafter=drafter, draft_block_size=args.draft_block_size or 2, temperature=args.temp,
+                seed=args.seed, stats_out=stats, prefill_chunk=args.prefill_chunk,
+            )) as tokens:
+                for tid in tokens:
+                    if tid in stop_ids:
+                        finish = "stop"
+                        break
+                    count += 1
+                    piece = decoder.step(tokenizer.backend_tokenizer, tid) or ""
+                    if piece:
+                        yield Chunk(text=piece)
+            prefill_s = stats.get("prefill_seconds") or stats.get("time_to_first_token_seconds")
+            checks = stats.get("draft_checks")
+            yield Chunk(
+                text="", prompt_tokens=len(ids), generation_tokens=count,
+                prompt_tps=len(ids) / prefill_s if prefill_s else 0.0,
+                generation_tps=stats.get("decode_tokens_per_second") or 0.0,
+                finish_reason=finish,
+                tokens_per_check=(1 + stats["accepted_tokens"] / checks) if checks else None,
+                stats=stats,
+            )
+
+        yield tokenizer, stream
 
 
 def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
@@ -275,7 +292,24 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
+    if args.device != "mlx":
+        with _cuda_session(args) as (tokenizer, stream):
+            return _chat_loop(args, lambda messages: stream(encode_messages(tokenizer, messages, thinking=args.thinking)))
     rt = _load_from_args(args)
+    stream_chat = partial(
+        rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
+        mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
+        adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
+        max_thinking_tokens=args.max_thinking_tokens,
+    )
+    try:
+        return _chat_loop(args, stream_chat)
+    finally:
+        if hasattr(rt.model, "close"):
+            rt.model.close()
+
+
+def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
     base_messages: list[dict[str, str]] = []
     if args.system:
         base_messages.append({"role": "system", "content": args.system})
@@ -299,23 +333,13 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         parts: list[str] = []
         last = None
         try:
-            for chunk in rt.stream_chat(
-                messages,
-                max_tokens=args.max_tokens,
-                thinking=args.thinking,
-                temp=args.temp,
-                top_p=args.top_p,
-                mode=args.mode,
-                block_size=args.block_size,
-                adaptive=not args.no_adaptive,
-                prefill_chunk=args.prefill_chunk,
-                max_thinking_tokens=args.max_thinking_tokens,
-            ):
-                if chunk.text:
-                    sys.stdout.write(chunk.text)
-                    sys.stdout.flush()
-                    parts.append(chunk.text)
-                last = chunk
+            with closing(stream_chat(messages)) as chunks:
+                for chunk in chunks:
+                    if chunk.text:
+                        sys.stdout.write(chunk.text)
+                        sys.stdout.flush()
+                        parts.append(chunk.text)
+                    last = chunk
         except KeyboardInterrupt:
             print(file=sys.stderr)
         sys.stdout.write("\n")
@@ -327,7 +351,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
-    print(json.dumps(inspect_model(args.model), indent=2))
+    info = inspect_model(args.model)
+    if info["format"] == "qwen4-packed-1":
+        info["format"] = info["manifest_format"]
+    print(json.dumps(info, indent=2))
     return 0
 
 
@@ -368,12 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
-    _add_runtime_args(p_gen, default_max_tokens=256, allow_cuda=True)
-    p_gen.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
-    p_gen.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
-    p_gen.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    p_gen.add_argument("--seed", type=int, help="random seed for CUDA sampling")
-    p_gen.add_argument("--draft-block-size", type=int, help="CUDA DSpark draft block size (default 2)")
+    _add_runtime_args(p_gen, default_max_tokens=256)
     p_gen.add_argument(
         "-p",
         "--prompt",
@@ -390,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.set_defaults(func=_cmd_generate)
 
-    p_chat = sub.add_parser("chat", help="interactive multi-turn chat on Apple silicon (MLX)")
+    p_chat = sub.add_parser("chat", help="interactive multi-turn chat on MLX or CUDA")
     _add_runtime_args(p_chat, default_max_tokens=512)
     p_chat.set_defaults(func=_cmd_chat)
 
@@ -432,6 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_serve_args(p_serve)
     p_serve.set_defaults(func=serve)
 
+    add_benchmark_command(sub)
     return ap
 
 
@@ -449,6 +472,8 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
     for name in ("no_verify", "full_vocab", "dense_drafter", "no_adaptive"):
         if getattr(args, name):
             parser.error(f"--{name.replace('_', '-')} is available only with MLX")
+    if args.max_thinking_tokens is not None:
+        parser.error("--max-thinking-tokens is available only with MLX")
     if args.top_p != 1:
         parser.error("CUDA sampling supports --temp and --seed. Leave --top-p at 1")
     if not 0 <= args.temp <= 2:
@@ -464,9 +489,12 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "generate":
+    if args.command in ("generate", "chat"):
         _validate_generate(args, parser)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ValueError, FileNotFoundError, PLETableResolutionError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

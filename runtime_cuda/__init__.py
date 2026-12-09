@@ -56,7 +56,8 @@ def _ordinal(device):
 
 
 @contextmanager
-def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full", global_kv=None, router_mode=None, ple_ram_mb=0.0):
+def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full",
+               global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None):
     """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
     import os
 
@@ -103,6 +104,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
                 device=dev,
                 router_mode=router_mode,
                 ple_ram_mb=float(ple_ram_mb or 0.0),
+                ple_table=ple_table,
                 kv_mode=kv_mode,
             )
             loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)

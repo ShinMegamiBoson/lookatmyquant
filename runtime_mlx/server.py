@@ -50,6 +50,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from runtime_cuda.cli import add_qwen4_args, qwen4_load_kwargs
+from runtime_cuda.qwen4.codec import PLETableResolutionError
+
 MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
@@ -1023,8 +1026,7 @@ class Engine:
                 drafter=args.drafter,
                 verify=not args.no_verify,
                 global_kv=getattr(args, "global_kv", None),
-                router_mode=getattr(args, "router_mode", None),
-                ple_ram_mb=getattr(args, "ple_ram_mb", 0.0),
+                **qwen4_load_kwargs(args),
             )
             self.tok = self.rt.tokenizer
             inner = getattr(self.tok, "_tokenizer", None)
@@ -2049,17 +2051,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         default="full",
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
-    p.add_argument(
-        "--router-mode",
-        default=None,
-        help="router mode for Qwen4 RAM+Flash split models (stock, balanced, sweetspot, turbo, fast)",
-    )
-    p.add_argument(
-        "--ple-ram-mb",
-        type=float,
-        default=0.0,
-        help="optional RAM budget in MB to pin the hottest Qwen4 Layer-1 PLE n-gram buckets in memory (0 = parallel pread only)",
-    )
+    add_qwen4_args(p)
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
@@ -2143,10 +2135,14 @@ def serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, default_device: str = "mlx") -> int:
     p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed Inkling-2-Mini and Qwen4 models.")
     add_serve_args(p)
-    return serve(p.parse_args(argv))
+    p.set_defaults(device=default_device)
+    try:
+        return serve(p.parse_args(argv))
+    except (ValueError, PLETableResolutionError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

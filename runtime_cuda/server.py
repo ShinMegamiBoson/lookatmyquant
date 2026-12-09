@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing
 import os
 import threading
 
+from .cli import qwen4_load_kwargs
 from . import eos_ids, load_drafter, open_model, stream_tokens
 from runtime_mlx.server import (
     ClientGone, EFFORTS, OutputParser, Qwen4OutputParser, RequestError, SPECIAL,
@@ -28,10 +29,7 @@ class Engine:
                 open_kw["codec"] = args.codec
             if getattr(args, "global_kv", None) is not None:
                 open_kw["global_kv"] = args.global_kv
-            if getattr(args, "router_mode", None) is not None:
-                open_kw["router_mode"] = args.router_mode
-            if getattr(args, "ple_ram_mb", 0.0):
-                open_kw["ple_ram_mb"] = args.ple_ram_mb
+            open_kw.update(qwen4_load_kwargs(args))
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **open_kw))
             if not 1 <= args.context <= self.model.context_limit:
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")
@@ -205,3 +203,13 @@ class Engine:
             job = self.prepare({"messages": [{"role": "user", "content": "Say OK."}],
                                 "max_tokens": 4, "temperature": temperature})
             self.run(job, lambda *_: None, lambda: False)
+
+
+def main(argv=None):
+    from runtime_mlx.server import main as serve_main
+
+    return serve_main(argv, default_device="cuda")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
