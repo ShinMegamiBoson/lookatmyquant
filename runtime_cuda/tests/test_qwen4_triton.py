@@ -748,10 +748,13 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         spec.loader.exec_module(module)
         cls._tmp = tempfile.TemporaryDirectory()
         cls.packed = module._make_mini_qwen4_fixture(Path(cls._tmp.name))[0]
-        # The format-coverage fixture uses seven non-NV expert formats. The fused CUDA
-        # router supports up to four. Exercise normal model loading with a compatible pack.
         cls.graph_packed = module._make_mini_qwen4_fixture(
             Path(cls._tmp.name) / "graphs", expert_formats=("lm4", "rtr2"),
+        )[0]
+        # Nine trellis formats exceed the fused kernel's eight slots and require CPU routing.
+        cls.eager_packed = module._make_mini_qwen4_fixture(
+            Path(cls._tmp.name) / "eager", periodic=True,
+            expert_formats=(*module.PERIODIC_FORMATS, "rtr2", "rtr3", "rtr4"),
         )[0]
 
     @classmethod
@@ -865,7 +868,8 @@ class Qwen4ModelGpuTests(unittest.TestCase):
 
     @patch.dict(os.environ, {STAGED_ENV: "0"})
     def test_uva_with_cpu_expert_routing_uses_eager_execution(self):
-        model = self.model("host_q8", 32)
+        model = self.model("host_q8", 32, packed=self.eager_packed)
+        self.assertFalse(model._graph_safe_experts)
         cache = model.make_cache()
         self.assertTrue(cache.uses_uva_host)
         self.assertTrue(torch.isfinite(model.forward(torch.tensor([[7]]), cache=cache)).all().item())

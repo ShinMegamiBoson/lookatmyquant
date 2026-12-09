@@ -457,6 +457,18 @@ class PackedQwen4LinearMLX:
         self._stage_item = _dense_stage_item(fmt, self.m, tensors, luts) if _can_use_dense_stage_mx(fmt, self.n) else None
         if fast_luts is not None and self._stage_item is not None:
             self._stage = _Qwen4DenseStage([self._stage_item], self.n, fast_luts)
+            self._use_stage_storage(self._stage.codes, self._stage.scales)
+
+    def _use_stage_storage(self, padded_codes, scales):
+        # Keep individual projection and Q8 repack entry points usable as views
+        # of the owning stage. DenseStage appends four read-ahead words.
+        words = padded_codes[:-4].reshape(self.m, -1)
+        self.codes = words.view(mx.uint8) if self.fmt in ("lm6", "lm8") else words
+        self.scales = scales
+        self._stage_item.update(codes=self.codes, scales=scales)
+        if self._stage is not None:
+            self._stage.codes = padded_codes
+            self._stage.scales = scales
 
     def _post(self, y: mx.array, x: mx.array) -> mx.array:
         if self.row_scale is not None:
@@ -489,6 +501,11 @@ class FusedDenseStageMLX:
         if self.can_fuse:
             items = [lin._stage_item for lin in linears]
             self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
+            word = 0
+            for lin, (lo, hi) in zip(linears, self.stage.slices):
+                n_words = lin.codes.size // 4 if lin.fmt in ("lm6", "lm8") else lin.codes.size
+                lin._use_stage_storage(self.stage.codes[word:word + n_words + 4], self.stage.scales[lo:hi])
+                word += n_words
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]
             self.all_same_m_rot = (len({lin.m for lin in linears}) == 1) and all(lin.s_out is not None for lin in linears)
             self.s_out_stack = mx.stack([lin.s_out.astype(mx.float32) for lin in linears], axis=0) if self.all_same_m_rot else None
@@ -621,6 +638,10 @@ class PackedQwen4LMHeadMLX:
             s_in_g = mx.stack([b["s_in"].astype(mx.float32) for b in cur_q], axis=0)
             mx.eval(s_in_g)
             self._fast_groups.append({"kind": "stage", "stage": st_g, "s_in": s_in_g, "n_mats": len(cur_q)})
+            for bucket in cur_q:
+                # The stage owns these buckets for decode and prefill alike.
+                for key in ("codes", "scales", "s_in", "lut"):
+                    bucket.pop(key, None)
             cur_q.clear()
 
         for b in self.buckets:
@@ -822,6 +843,9 @@ class PackedQwen4MoEMLX:
         (
             self._dn_side, self._dn_s_out_all, self._dn_out_mask, self._dn_s_in_all, self._dn_s_blk_all,
         ) = _build_side(self.dn_slabs, self.dn_luts, em["dn_formats"], self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
+        # Both unified buffers and their sign tables are materialized at this point.
+        self.gu_slabs.clear()
+        self.dn_slabs.clear()
         self._fast_moe = True
 
     def _run_one_expert(self, e: int, x_e: mx.array, xr_gu: mx.array) -> mx.array:
@@ -881,6 +905,33 @@ class PackedQwen4MoEMLX:
             s_out=self._unpack_output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
         )
 
+    def _fast_experts(self, x, part, top_w, sh):
+        """Apply the routed experts to at most 256 token/expert pairs."""
+        k = part.shape[1]
+        eids = part.reshape(-1).astype(mx.uint32)
+        xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
+
+        if self._gu_s_blk_all is not None:
+            x_rep = mx.repeat(x, k, axis=0)
+            xr_rep = mx.repeat(xr_gu, k, axis=0)
+            x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
+            gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv)
+        else:
+            gu_y = self._gu_side(xr_gu, eids, x_div=k)
+        gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
+
+        mid = _pc_swiglu_c(gu_out, self.I)
+        xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
+
+        if self._dn_s_blk_all is not None:
+            mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
+            dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv)
+        else:
+            dn_y = self._dn_side(xr_dn, eids, x_div=1)
+        dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
+
+        return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
+
     def __call__(self, hidden_states: mx.array) -> mx.array:
         B, T, H = hidden_states.shape
         x = hidden_states.reshape(-1, H)
@@ -895,39 +946,25 @@ class PackedQwen4MoEMLX:
         logits = x.astype(mx.float32) @ self.router_w.T
         probs = mx.softmax(logits, axis=-1)
 
-        # Zero-eval-stall Metal 4 GPU UnifiedMoESide path (T=1..32, whole-RAM!)
-        if self._fast_moe and (N * k) <= 256:
+        if self._fast_moe:
             part = mx.argpartition(-probs, kth, axis=-1)[:, :k]  # [N, k] uint32/int32
             top_v = mx.take_along_axis(probs, part, axis=-1)
             if self.cfg.norm_topk_prob:
                 top_w = top_v / mx.sum(top_v, axis=-1, keepdims=True)
             else:
                 top_w = top_v
-            eids = part.reshape(-1).astype(mx.uint32)  # [N*k]
-            xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
-
-            if self._gu_s_blk_all is not None:
-                x_rep = mx.repeat(x, k, axis=0)
-                xr_rep = mx.repeat(xr_gu, k, axis=0)
-                x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
-                gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv)
+            chunk_n = max(1, 256 // k)
+            if N <= chunk_n:
+                out = self._fast_experts(x, part, top_w, sh)
             else:
-                gu_y = self._gu_side(xr_gu, eids, x_div=k)
-            gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
+                chunks = []
+                for start in range(0, N, chunk_n):
+                    rows = slice(start, start + chunk_n)
+                    chunks.append(self._fast_experts(x[rows], part[rows], top_w[rows], sh[rows]))
+                out = mx.concatenate(chunks, axis=0)
+            return out.reshape(B, T, H)
 
-            mid = _pc_swiglu_c(gu_out, self.I)  # [N*k, I]
-            xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
-
-            if self._dn_s_blk_all is not None:
-                mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv)
-            else:
-                dn_y = self._dn_side(xr_dn, eids, x_div=1)
-            dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
-
-            return _moe_reduce_c(dn_out, top_w, sh, N, k, H).reshape(B, T, H)
-
-        # Prefill / split-Flash / tiny-test fallback
+        # Split packs and unsupported layouts keep their original slabs.
         mx.eval(probs)
         probs_np = np.array(probs, dtype=np.float32)
         part = np.argpartition(-probs_np, kth, axis=-1)[:, :k]
@@ -1695,7 +1732,7 @@ class Qwen4MLXModel:
         rtr_luts = {k: v.astype(mx.float16) for k, v in self.luts.items() if is_rtr_fmt(k)}
         self.fast_luts = build_fast_luts(rtr_luts)
 
-        self.steering = mx.load(str(self.packed_dir / "steering.safetensors"))
+        steering = mx.load(str(self.packed_dir / "steering.safetensors"))
         self.embed = PackedQwen4EmbedMLX(self.packed_dir, luts_np)
         self.lm_head = PackedQwen4LMHeadMLX(self.packed_dir, self.luts, self.fast_luts)
         self.ple_reader = (
@@ -1711,13 +1748,17 @@ class Qwen4MLXModel:
         for i in range(self.config.num_hidden_layers):
             lt = mx.load(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
             self.layers.append(Qwen4DecoderLayerMLX(
-                i, lt, layer_metas[i], self.steering, self.luts, self.fast_luts, self.config,
+                i, lt, layer_metas[i], steering, self.luts, self.fast_luts, self.config,
                 ple_reader=self.ple_reader, cold_store=self.cold_store,
             ))
+            del lt
+            # Return the temporary slab and packing buffers before reading the next layer.
+            mx.clear_cache()
 
         self.final_mixer = Qwen4GatedResidualMLX(
-            "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.fast_luts, self.config, use_combine=False
+            "model.language_model.hyper_connection_mixer", None, None, None, steering, self.luts, self.fast_luts, self.config, use_combine=False
         )
+        self._split_routers = {key: value for key, value in steering.items() if key.startswith("split.routers.")}
 
         rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
         self.inv_freq = 1.0 / (self.config.rope_theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
@@ -1747,7 +1788,7 @@ class Qwen4MLXModel:
         if mode not in self.router_modes:
             raise ValueError(f"Unknown router mode {mode!r}; available: {self.router_modes}")
         for i, layer in enumerate(self.layers):
-            layer.mlp.router_w = self.steering[f"split.routers.{mode}.layer_{i:02d}"].astype(mx.float32)
+            layer.mlp.router_w = self._split_routers[f"split.routers.{mode}.layer_{i:02d}"].astype(mx.float32)
         self.active_router_mode = mode
 
     def close(self) -> None:
@@ -2113,14 +2154,15 @@ def stream_qwen4(
                                   drafter=drafter, d_kv=d_kv)
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
-        stats_out["prompt_cached_tokens"] = reused
+        # A streaming caller can close the generator as soon as it sees EOS.
+        stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused)
     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
 
     generated = 1
     yield [next_id]
     if next_id in eos or generated >= max_tokens:
         if stats_out is not None:
-            stats_out.update({"prompt_s": prompt_s, "rounds_s": 0.0, "decode_tokens": 0})
+            stats_out.update({"rounds_s": 0.0, "decode_tokens": 0})
         return
 
     t_dec = time.perf_counter()
@@ -2214,7 +2256,6 @@ def stream_qwen4(
     rounds_s = time.perf_counter() - t_dec
     if stats_out is not None:
         stats_out.update({
-            "prompt_s": prompt_s,
             "rounds_s": rounds_s,
             "decode_tokens": decode_tokens,
             "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,

@@ -46,7 +46,8 @@ class PackedCudaTests(unittest.TestCase):
     def test_all_code_formats_and_routed_slots(self):
         rng = np.random.default_rng(511)
         width, rows = 1152, 17
-        x = rng.normal(size=(3, width)).astype(np.float32)
+        x_div = 3
+        x = rng.normal(size=((len(FORMATS) + x_div - 1) // x_div, width)).astype(np.float32)
         slabs = []
         routes = []
         expected = []
@@ -61,8 +62,8 @@ class PackedCudaTests(unittest.TestCase):
             route[i] = expert
             routes.append(route)
             matrix = np.stack([decoded_row(row, width, fmt, table) for row in codes[expert]])
-            expected.append((matrix @ x[i // 3]) * scales[expert])
-        result = project(x, slabs, routes, x_div=3)
+            expected.append((matrix @ x[i // x_div]) * scales[expert])
+        result = project(x, slabs, routes, x_div=x_div)
         np.testing.assert_allclose(result, expected, rtol=2e-5, atol=3e-6)
 
     def test_hadamard_roundtrip(self):

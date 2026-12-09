@@ -4,6 +4,9 @@ from functools import lru_cache
 import numpy as np
 
 HASH_MULT_U32 = 0x9E3779B1
+# These slots are shared by the CUDA and Metal MoE kernels, independent of on-disk format IDs.
+_CANONICAL_PERIODIC_SLABS = ("rtr1p5", "rtr2", "rtr2p25", "rtr2p5", "rtr2p75", "rtr3", "rtr3p5", "rtr4")
+
 # The widths run in column order. The last column's bits occupy the low end of the row.
 PERIODIC_RTR_KSEQ: dict[str, tuple[int, ...]] = {
     "rtr1": (1,), "rtr2": (2,), "rtr3": (3,), "rtr4": (4,),

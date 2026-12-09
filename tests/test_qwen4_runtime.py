@@ -145,7 +145,7 @@ def _make_mini_qwen4_fixture(
     HC = 4
     HC_LR = 128 if periodic else 32
     N_LAYERS = 4
-    E = 8
+    E = max(8, len(expert_formats))
     TOP_K = 2
     I_MOE = I_SH = 256 if periodic else 32
     LIN_KH, LIN_VH, LIN_DK, LIN_DV = 2, 4, 32, 32
@@ -1443,7 +1443,11 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
         diff_mx_split = float(np.abs(np.array(lg_mx_full, dtype=np.float32) - np.array(lg_mx_split, dtype=np.float32)).max())
         self.assertLess(diff_mx_split, 1e-3, f"MLX whole vs split mismatch: {diff_mx_split}")
 
-        plain = [t for ch in stream_qwen4(mx_model, seq[:6], max_tokens=10, temp=0.0, eos_ids={999}) for t in ch]
+        stats = {}
+        stream = stream_qwen4(mx_model, seq[:6], max_tokens=10, temp=0.0, eos_ids={999}, stats_out=stats)
+        plain = list(next(stream))
+        self.assertGreater(stats["prompt_s"], 0)
+        plain.extend(t for chunk in stream for t in chunk)
         drafted = [t for ch in stream_qwen4(mx_model, seq[:6], max_tokens=10, temp=0.0, eos_ids={999}, drafter=mx_drafter, draft_steps=3) for t in ch]
         self.assertEqual(plain, drafted, f"MLX speculative greedy mismatch: {plain} vs {drafted}")
 

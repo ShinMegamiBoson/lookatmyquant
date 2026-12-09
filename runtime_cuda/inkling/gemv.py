@@ -19,7 +19,12 @@ import torch
 import triton
 import triton.language as tl
 
-from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_wpr
+from ..format_metadata import (
+    _CANONICAL_PERIODIC_SLABS,
+    FMT_PARAMS,
+    PERIODIC_RTR_KSEQ,
+    rtr_wpr,
+)
 from .tuning import gpu_info, tuning_for
 
 
@@ -603,7 +608,7 @@ def rtr_multitable(lut: torch.Tensor, k: int, g: int) -> torch.Tensor:
     return per_lut[(k, g)]
 
 
-def gemv_spec(fmt: str, table: torch.Tensor):
+def gemv_spec(fmt: str, table: torch.Tensor, *, unused: bool = False):
     k, g, K, hm, CH = _chunk(fmt)
     steps = PERIODIC_RTR_KSEQ.get(fmt, (k,))
     lm = fmt.startswith("lm")
@@ -612,9 +617,12 @@ def gemv_spec(fmt: str, table: torch.Tensor):
     if not lm and fmt in mt and len(steps) == 1 and k <= 4:
         g = mt[fmt]
         sw = 12 + (g - 1) * k
-        table = rtr_multitable(table, k, g)
+        if not unused:
+            table = rtr_multitable(table, k, g)
     if not lm and g > 1:
-        table = table.to(torch.float16).contiguous().view(torch.int32 if g == 2 else torch.int64)
+        # Borrow the aligned start of the dummy LUT's storage. A caller's LUT may be an offset slice.
+        table = table.as_strided((table.numel(),), (1,), 0) if unused else table.to(torch.float16).contiguous()
+        table = table.view(torch.int32 if g == 2 else torch.int64)
 
     chunk_bits = _suffix_bits(steps, CH, 0)
     max_offset = (CH - 1) * k if lm else _suffix_bits(steps, CH, g)
@@ -628,13 +636,14 @@ def gemv_spec(fmt: str, table: torch.Tensor):
     return lm, k, g, int(round(math.log2(K))), hm, CH, nw, sw, table
 
 
-def _kernel_spec(fmt: str, table: torch.Tensor, n: int):
-    lm, k, g, logk, hm, ch, nw, sw, table = gemv_spec(fmt, table)
-    if fmt in PERIODIC_RTR_KSEQ:
-        rtr_wpr(n, fmt)
-    else:
-        assert (n * k) % 32 == 0, (fmt, n)
-    assert n % ch == 0, (fmt, n)
+def _kernel_spec(fmt: str, table: torch.Tensor, n: int | None):
+    lm, k, g, logk, hm, ch, nw, sw, table = gemv_spec(fmt, table, unused=n is None)
+    if n is not None:  # Only present formats have packed rows to validate.
+        if fmt in PERIODIC_RTR_KSEQ:
+            rtr_wpr(n, fmt)
+        else:
+            assert (n * k) % 32 == 0, (fmt, n)
+        assert n % ch == 0, (fmt, n)
     return lm, PERIODIC_RTR_KSEQ.get(fmt, (k,)), g, logk, hm, ch, nw, sw, table
 
 
@@ -693,6 +702,21 @@ class MoESideGEMV:
         self.slab_of, self.loc_of = slab_of.to(torch.int32).contiguous(), loc_of.to(torch.int32).contiguous()
         self.ptrs, self.consts = [], {}
         self.has_nv = nvfp4 is not None
+        by_fmt = {s[0]: s for s in slabs}
+        if slabs and len(by_fmt) == len(slabs) and all(f in _CANONICAL_PERIODIC_SLABS for f in by_fmt):
+            # Translate the pack's routing once. Read all old indices before replacing any of them.
+            remap = list(range(self.NV_SLAB))
+            remap[:len(slabs)] = [_CANONICAL_PERIODIC_SLABS.index(s[0]) for s in slabs]
+            if self.has_nv:
+                # The old kernel's final else handled NV starting at max(4, NSLAB).
+                for j in range(max(4, len(slabs)), self.NV_SLAB):
+                    remap[j] = self.NV_SLAB
+            old = self.slab_of
+            lookup = old.new_tensor(remap)
+            self.slab_of = torch.where((old >= 0) & (old < self.NV_SLAB),
+                                       lookup[old.clamp(0, self.NV_SLAB - 1).long()], old)
+            dummy = slabs[0][1:]
+            slabs = [by_fmt.get(fmt, (fmt, *dummy)) for fmt in _CANONICAL_PERIODIC_SLABS]
         if self.has_nv:
             from .formats import nvfp4_tables
 
@@ -703,7 +727,7 @@ class MoESideGEMV:
         for i in range(self.NV_SLAB):
             if slabs:
                 fmt, codes, scales, lut = slabs[min(i, len(slabs) - 1)]
-                lm, steps, g, logk, hm, CH, nw, sw, table = _kernel_spec(fmt, lut, n)
+                _, steps, g, logk, hm, CH, nw, sw, table = _kernel_spec(fmt, lut, n if fmt in by_fmt else None)
                 self.ptrs += [codes, scales, table]
             else:
                 steps, g, logk, hm, CH, nw, sw = (2,), 4, 9, 0, 16, 2, 12

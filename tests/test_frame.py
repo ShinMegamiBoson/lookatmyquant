@@ -88,7 +88,7 @@ def test_model_level_gauges_preserve_function():
     # Diagonal gauges on the bonds AWQ uses fold into gains and rows: function unchanged.
     for i in (0, 17):
         for bond in ("attn_in", "mlp_in", "down_in"):
-            net = gauge_diag(net, (i, bond), torch.rand(net.linears[(i, "down" if bond == "down_in" else "q")].dim("i"), device="mps") + 0.5)
+            net = gauge_diag(net, (i, bond), torch.rand(net.linears[(i, "down" if bond == "down_in" else "q")].dim("i"), device=M.DEVICE) + 0.5)
     assert (M.logits(net.compile(), ids) - base).abs().max() < 1e-3, "diagonal gauges must preserve logits"
     # A rotation of a residual segment is refused until the norm that reads it has its gain folded away.
     Q, _ = torch.linalg.qr(torch.randn(960, 960, dtype=torch.float64))

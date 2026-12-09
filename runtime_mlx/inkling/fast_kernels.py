@@ -15,12 +15,17 @@ from __future__ import annotations
 import math
 import os
 from functools import lru_cache
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, PERIODIC_RTR_KSEQ, rtr_wpr
+from runtime_cuda.format_metadata import (
+    CUSTOM_RTR_FORMATS,
+    PERIODIC_RTR_KSEQ,
+    _CANONICAL_PERIODIC_SLABS,
+    rtr_wpr,
+)
 
 from .kernels import HASH_MULT_HEX, _TrellisWindow, hadamard_factors_mx, nvfp4_luts_mx
 from .specevolve_kernels import (
@@ -56,12 +61,28 @@ FMT_ID = {
 
 _RTR_FORMAT = {FMT_ID[fmt]: fmt for fmt in PERIODIC_RTR_KSEQ}
 _NEW_RTR = {FMT_ID[fmt] for fmt in CUSTOM_RTR_FORMATS}
+_CANONICAL_PERIODIC_FIDS = frozenset(FMT_ID[fmt] for fmt in _CANONICAL_PERIODIC_SLABS)
 
 
 def _trellis_wpr(n: int, fid: int) -> int:
     if fid in _RTR_FORMAT:
         return rtr_wpr(n, _RTR_FORMAT[fid])
     return n * (fid + 1) // 32  # ht1..ht3
+
+
+def _moe_kernel_fids(present: Iterable[int], n_cols: int) -> tuple[int, ...]:
+    """Share scalar periodic shaders across layers while preserving the legacy decoders."""
+    fids = set(present)
+    supported = _CANONICAL_PERIODIC_FIDS | {FMT_ID["rtr5"], FMT_ID["nvfp4"]}
+    if _NEW_RTR.intersection(fids) and fids <= supported:
+        for fid in _CANONICAL_PERIODIC_FIDS - fids:
+            try:
+                # Only emit branches with whole 32-bit words per row at this width.
+                rtr_wpr(n_cols, _RTR_FORMAT[fid])
+            except ValueError:
+                continue
+            fids.add(fid)
+    return tuple(sorted(fids))
 
 
 def _moe_scalar_fids(fids: tuple[int, ...]) -> tuple[int, ...]:
@@ -1753,7 +1774,7 @@ class DenseStage:
 # ----------------------------------------------------------------------------- Unified 1-Launch Multi-Format MoE
 
 @lru_cache(maxsize=64)
-def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False, plan_cap: int = 64):
+def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False):
     """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs.
 
     Modes:
@@ -1914,7 +1935,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         a(f"    const uint gb = rb_i * blocks_per_tg + simd * {groups_per_simd}u + hw;")
         a("    if (gb >= total_blocks) continue;")
         a("    const uint u = gb / blocks_per_u, r0 = (gb - u * blocks_per_u) * RPS;")
-        a(f"    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[{1 + plan_cap}u + u];")
+        a("    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[meta[3] + u];")
         if n_rg > 1:
             a(f"    const uint rg = r0 / rg_sz, r_loc = r0 - rg * rg_sz, idx_rg = eid * {n_rg}u + rg;")
             a("    const uint fid = exp_fid[idx_rg], m_grp = rg_sz;")
@@ -1948,10 +1969,9 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         if has_nv:
             in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
         tag = "_".join(str(f) for f in fids)
-        pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
         nv_sfx = "_nvp2" if has_nv else ""
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{pc_sfx}{nv_sfx}",
+            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}",
             input_names=in_names,
             output_names=["y"],
             header="\n".join(H),
@@ -2963,7 +2983,7 @@ class UnifiedMoESide:
         self.scales = mx.array(np.concatenate(scales_parts))
         self.exp_code_off = mx.array(exp_code_off)
         self.exp_scale_off = mx.array(exp_scale_off)
-        self.fids = tuple(sorted(slab_by_fid.keys()))
+        self.fids = _moe_kernel_fids(slab_by_fid, self.n_cols)
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
         scalar_fids = _moe_scalar_fids(self.fids)
         self._periodic = bool(scalar_fids)
@@ -2971,7 +2991,10 @@ class UnifiedMoESide:
         self._lut_args_mpp = _lut_inputs(fast_luts)
         self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
         if scalar_fids:
-            tables = [fast_luts[_RTR_FORMAT[f]].reshape(4096) for f in scalar_fids]
+            # Metal embeds these offsets in each dispatch branch. An absent format may
+            # have no real table in the pack, but must occupy its full slot.
+            empty = mx.zeros((4096,), dtype=mx.float16)
+            tables = [fast_luts[_RTR_FORMAT[f]].reshape(4096) if f in slab_by_fid else empty for f in scalar_fids]
             scalar_luts = mx.concatenate(tables) if len(tables) > 1 else tables[0]
             mx.eval(scalar_luts)
             self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = scalar_luts
@@ -3047,8 +3070,9 @@ class UnifiedMoESide:
             )[0]
         if n_slots <= 256 and not sorted_in and not sorted_out:
             # T=2..32 pre-planned lean half-warp mc=4 + low-reg c3/c4 + lpr=8 (avoids 32-token MPP tile padding!)
-            plan_cap = 64 if n_slots <= 64 else 256
             if plan is None:
+                # Use one planner for periodic chunks of up to 256 routed rows.
+                plan_cap = 256 if self._periodic or n_slots > 64 else 64
                 n_tg_p = 128 if self.n_experts <= 128 else 256
                 plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
                     inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
@@ -3063,8 +3087,10 @@ class UnifiedMoESide:
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr, plan_cap=plan_cap)
-            mt = _u32(self.m_rows, x_div, ntg_g)
+            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            # External routers can supply a compact plan. Its second array starts
+            # after the count and the first equally sized array.
+            mt = _u32(self.m_rows, x_div, ntg_g, 1 + plan.size // 2)
             return kern(
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args, plan, mt, *nv_tail],
                 grid=(ntg_g * sg_g * 32, 1, 1),
@@ -3288,6 +3314,7 @@ def _make_sigmoid_top8_plan_kernel(
     """Single-TG (256 threads) fused Router Top-8 (+ optional Dynamic Top-K) + BOTH `gu_plan` and `dn_plan` for `2 <= T <= 32`!"""
     max_per_exp = 8 if plan_cap == 64 else 32
     n_pk = max_per_exp // 4
+    n_formats = max(len(gu_fids), len(dn_fids))
     L = [
         "const uint tid = thread_position_in_threadgroup.x;",
         "const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
@@ -3298,7 +3325,7 @@ def _make_sigmoid_top8_plan_kernel(
         L.append("const float ratio_thr = cfg[1];")
         L.append("const uint k_max = meta[1], k_min = meta[2], do_renorm = meta[3];")
     L += [
-        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[8][4], tg_fbase[8];",
+        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[{n_formats}][4], tg_fbase[{n_formats}];",
         "for (uint tok = simd; tok < T; tok += 8u) {",
         "    const device half* lp = logits + (ulong)tok * 128u;",
         "    float s[4], b[4];",
