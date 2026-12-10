@@ -787,8 +787,10 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
     fake_rt = SimpleNamespace(model=fake_model, tokenizer=fake_tok, drafter=None)
 
     def fake_stream_qwen4(model, ids, *, max_tokens, temp, top_p, top_k, eos_ids, drafter,
-                          stats_out, prompt_cache, prefill_chunk):
+                          stats_out, prompt_cache, prefill_chunk, draft_steps, seed):
         assert model is fake_model
+        assert draft_steps is None
+        assert seed is None
         assert 248046 in eos_ids
         assert prompt_cache is eng.prompt_cache and prompt_cache is not None
         assert prefill_chunk == 13

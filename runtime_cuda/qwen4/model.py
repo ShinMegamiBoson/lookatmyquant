@@ -20,7 +20,7 @@ import time
 import weakref
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import numpy as np
 import torch
@@ -48,11 +48,13 @@ from .codec import (
     h16_matrix_np,
     is_rtr_fmt,
     normalize_qwen4_kv,
+    qwen4_drafter_format,
     resolve_ple_table_dir,
     rtr_wpr,
     unpack_signs_np,
 )
 from .embedding import StreamingEmbedding
+from runtime_mlx.vision_common import IMAGE_TOKEN_ID
 from .triton_kernels import (
     HAS_TRITON,
     HOST_Q8_RING_CAP,
@@ -69,6 +71,9 @@ from .triton_kernels import (
     probe_cuda_uva,
     write_kv_q8_uva,
 )
+
+if TYPE_CHECKING:
+    from .mtp import Qwen4NativeMTPCacheCUDA, Qwen4NativeMTPCUDA
 
 
 def _fast_rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
@@ -158,6 +163,14 @@ def _block16_rht_in(x: torch.Tensor, s_blk: torch.Tensor) -> torch.Tensor:
     return torch.matmul(xb, H16.T).reshape(orig)
 
 
+def _dense_rows(x, weight):
+    # CPU BLAS uses different reduction trees for GEMV and GEMM. A verify
+    # block must round each packed projection just as single-token decode does.
+    if x.device.type == "cpu" and 2 <= x.shape[0] <= 6:
+        return torch.cat([F.linear(row, weight) for row in x.split(1)])
+    return F.linear(x, weight)
+
+
 def _packed_matvec_or_matmul(
     x: torch.Tensor,
     fmt: str,
@@ -181,20 +194,20 @@ def _packed_matvec_or_matmul(
     out_dtype = x.dtype
 
     if fmt == "fp16":
-        return F.linear(x2, codes.to(x2.dtype)).reshape(*orig_shape, m)
+        return _dense_rows(x2, codes.to(x2.dtype)).reshape(*orig_shape, m)
 
     if fmt == "nvfp4r":
         xr = _block16_rht_in(x2, s_blk)
-        if x.is_cuda and T <= 4:
+        if x.is_cuda and T <= 6:
             from ..inkling.gemv import nvfp4_gemv
             eids = torch.zeros(T, dtype=torch.int32, device=x.device)
             y = nvfp4_gemv(xr, codes.unsqueeze(0), block_scales.unsqueeze(0), outer.reshape(1), m, n, eids)
             return y.to(out_dtype).reshape(*orig_shape, m)
         W = decode_nvfp4(codes, block_scales, outer)
-        return F.linear(xr, W).to(out_dtype).reshape(*orig_shape, m)
+        return _dense_rows(xr, W).to(out_dtype).reshape(*orig_shape, m)
 
     xr = x2 if pre_rotated else _fast_rht_in(x2, s_in)
-    if x.is_cuda and T <= 4:
+    if x.is_cuda and T <= 6:
         if dense_stage is not None:
             if T == 1:
                 y = dense_stage(xr).unsqueeze(0)
@@ -212,7 +225,7 @@ def _packed_matvec_or_matmul(
             W = decode_trellis(codes, scales, lut, n, fmt)
         else:
             W = decode_lm(codes, scales, lut, m, n, int(fmt[2:]))
-        y = F.linear(xr.float(), W)
+        y = _dense_rows(xr.float(), W)
 
     if s_out is not None:
         y = _fast_rht_out(y, s_out)
@@ -301,7 +314,7 @@ class FusedPackedStage:
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.n)
         T = int(x2.shape[0])
-        if not self.can_fuse or not x.is_cuda or T > 4:
+        if not self.can_fuse or not x.is_cuda or T > 6:
             return [L(x) for L in self.linears]
 
         n_mats = len(self.linears)
@@ -513,7 +526,7 @@ class PackedQwen4LMHead:
                 torch.cuda.current_stream(x.device).wait_stream(s_cap)
                 torch.cuda.synchronize(x.device)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=s_cap):
                     arg_out = self._forward_fast_t14(x_in, 1).argmax(dim=-1)
                 self._cg_argmax_t1 = (g, x_in, arg_out)
             g, x_in, arg_out = self._cg_argmax_t1
@@ -526,7 +539,7 @@ class PackedQwen4LMHead:
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
         T = int(x2.shape[0])
-        if self._fast_groups and x.is_cuda and T <= 4:
+        if self._fast_groups and x.is_cuda and T <= 6:
             return self._forward_fast_t14(x2, T).reshape(*orig, self.V)
 
         logits = torch.empty((T, self.V), dtype=torch.float32, device=x.device)
@@ -557,6 +570,8 @@ class PackedQwen4MoE:
         cfg: Qwen4Config,
         device: torch.device,
         cold_store: ColdExpertBlobStore | None = None,
+        *,
+        prefix: str | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -564,7 +579,7 @@ class PackedQwen4MoE:
         self.luts = luts
         self.cold_store = cold_store
         self.is_split = bool(layer_meta.get("is_split", False))
-        pref = f"model.language_model.layers.{layer_idx}"
+        pref = prefix or f"model.language_model.layers.{layer_idx}"
 
         self.router_w = steering[f"{pref}.mlp.gate.weight"].to(device=device, dtype=torch.float32).contiguous()
         self.shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].to(device=device, dtype=torch.float32).contiguous()
@@ -876,13 +891,14 @@ def _repack_packed_linear_to_int8_cuda(
 
 
 class Qwen4GatedResidual:
-    def __init__(self, prefix: str, layer_idx: int | None, layer_tensors, layer_meta, steering, luts, cfg: Qwen4Config, device: torch.device, use_combine: bool = True):
+    def __init__(self, prefix: str, layer_idx: int | None, layer_tensors, layer_meta, steering, luts, cfg: Qwen4Config, device: torch.device, use_combine: bool = True, *, exact: bool = False):
         self.hc_count = cfg.hc_count
         self.inv_hc = 1.0 / float(cfg.hc_count)
         self.hidden_size = cfg.hidden_size
         self.eps = cfg.rms_norm_eps
         self.hc_norm = steering[f"{prefix}.hc_norm.weight"].to(device=device, dtype=torch.bfloat16).contiguous()
         self.use_combine = use_combine
+        self.exact = exact
         self.block_inject = steering[f"{prefix}.block_inject_weight.weight"].to(device=device, dtype=torch.bfloat16).contiguous() if use_combine else None
         self._fast_i8 = False
         self._down_m = 0
@@ -912,7 +928,7 @@ class Qwen4GatedResidual:
             up = _mk("input_mix_weight_up")
             # Repack real-size (>=256) lm5/lm6/lm8 HC down+inject & up to Split-K per-row INT8 on CUDA (0 FWHTs, -7 MB VRAM!)
             if (
-                device.type == "cuda"
+                not exact and device.type == "cuda"
                 and dn.fmt in ("lm5", "lm6", "lm8") and up.fmt in ("lm5", "lm6", "lm8")
                 and dn.m >= 256 and dn.n >= 256
                 and up.m >= 256 and up.n >= 256
@@ -930,6 +946,15 @@ class Qwen4GatedResidual:
 
     def __call__(self, hyper_input: torch.Tensor):
         h_norm = qwen4_rms_norm(hyper_input, self.hc_norm, self.eps, group_size=self.hidden_size)
+        if self.exact:
+            low = self.down(h_norm) / self.hc_count
+            gates = self.up(F.silu(low)).sigmoid()
+            grouped = h_norm.unflatten(-1, (self.hc_count, self.hidden_size))
+            mixed = (grouped * gates.reshape_as(grouped)).mean(-2)
+            if not self.use_combine:
+                return mixed
+            inject = 2 * (F.linear(h_norm, self.block_inject) / self.hc_count).sigmoid()
+            return mixed, hyper_input, inject
         if self._fast_i8:
             dn_all = int8_row_gemv(h_norm, self._dn_i8, self._dn_sc)
             mix_w = fused_silu_div(dn_all[..., : self._down_m], self.inv_hc)
@@ -966,6 +991,8 @@ class Qwen4Cache:
         self.batch_size = int(batch_size)
         self.device = torch.device(device)
         self.seen_tokens = 0
+        self.rope_delta = 0
+        self.qsa_mrope = False
         gs = cfg.indexer_compress_ratio
         self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
         self.raw_ring = max(8, 2 * gs)
@@ -1044,10 +1071,46 @@ class Qwen4Cache:
         self.ple_conv_hist: dict[int, torch.Tensor] = {}
         self.qsa_verify_raw: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def ensure_verify_buffers(self, max_t: int = 4) -> None:
+    def _raw_key_width(self, with_rope):
+        rot_dim = int(self.cfg.head_dim * self.cfg.partial_rotary_factor)
+        return self.cfg.indexer_head_dim + (2 * rot_dim if with_rope else 0)
+
+    def _set_qsa_mrope(self, enabled: bool, tables=None) -> None:
+        """Only image prompts carry group-start cos/sin alongside uncompressed keys."""
+        if self.qsa_mrope == enabled:
+            return
+        key_dim = self.cfg.indexer_head_dim
+        width = self._raw_key_width(enabled)
+        phases = None
+        if enabled and tables is not None and self.seen_tokens:
+            # A text prefix can end in the middle of the first multimodal group.
+            pos = torch.arange(max(0, self.seen_tokens - self.raw_ring), self.seen_tokens, device=self.device)
+            slots = pos % self.raw_ring
+            phases = torch.cat([table.index_select(0, pos) for table in tables], dim=-1).expand(self.batch_size, -1, -1)
+        for li, old in self.qsa_k_raw.items():
+            ring = old.new_zeros((*old.shape[:2], width))
+            ring[..., :key_dim].copy_(old[..., :key_dim])
+            if phases is not None:
+                ring[..., key_dim:].index_copy_(1, slots, phases)
+            self.qsa_k_raw[li] = ring
+            if self.verify_hist_cap:
+                self.qsa_verify_raw[li] = (torch.empty_like(ring), ring.new_empty((self.batch_size, self.verify_hist_cap, width)))
+        self.qsa_mrope = enabled
+        self._cg_map.clear()  # captured kernels reference the old raw-key allocations
+
+    def clear(self) -> None:
+        self._set_qsa_mrope(False)
+        self.rope_delta = self.seen_tokens = self._ring_evicted_before = 0
+        for states in (self.gdn_conv, self.gdn_rec, self.ple_conv, self.qsa_k_raw):
+            for value in states.values():
+                value.zero_()
+        for ctx in self.ple_ctx.values():
+            ctx.fill(self.cfg.eos_token_id)
+
+    def ensure_verify_buffers(self, max_t: int = 6) -> None:
         if self.verify_hist_cap >= max_t:
             return
-        self.verify_hist_cap = max(int(max_t), 4)
+        self.verify_hist_cap = max(int(max_t), 6)
         for li, v in self.gdn_conv.items():
             self.gdn_conv_hist[li] = torch.zeros((self.verify_hist_cap, v.shape[1], v.shape[2]), dtype=v.dtype, device=v.device)
         for li, v in self.gdn_rec.items():
@@ -1065,9 +1128,12 @@ class Qwen4Cache:
         prev_ple_ctx: dict[int, np.ndarray] | None = None,
         kept_ids: list[int] | None = None,
     ) -> None:
-        """Zero-replay O(1) rollback after speculative verify of T<=4 tokens when `n_keep` tokens are kept."""
+        """Restore the state immediately after the last kept verification token."""
+        if not 1 <= n_keep <= min(self.verify_hist_cap, self.seen_tokens - start_pos):
+            raise ValueError("the retained token count must fit the recorded verify block")
+        if start_pos + n_keep == self.seen_tokens:
+            return
         idx = n_keep - 1
-        assert 0 <= idx < self.verify_hist_cap
         for li, hbuf in self.gdn_conv_hist.items():
             self.gdn_conv[li][0].copy_(hbuf[idx])
         for li, hbuf in self.gdn_rec_hist.items():
@@ -1193,6 +1259,8 @@ class Qwen4Cache:
         """Lightweight snapshot for speculative rollback."""
         return {
             "seen": self.seen_tokens,
+            "rope_delta": self.rope_delta,
+            "qsa_mrope": self.qsa_mrope,
             "qsa_k_raw": {k: v.clone() for k, v in self.qsa_k_raw.items()},
             "gdn_conv": {k: v.clone() for k, v in self.gdn_conv.items()},
             "gdn_rec": {k: v.clone() for k, v in self.gdn_rec.items()},
@@ -1202,6 +1270,8 @@ class Qwen4Cache:
 
     def restore_state(self, snap: dict[str, Any]) -> None:
         self._rewind_ring(snap["seen"])
+        self._set_qsa_mrope(snap.get("qsa_mrope", False))
+        self.rope_delta = snap.get("rope_delta", 0)
         self.seen_tokens = snap["seen"]
         for k, v in snap["qsa_k_raw"].items():
             self.qsa_k_raw[k].copy_(v)
@@ -1238,6 +1308,8 @@ class Qwen4Cache:
         snap = {key: buf.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
                 for key, buf in self._snapshot_views(n)}
         snap["seen_tokens"] = torch.tensor([n], dtype=torch.int64)
+        if self.qsa_mrope:
+            snap["rope_delta"] = torch.tensor([self.rope_delta], dtype=torch.int64)
         snap["kv_mode"] = torch.tensor([KV_MODES.index(self.kv_mode)], dtype=torch.int64)
         return snap
 
@@ -1251,15 +1323,21 @@ class Qwen4Cache:
             # Reusing a live cache can race pending UVA reads/writes. Growth already waits.
             torch.cuda.current_stream(self.device).synchronize()
         self.ensure_capacity(n)
+        # Older text-only snapshots have the original key-only ring and no offset.
+        has_rope = "rope_delta" in snap
+        delta = int(snap["rope_delta"].item()) if has_rope else 0
         for key, dest in self._snapshot_views(n):
-            if key not in snap or snap[key].shape != dest.shape or snap[key].dtype != dest.dtype:
+            shape = (*dest.shape[:2], self._raw_key_width(has_rope)) if key.startswith("qsa_k_raw.") else dest.shape
+            if key not in snap or snap[key].shape != shape or snap[key].dtype != dest.dtype:
                 raise ValueError(f"incompatible Qwen4 snapshot tensor {key!r}")
+        self._set_qsa_mrope(has_rope)
         for key, dest in self._snapshot_views(n):
             dest.copy_(snap[key])
         if self.uses_uva_host:
             self._ring_evicted_before = max(0, n - self.ring_cap)
             self._fill_ring(self._ring_evicted_before, n)
         self.seen_tokens = n
+        self.rope_delta = delta
 
 
 class Qwen4DecoderLayer:
@@ -1274,14 +1352,20 @@ class Qwen4DecoderLayer:
         device: torch.device,
         ple_reader: PLETableReader | None = None,
         cold_store: ColdExpertBlobStore | None = None,
+        *,
+        native_mtp: bool = False,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.device = device
         self.layer_type = cfg.layer_types[layer_idx]
-        pref = f"model.language_model.layers.{layer_idx}"
+        self.native_mtp = native_mtp
+        pref = "mtp.layers.0" if native_mtp else f"model.language_model.layers.{layer_idx}"
 
         def _mk_lin(sub: str) -> PackedQwen4Linear:
+            if native_mtp and sub in ("self_attn.k_proj", "self_attn.v_proj"):
+                weight = steering[f"{pref}.{sub}.weight"]
+                return PackedQwen4Linear("fp16", tuple(weight.shape), {"dense": weight}, luts, device)
             info = layer_meta["linears"][sub]
             td = {k[len(f"lin.{sub}."):]: v for k, v in layer_tensors.items() if k.startswith(f"lin.{sub}.")}
             return PackedQwen4Linear(
@@ -1291,9 +1375,9 @@ class Qwen4DecoderLayer:
                 row_scale=steering.get(f"stage4_row_scale.{layer_idx}.{sub}"),
             )
 
-        self.attn_hc = Qwen4GatedResidual(f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True)
-        self.mlp_hc = Qwen4GatedResidual(f"{pref}.mlp_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True)
-        self.mlp = PackedQwen4MoE(layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, cold_store=cold_store)
+        self.attn_hc = Qwen4GatedResidual(f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True, exact=native_mtp)
+        self.mlp_hc = Qwen4GatedResidual(f"{pref}.mlp_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, use_combine=True, exact=native_mtp)
+        self.mlp = PackedQwen4MoE(layer_idx, layer_tensors, layer_meta, steering, luts, cfg, device, cold_store=cold_store, prefix=pref)
 
         self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
         if self.has_ple:
@@ -1371,8 +1455,8 @@ class Qwen4DecoderLayer:
         gv = (torch.sigmoid(gate) * val.float().unsqueeze(-2)).to(hidden_states.dtype).flatten(-2)
         gv_norm = qwen4_rms_norm(gv, self.ple_norm_conv, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
 
-        if 1 <= T <= 4 and B == 1 and cache is not None:
-            # In-place dilated conv ring-buffer step (T=1..4, 100% CUDA-Graph safe, records rollback history!)
+        if 1 <= T <= 6 and B == 1 and cache is not None:
+            # Short verification blocks use the same convolution order as single-token decode.
             cbuf = cache.ple_conv[self.layer_idx]  # [1, st_len, C]
             hbuf = cache.ple_conv_hist.get(self.layer_idx) if record_hist else None
             k_c = self.cfg.ple_conv_kernel_size
@@ -1411,7 +1495,7 @@ class Qwen4DecoderLayer:
         b_p = F.linear(x.float(), self.in_proj_b).to(x.dtype)
         a_p = F.linear(x.float(), self.in_proj_a).to(x.dtype)
 
-        # Fast 3-kernel fused Triton path for T=1 decode & T=2..4 speculative verify (100% CUDA-Graph safe!)
+        # Fused Triton decode and verification use the same recurrent update.
         if (
             cache is not None
             and HAS_TRITON
@@ -1439,7 +1523,7 @@ class Qwen4DecoderLayer:
                     gate_sigmoid=(self.cfg.output_gate_type == "sigmoid"),
                 )
                 return self.out_proj(core)
-            if B == 1 and 2 <= T <= 4:
+            if B == 1 and 2 <= T <= 6:
                 core = fused_qwen4_deltanet_verify_tk(
                     cache.gdn_conv[self.layer_idx],
                     cache.gdn_conv_hist.get(self.layer_idx) if record_hist else None,
@@ -1480,14 +1564,24 @@ class Qwen4DecoderLayer:
         v = v.reshape(B, T, self.cfg.linear_num_value_heads, self.cfg.linear_value_head_dim)
 
         # Normalizing per key head before sharing it across value heads gives the same values as repeating first.
-        qf = q.float()
-        kf = k.float()
+        # Convolution returns [B,C,T]. Use contiguous head rows so the norm's
+        # FP32 reduction order matches one-token decode at every verify width.
+        layout = torch.contiguous_format if record_hist else torch.preserve_format
+        qf = q.float(memory_format=layout)
+        kf = k.float(memory_format=layout)
         qf = qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6) * (self.cfg.linear_key_head_dim ** -0.5)
         kf = kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)
 
-        beta = torch.sigmoid(b_p.float())
-        g = self.A_exp_neg * F.softplus(a_p.float() + self.dt_bias)
-
+        gate_in = a_p.float() + self.dt_bias
+        if x.device.type == "cpu" and record_hist and 2 <= T <= 6:
+            # CPU vectorized softplus and sigmoid can round differently when
+            # several tokens share a call. Match the single-token gate shape.
+            gate = torch.cat([F.softplus(row) for row in gate_in.split(1, dim=1)], dim=1)
+            beta = torch.cat([row.float().sigmoid() for row in b_p.split(1, dim=1)], dim=1)
+        else:
+            gate = F.softplus(gate_in)
+            beta = b_p.float().sigmoid()
+        g = self.A_exp_neg * gate
         S = cache.gdn_rec[self.layer_idx] if cache is not None else torch.zeros((B, self.cfg.linear_num_value_heads, self.cfg.linear_key_head_dim, self.cfg.linear_value_head_dim), device=x.device, dtype=torch.float32)
         s_hist = cache.gdn_rec_hist.get(self.layer_idx) if (cache is not None and record_hist and B == 1) else None
 
@@ -1528,8 +1622,8 @@ class Qwen4DecoderLayer:
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        cos_table: torch.Tensor,
-        sin_table: torch.Tensor,
+        cos_table: torch.Tensor | None,
+        sin_table: torch.Tensor | None,
         *,
         cache: Qwen4Cache | None,
         start_pos: int,
@@ -1558,6 +1652,10 @@ class Qwen4DecoderLayer:
         iq = qwen4_rms_norm(iq.view(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim), self.idx_q_norm, self.cfg.rms_norm_eps)
         iq = _apply_partial_rope(iq, None, cos, sin, unsqueeze_dim=2)  # [B, T, H_idx, D_idx]
         ik = ik.view(B, T, self.cfg.indexer_head_dim)
+        if cos_table is None:
+            # Upstream pools keys first, then rotates at the group's *first* token.
+            # Keep its phases with the key even when the group spans prefill and decode.
+            ik = torch.cat((ik, cos.expand(B, -1, -1), sin.expand(B, -1, -1)), dim=-1)
 
         dynamic = pos_t is not None
         pos = (torch.arange(start_pos, start_pos + T, device=x.device) if pos_t is None
@@ -1576,25 +1674,43 @@ class Qwen4DecoderLayer:
             raw = cache.qsa_k_raw[self.layer_idx]
             cmp = cache.qsa_k_cmp[self.layer_idx]
             ik = ik.to(raw.dtype)
+            if self.native_mtp:
+                cache.raw_history.index_copy_(1, pos, ik)
             if record_hist:
                 before, incoming = cache.qsa_verify_raw[self.layer_idx]
                 before.copy_(raw)
                 incoming[:, :T].copy_(ik)
 
         def compress(keys, group_starts):
+            if cos_table is None:
+                keys, gc, gsine = keys.split((self.cfg.indexer_head_dim, cos.shape[-1], sin.shape[-1]), dim=-1)
+                gcos, gsin = gc[:, :, 0], gsine[:, :, 0]
+            else:
+                gcos = cos_table.index_select(0, group_starts).unsqueeze(0)
+                gsin = sin_table.index_select(0, group_starts).unsqueeze(0)
             means = keys.float().mean(dim=2).to(ik.dtype)
             means = qwen4_rms_norm(means, self.idx_k_norm, self.cfg.rms_norm_eps)
-            gcos = cos_table.index_select(0, group_starts).unsqueeze(0)
-            gsin = sin_table.index_select(0, group_starts).unsqueeze(0)
             return _apply_partial_rope(means.unsqueeze(2), None, gcos, gsin, unsqueeze_dim=2).squeeze(2)
 
         if dynamic:
             # Positions change on graph replay. Every index and conditional write stays on device.
-            raw.index_copy_(1, pos % raw.shape[1], ik)
             gids = pos[0] // gs + torch.arange((T + gs - 1) // gs, device=x.device)
             starts = gids * gs
-            slots = (starts[:, None] + torch.arange(gs, device=x.device)) % raw.shape[1]
-            keys = raw.index_select(1, slots.flatten()).view(B, -1, gs, ik.shape[-1])
+            members = starts[:, None] + torch.arange(gs, device=x.device)
+            slots = members.flatten() % raw.shape[1]
+            if T + gs - 1 > raw.shape[1]:
+                # The last proposal can overwrite the first group's oldest member.
+                # Assemble groups from the prefix and new keys before reusing its slot.
+                offset = members.flatten() - pos[0]
+                keys = torch.where(
+                    (offset >= 0)[None, :, None], ik.index_select(1, offset.clamp(0, T - 1)),
+                    raw.index_select(1, slots),
+                )
+                raw.index_copy_(1, pos % raw.shape[1], ik)
+            else:
+                raw.index_copy_(1, pos % raw.shape[1], ik)
+                keys = raw.index_select(1, slots)
+            keys = keys.view(B, -1, gs, ik.shape[-1])
             updated = compress(keys, starts)
             complete = starts + gs <= pos[-1] + 1
             cmp.index_copy_(1, gids, torch.where(complete[None, :, None], updated, cmp.index_select(1, gids)))
@@ -1636,8 +1752,8 @@ class Qwen4DecoderLayer:
         ple_emb: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        cos_table: torch.Tensor,
-        sin_table: torch.Tensor,
+        cos_table: torch.Tensor | None,
+        sin_table: torch.Tensor | None,
         cache: Qwen4Cache | None,
         *,
         start_pos: int,
@@ -1659,11 +1775,16 @@ class Qwen4DecoderLayer:
                 start_pos=start_pos, pos_t=pos_t, use_qsa_sparse=use_qsa_sparse,
                 record_hist=record_hist,
             )
-        hidden_states = fused_hc_combine(hyper_in, a_out, inj)
+        combine = self._combine_native if self.native_mtp else fused_hc_combine
+        hidden_states = combine(hyper_in, a_out, inj)
 
         h_in, hyper_in, inj = self.mlp_hc(hidden_states)
         m_out = self.mlp(h_in)
-        return fused_hc_combine(hyper_in, m_out, inj)
+        return combine(hyper_in, m_out, inj)
+
+    @staticmethod
+    def _combine_native(h, delta, inject):
+        return h + (delta.unsqueeze(-2) * inject.unsqueeze(-1)).flatten(-2)
 
 
 class Qwen4CUDAModel:
@@ -1683,7 +1804,8 @@ class Qwen4CUDAModel:
         self.device = torch.device(device)
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=True)
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
-        self.config = Qwen4Config.from_dict(json.loads((self.packed_dir / "config.json").read_text()))
+        cfg = json.loads((self.packed_dir / "config.json").read_text())
+        self.config = Qwen4Config.from_dict(cfg)
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
         if not self.is_split and router_mode is not None:
             self.set_router_mode(router_mode)
@@ -1754,6 +1876,37 @@ class Qwen4CUDAModel:
         self.sin_table = emb.sin().to(torch.bfloat16).contiguous()
         self._rope_len = new_len
 
+    def _interleaved_rope(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        freqs = positions[0, :, None].float() * self.inv_freq
+        for axis in (1, 2):
+            section = slice(axis, self.config.mrope_section[axis] * 3, 3)
+            freqs[:, section] = positions[axis, :, None].float() * self.inv_freq[section]
+        emb = torch.cat((freqs, freqs), dim=-1).unsqueeze(0)
+        return emb.cos().to(torch.bfloat16), emb.sin().to(torch.bfloat16)
+
+    @staticmethod
+    def _positions_3d(positions, length):
+        indices = torch.as_tensor(positions)
+        if (indices.shape != (3, length) or indices.is_floating_point()
+                or indices.is_complex() or indices.dtype == torch.bool):
+            raise ValueError(f"position_ids_3d must contain integers of shape (3, {length})")
+        indices = indices.long()
+        if (indices < 0).any():
+            raise ValueError("position_ids_3d must be nonnegative")
+        return indices
+
+    def _image_rows(self, ids_np, image_embeds, image_token_id):
+        rows = np.flatnonzero(ids_np.reshape(-1) == image_token_id)
+        images = torch.as_tensor(image_embeds, device=self.device, dtype=torch.bfloat16)
+        if images.shape != (len(rows), self.config.hidden_size):
+            raise ValueError(f"expected image_embeds of shape ({len(rows)}, {self.config.hidden_size}) for the image placeholders")
+        return rows, images
+
+    def _scatter_image_rows(self, ids_np, rows, images):
+        embeds = self.embed.lookup_cpu(ids_np).to(self.device)
+        embeds.view(-1, embeds.shape[-1]).index_copy_(0, torch.as_tensor(rows, device=self.device), images)
+        return embeds
+
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
             if mode != "stock":
@@ -1819,27 +1972,40 @@ class Qwen4CUDAModel:
         use_qsa_sparse: bool,
         record_hist: bool = False,
         logits_mode: str = "all",
+        return_wide_hidden: bool = False,
+        position_ids_3d: torch.Tensor | None = None,
+        rope_delta: int = 0,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Pure GPU body (100% CUDA-Graph capturable for T=1..4 when pos_t is provided!)."""
-        if pos_t is not None:
-            cos = self.cos_table.index_select(0, pos_t).unsqueeze(0)  # [1, T, rd]
-            sin = self.sin_table.index_select(0, pos_t).unsqueeze(0)
+        """Run the device body, returning the pre-mixer residual only for a native drafter."""
+        if position_ids_3d is not None:
+            cos, sin = self._interleaved_rope(position_ids_3d)
+        elif pos_t is not None:
+            rope_pos = pos_t + rope_delta if rope_delta else pos_t
+            cos = self.cos_table.index_select(0, rope_pos).unsqueeze(0)
+            sin = self.sin_table.index_select(0, rope_pos).unsqueeze(0)
         else:
             T = x_emb.shape[1]
-            cos = self.cos_table[start_pos : start_pos + T].unsqueeze(0)
-            sin = self.sin_table[start_pos : start_pos + T].unsqueeze(0)
+            rope_start = start_pos + rope_delta
+            cos = self.cos_table[rope_start : rope_start + T].unsqueeze(0)
+            sin = self.sin_table[rope_start : rope_start + T].unsqueeze(0)
 
+        group_cos, group_sin = self.cos_table, self.sin_table
+        if position_ids_3d is not None or rope_delta or (cache is not None and cache.qsa_mrope):
+            group_cos = group_sin = None
         h = x_emb.repeat(1, 1, self.config.hc_count)  # [B, T, 4*H]
         for L in self.layers:
             h = L.forward_pass1(
-                h, ple_embs.get(L.layer_idx), cos, sin, self.cos_table, self.sin_table, cache,
+                h, ple_embs.get(L.layer_idx), cos, sin, group_cos, group_sin, cache,
                 start_pos=start_pos, pos_t=pos_t, use_qsa_sparse=use_qsa_sparse,
                 record_hist=record_hist,
             )
+        if return_wide_hidden and logits_mode == "none":
+            return None, h
         h_final = self.final_mixer(h)
+        hidden = h if return_wide_hidden else h_final
         if logits_mode == "none":
             return None, h_final
-        return self.lm_head(h_final[:, -1:, :] if logits_mode == "last" else h_final), h_final
+        return self.lm_head(h_final[:, -1:, :] if logits_mode == "last" else h_final), hidden
 
     @torch.no_grad()
     def forward(
@@ -1848,31 +2014,55 @@ class Qwen4CUDAModel:
         cache: Qwen4Cache | None = None,
         return_hidden: bool = False,
         *,
+        return_wide_hidden: bool = False,
         use_cuda_graph: bool = True,
         record_hist: bool = False,
         logits_mode: str = "all",
+        inputs_embeds: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        image_token_id: int = IMAGE_TOKEN_ID,
+        position_ids_3d: torch.Tensor | np.ndarray | None = None,
+        rope_delta: int = 0,
     ):
-        """Run forward pass on `input_ids` `[B, T]`. Automatically uses full-step CUDA Graph for `T=1..4` CUDA decode/verify."""
+        """Return logits, optionally paired with the wide (pre-mixer) or ordinary hidden state."""
         if logits_mode not in ("all", "last", "none"):
             raise ValueError("logits_mode must be 'all', 'last' or 'none'")
         B, T = input_ids.shape
         ids_np = input_ids.detach().cpu().numpy().astype(np.int64)
         start_pos = cache.seen_tokens if cache is not None else 0
         end_pos = start_pos + T
-        self._ensure_rope(end_pos + self.config.indexer_compress_ratio + 16)
+        if image_embeds is not None:
+            if inputs_embeds is not None:
+                raise ValueError("supply either image_embeds or inputs_embeds")
+            rows, images = self._image_rows(ids_np, image_embeds, image_token_id)
+            inputs_embeds = self._scatter_image_rows(ids_np, rows, images)
+        if inputs_embeds is not None:
+            inputs_embeds = torch.as_tensor(inputs_embeds, device=self.device, dtype=torch.bfloat16)
+            if inputs_embeds.shape != (B, T, self.config.hidden_size):
+                raise ValueError(f"inputs_embeds must have shape ({B}, {T}, {self.config.hidden_size})")
+        if position_ids_3d is not None:
+            position_ids_3d = self._positions_3d(position_ids_3d, T).to(self.device)
+        if cache is not None and position_ids_3d is None and not rope_delta:
+            rope_delta = cache.rope_delta
+        if position_ids_3d is None and start_pos + rope_delta < 0:
+            raise ValueError("rope_delta places the continuation before rotary position zero")
+        self._ensure_rope(end_pos + max(rope_delta, 0) + self.config.indexer_compress_ratio + 16)
         if cache is not None:
+            if position_ids_3d is not None or rope_delta:
+                cache._set_qsa_mrope(True, (self.cos_table, self.sin_table))
+                cache.rope_delta = int(rope_delta)
             cache.ensure_capacity(end_pos + self.config.indexer_compress_ratio)
             if record_hist:
-                cache.ensure_verify_buffers(max_t=max(4, T))
+                cache.ensure_verify_buffers(max_t=max(6, T))
 
         # Pre-compute CPU embed + Layer-1 PLE outside CUDA Graph (<0.15 ms)
-        x_emb_cpu = self.embed.lookup_cpu(ids_np)
+        x_emb = self.embed.lookup_cpu(ids_np) if inputs_embeds is None else inputs_embeds
         ple_cpu: dict[int, torch.Tensor] = {}
         for L in self.layers:
             if L.has_ple:
                 ple_cpu[L.layer_idx] = L.lookup_ple_cpu(ids_np, cache)
 
-        # Full-step CUDA Graph path for T=1 decode & T=2..4 speculative verify on whole-RAM CUDA builds
+        # Full-step CUDA Graph for single-token decode and up to five proposals.
         can_graph = (
             use_cuda_graph
             and self.device.type == "cuda"
@@ -1882,12 +2072,16 @@ class Qwen4CUDAModel:
             and (cache.kv_mode != "host_q8" or cache.uses_uva_host)
             and logits_mode != "none"
             and B == 1
-            and 1 <= T <= 4
+            and 1 <= T <= 6
         )
         if can_graph:
             assert cache is not None
             use_qsa_sparse = end_pos > self.config.indexer_budget
-            cg_key = (T, use_qsa_sparse, cache.cap, bool(record_hist), self._rope_len)
+            cg_key = (T, use_qsa_sparse, cache.cap, bool(record_hist), self._rope_len, return_wide_hidden)
+            if start_pos < self.config.indexer_budget < end_pos:
+                cg_key += ("cross_budget", self.config.indexer_budget - start_pos)
+            if cache.qsa_mrope:
+                cg_key += (rope_delta, position_ids_3d is not None)
             if cache.uses_uva_host:
                 # Before the first wrap even the oldest rows are resident. After it,
                 # replays use device positions and reserve space for rejected proposals.
@@ -1903,8 +2097,10 @@ class Qwen4CUDAModel:
 
                 # Snapshot mutable cache state before warmup + graph capture so real step executes cleanly once!
                 snap = cache.clone_state()
-                io["x_emb"].copy_(x_emb_cpu)
+                io["x_emb"].copy_(x_emb)
                 io["pos_t"].copy_(pos_vec)
+                if position_ids_3d is not None:
+                    io["position_ids_3d"] = position_ids_3d.contiguous().clone()
                 for li, pe in ple_cpu.items():
                     io[f"ple_{li}"].copy_(pe)
                 ple_in = {li: io[f"ple_{li}"] for li in ple_cpu}
@@ -1917,41 +2113,47 @@ class Qwen4CUDAModel:
                         self._run_core_body(
                             io["x_emb"], ple_in, cache,
                             start_pos=start_pos, pos_t=io["pos_t"],
+                            position_ids_3d=io.get("position_ids_3d"), rope_delta=rope_delta,
                             use_qsa_sparse=use_qsa_sparse,
                             record_hist=record_hist,
+                            return_wide_hidden=return_wide_hidden,
                         )
                 torch.cuda.current_stream(self.device).wait_stream(s_cap)
                 torch.cuda.synchronize(self.device)
                 cache.restore_state(snap)
 
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                s_cap.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.graph(g, stream=s_cap):
                     lg_out, hf_out = self._run_core_body(
                         io["x_emb"], ple_in, cache,
                         start_pos=start_pos, pos_t=io["pos_t"],
+                        position_ids_3d=io.get("position_ids_3d"), rope_delta=rope_delta,
                         use_qsa_sparse=use_qsa_sparse,
                         record_hist=record_hist,
+                        return_wide_hidden=return_wide_hidden,
                     )
                 io["logits"] = lg_out
-                io["h_final"] = hf_out
+                io["hidden"] = hf_out
                 cache._cg_map[cg_key] = (g, io)
                 ent = (g, io)
                 # Graph capture ran on a clean snapshot -> restore & replay once for the actual tokens!
                 cache.restore_state(snap)
 
             g, io = ent
-            io["x_emb"].copy_(x_emb_cpu, non_blocking=True)
+            io["x_emb"].copy_(x_emb, non_blocking=True)
             io["pos_t"].copy_(pos_vec, non_blocking=True)
+            if position_ids_3d is not None:
+                io["position_ids_3d"].copy_(position_ids_3d, non_blocking=True)
             for li, pe in ple_cpu.items():
                 io[f"ple_{li}"].copy_(pe, non_blocking=True)
             g.replay()
             cache.seen_tokens += T
             logits = io["logits"][:, -1:, :] if logits_mode == "last" else io["logits"]
-            h_final = io["h_final"]
-            return (logits, h_final) if return_hidden else logits
+            return (logits, io["hidden"]) if return_hidden or return_wide_hidden else logits
 
         # Eager / prefill / split / CPU path
-        x_emb = x_emb_cpu.to(self.device)
+        x_emb = x_emb.to(self.device)
         ple_dev = {li: pe.to(self.device) for li, pe in ple_cpu.items()}
         logits, h_final = self._run_core_body(
             x_emb, ple_dev, cache,
@@ -1959,10 +2161,12 @@ class Qwen4CUDAModel:
             use_qsa_sparse=(end_pos > self.config.indexer_budget),
             record_hist=record_hist,
             logits_mode=logits_mode,
+            return_wide_hidden=return_wide_hidden,
+            position_ids_3d=position_ids_3d, rope_delta=rope_delta,
         )
         if cache is not None:
             cache.seen_tokens += T
-        return (logits, h_final) if return_hidden else logits
+        return (logits, h_final) if return_hidden or return_wide_hidden else logits
 
     @torch.no_grad()
     def prefill(
@@ -1971,10 +2175,15 @@ class Qwen4CUDAModel:
         cache: Qwen4Cache,
         *,
         chunk: int = 512,
-        drafter: Qwen4DrafterCUDA | None = None,
-        d_kv: Qwen4DrafterCacheCUDA | None = None,
+        drafter: Qwen4DrafterCUDA | Qwen4NativeMTPCUDA | None = None,
+        d_kv: Qwen4DrafterCacheCUDA | Qwen4NativeMTPCacheCUDA | None = None,
         previous_hidden: torch.Tensor | None = None,
         save_prefix: Callable[[torch.Tensor | None], None] | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        image_token_id: int = IMAGE_TOKEN_ID,
+        position_ids_3d: torch.Tensor | np.ndarray | None = None,
+        rope_delta: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Consume an uncached prompt suffix. Only its final token needs vocabulary logits."""
         ids = torch.as_tensor(prompt_ids, dtype=torch.long)
@@ -1982,9 +2191,23 @@ class Qwen4CUDAModel:
             ids = ids.unsqueeze(0)
         if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
             raise ValueError("prefill requires one nonempty prompt")
+        wide = getattr(drafter, "needs_wide_hidden", False)
+        if wide and previous_hidden is None and d_kv is not None:
+            previous_hidden = d_kv.last_hidden
         if drafter is not None and (d_kv is None or (cache.seen_tokens and previous_hidden is None)):
             raise ValueError("drafted prefill requires its cache and the last hidden state of any reused prefix")
         length = ids.shape[1]
+        if inputs_embeds is not None:
+            if image_embeds is not None:
+                raise ValueError("supply either image_embeds or inputs_embeds")
+            inputs_embeds = torch.as_tensor(inputs_embeds, device=self.device, dtype=torch.bfloat16)
+            if inputs_embeds.shape != (1, length, self.config.hidden_size):
+                raise ValueError(f"inputs_embeds must have shape (1, {length}, {self.config.hidden_size})")
+        if position_ids_3d is not None:
+            position_ids_3d = self._positions_3d(position_ids_3d, length)
+        if image_embeds is not None:
+            ids_np = ids.detach().cpu().numpy()
+            rows, images = self._image_rows(ids_np, image_embeds, image_token_id)
         step = chunk if chunk and chunk > 0 else 512
         start = 0
         while start < length:
@@ -1993,10 +2216,21 @@ class Qwen4CUDAModel:
                 end = min(end, length - 1)
             final = end == length
             tokens = ids[:, start:end]
+            chunk_embeds = None if inputs_embeds is None else inputs_embeds[:, start:end]
+            if image_embeds is not None:
+                first, last = rows.searchsorted((start, end))
+                if last > first:
+                    chunk_embeds = self._scatter_image_rows(
+                        ids_np[:, start:end], rows[first:last] - start, images[first:last],
+                    )
+            chunk_positions = None if position_ids_3d is None else position_ids_3d[:, start:end]
+            if drafter is not None and chunk_embeds is None:
+                chunk_embeds = self.embed(tokens)
             if final or drafter is not None:
                 logits, hidden = self.forward(
-                    tokens, cache=cache, return_hidden=True, use_cuda_graph=False,
+                    tokens, cache=cache, return_hidden=True, return_wide_hidden=wide, use_cuda_graph=False,
                     logits_mode="last" if final else "none",
+                    inputs_embeds=chunk_embeds, position_ids_3d=chunk_positions, rope_delta=rope_delta,
                 )
                 if drafter is not None:
                     # Token i is paired with the target hidden state at i - 1, including across chunks.
@@ -2006,12 +2240,22 @@ class Qwen4CUDAModel:
                         draft_ids = tokens
                         paired = torch.cat((previous_hidden, hidden[:, :-1]), dim=1)
                     if draft_ids.shape[1]:
-                        drafter.step(self.embed(draft_ids), paired, kv_cache=d_kv)
+                        draft_embeds = chunk_embeds[:, -draft_ids.shape[1]:]
+                        if wide:
+                            positions = None if chunk_positions is None else chunk_positions[:, -draft_ids.shape[1]:]
+                            drafter.step(draft_embeds, paired, kv_cache=d_kv, logits=False,
+                                         position_ids_3d=positions, rope_delta=cache.rope_delta, use_cuda_graph=False)
+                        else:
+                            drafter.step(draft_embeds, paired, kv_cache=d_kv)
                     del paired
                 previous_hidden = hidden[:, -1:, :].clone()
+                if wide:
+                    d_kv.rope_delta = cache.rope_delta
+                    d_kv.last_hidden = previous_hidden
                 del hidden
             else:
-                self.forward(tokens, cache=cache, use_cuda_graph=False, logits_mode="none")
+                self.forward(tokens, cache=cache, use_cuda_graph=False, logits_mode="none",
+                             inputs_embeds=chunk_embeds, position_ids_3d=chunk_positions, rope_delta=rope_delta)
             if save_prefix is not None and end == length - 1:
                 save_prefix(previous_hidden)
             if final:
@@ -2048,6 +2292,11 @@ class Qwen4DrafterCacheCUDA:
             f"draft.{name}.{li}": value[:, :, :self.seen].to("cpu", copy=True).contiguous()
             for name, layers in (("k", self.k), ("v", self.v)) for li, value in enumerate(layers)
         }
+
+    def truncate(self, pos: int) -> None:
+        if not 0 <= pos <= self.seen:
+            raise ValueError(f"cannot truncate drafter cache of length {self.seen} to {pos}")
+        self.seen = pos
 
     def restore(self, tensors: dict[str, torch.Tensor], seen: int) -> None:
         self.ensure_capacity(seen)
@@ -2098,9 +2347,13 @@ class Qwen4DrafterCUDA:
     absorbing the block-16 Hadamard rotation) so 3-step drafting runs in <1 ms of pure cuBLAS GEMV + SDPA.
     """
 
+    needs_wide_hidden = False
+    default_draft_steps = 2
+
     def __init__(self, drafter_dir: str | Path, device: str | torch.device = "cuda"):
         p = Path(drafter_dir)
         self.packed_dir = p
+        self._prefix_identity = str(p.resolve())
         self.device = torch.device(device)
         self.cfg = json.loads((p / "config.json").read_text())
         self.d_model = int(self.cfg["d_model"])
@@ -2217,23 +2470,64 @@ class Qwen4DrafterCUDA:
         return self._rms(x, self.norm_out)
 
 
-def _sample_next(logits: torch.Tensor, temp: float = 0.0, top_p: float = 1.0, top_k: int = 0) -> int:
-    lg = logits.float().reshape(-1)
+def _sampling_probs(logits: torch.Tensor, temp: float, top_p: float, top_k: int) -> torch.Tensor:
+    """Convert each vocabulary row to the distribution used to draw its token."""
+    lg = logits.float()
     if temp <= 0.0:
-        return int(lg.argmax().item())
-    if top_k > 0 and top_k < lg.numel():
-        kth = torch.topk(lg, top_k).values[-1]
+        return torch.zeros_like(lg).scatter_(-1, lg.argmax(dim=-1, keepdim=True), 1.0)
+    if not torch.finfo(lg.dtype).tiny <= temp <= torch.finfo(lg.dtype).max:
+        # A positive Python temperature can round to zero when dividing in float32.
+        lg = lg.double()
+        temp = max(temp, torch.finfo(lg.dtype).tiny)
+    if 0 < top_k < lg.shape[-1]:
+        kth = lg.topk(top_k, dim=-1).values[..., -1:]
         lg = lg.masked_fill(lg < kth, float("-inf"))
-    probs = F.softmax(lg / temp, dim=-1)
+    lg = lg - lg.amax(dim=-1, keepdim=True)
+    probs = F.softmax(lg / temp, dim=-1, dtype=torch.float32)
     if 0.0 < top_p < 1.0:
-        s_probs, s_idx = torch.sort(probs, descending=True)
-        cs = torch.cumsum(s_probs, dim=-1)
-        keep = (cs - s_probs) <= top_p
-        s_probs = s_probs.masked_fill(~keep, 0.0)
-        s_probs = s_probs / s_probs.sum()
-        pick = int(torch.multinomial(s_probs, 1).item())
-        return int(s_idx[pick].item())
-    return int(torch.multinomial(probs, 1).item())
+        ranked, indices = probs.sort(dim=-1, descending=True, stable=True)
+        ranked.masked_fill_(ranked.cumsum(dim=-1) - ranked > top_p, 0.0)
+        ranked.div_(ranked.sum(dim=-1, keepdim=True))
+        probs.scatter_(-1, indices, ranked)
+    return probs
+
+
+def _sample_next(
+    logits: torch.Tensor, temp: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+    *, generator: torch.Generator | None = None,
+) -> int:
+    if temp <= 0.0:
+        return int(logits.float().argmax().item())
+    probs = _sampling_probs(logits, temp, top_p, top_k)
+    return int(torch.multinomial(probs, 1, generator=generator).item())
+
+
+def _verify_sampled(
+    proposals: torch.Tensor, draft_probs: torch.Tensor, target_probs: torch.Tensor,
+    *, generator: torch.Generator | None = None,
+) -> tuple[list[int], int]:
+    """Commit a proposal prefix and one correction or bonus from [K,V] and [K+1,V] rows."""
+    k = proposals.numel()
+    ids = proposals.long().reshape(k, 1)
+    q = draft_probs.gather(1, ids)
+    p = target_probs[:-1].gather(1, ids)
+    uniforms = torch.rand(q.shape, dtype=q.dtype, device=q.device, generator=generator)
+    # Each proposed token was drawn from q, so its q probability is positive.
+    n_match = (uniforms < p / q).cumprod(dim=0).sum().reshape(1)
+    weights = target_probs.index_select(0, n_match)
+    if k:
+        draft_row = draft_probs.index_select(0, n_match.clamp_max(k - 1))
+        # multinomial accepts unnormalized weights. Only the first rejection needs a residual.
+        residual = (weights - draft_row).clamp_min_(0)
+        peak = residual.amax()
+        # Near-identical FP32 rows can differ only by normalization roundoff.
+        # Scale a small positive residual before the multinomial draw.
+        weights = torch.where((n_match == k) | (peak == 0), weights,
+                              residual / torch.where(peak > 0, peak, 1.0))
+    final = torch.multinomial(weights[0], 1, generator=generator)
+    # One small host transfer for the entire check, independent of vocabulary size.
+    final_id, matches, *draft_ids = torch.cat((final, n_match, ids.view(-1))).tolist()
+    return draft_ids[:matches] + [final_id], matches
 
 
 Qwen4PackedModel = Qwen4CUDAModel
@@ -2262,6 +2556,17 @@ def load_qwen4_cuda(
     return model, tok
 
 
+def load_qwen4_drafter_cuda(directory, target):
+    fmt = qwen4_drafter_format(directory)
+    if fmt == "qwen4-mtp-1":
+        from .mtp import Qwen4NativeMTPCUDA
+
+        return Qwen4NativeMTPCUDA(directory, target)
+    if fmt == "qwen4-drafter-nvfp4r-1":
+        return Qwen4DrafterCUDA(directory, device=target.device)
+    raise ValueError(f"unsupported Qwen4 drafter format {fmt!r}")
+
+
 def stream_qwen4_cuda(
     model: Qwen4CUDAModel,
     prompt_ids: list[int],
@@ -2270,13 +2575,18 @@ def stream_qwen4_cuda(
     temp: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 0,
+    seed: int | None = None,
     eos_ids: set[int] | None = None,
-    drafter: Qwen4DrafterCUDA | None = None,
-    draft_steps: int = 3,
+    drafter: Qwen4DrafterCUDA | Qwen4NativeMTPCUDA | None = None,
+    draft_steps: int | None = None,
     use_cuda_graph: bool = True,
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int = 512,
     prompt_cache: Any = None,
+    image_embeds: torch.Tensor | None = None,
+    image_token_id: int = IMAGE_TOKEN_ID,
+    position_ids_3d: torch.Tensor | np.ndarray | None = None,
+    rope_delta: int = 0,
 ) -> Iterator[list[int]]:
     """Stream generated token IDs (plain CUDA-graphed or lossless speculative)."""
     eos = eos_ids or {model.config.eos_token_id}
@@ -2284,16 +2594,23 @@ def stream_qwen4_cuda(
     max_needed = len(prompt_ids) + max_tokens + 64
     init_cap = min(max_needed, max(2048, len(prompt_ids) + 1024))
     cache = model.make_cache(max_seq=init_cap, max_needed=max_needed)
-    active_drafter = drafter if temp <= 0 and draft_steps > 0 else None
+    if draft_steps is None:
+        draft_steps = getattr(drafter, "default_draft_steps", 2)
+    sampled = temp > 0.0
+    generator = torch.Generator(device=model.device).manual_seed(seed) if sampled and seed is not None else None
+    active_drafter = drafter if draft_steps > 0 else None
+    wide = getattr(active_drafter, "needs_wide_hidden", False)
     d_kv = active_drafter.make_cache(max_seq=init_cap) if active_drafter is not None else None
     reused = 0
     previous_hidden = None
     save_prefix = None
+    if image_embeds is not None or position_ids_3d is not None or rope_delta:
+        prompt_cache = None
     if prompt_cache is not None and len(prompt_ids) > 1:
         key = json.dumps((
             str(model.packed_dir.resolve()), model.active_router_mode, cache.kv_mode,
             model.ple_reader.cache_identity if model.ple_reader is not None else None,
-            str(active_drafter.packed_dir.resolve()) if active_drafter is not None else None,
+            active_drafter._prefix_identity if active_drafter is not None else None,
         ))
         hit = prompt_cache.match(prompt_ids, model_key=key)
         if hit is not None:
@@ -2303,29 +2620,33 @@ def stream_qwen4_cuda(
             reused = len(tokens)
             if d_kv is not None:
                 d_kv.restore(tensors, reused - 1)
-                previous_hidden = tensors["draft.last_hidden"].to(model.device)
+                previous_hidden = d_kv.last_hidden if wide else tensors["draft.last_hidden"].to(model.device)
 
         if reused < len(prompt_ids) - 1 and len(prompt_ids) - 1 >= getattr(prompt_cache, "min_tokens", 0):
             def save_prefix(hidden):
                 tensors = cache.snapshot_cpu()
                 if d_kv is not None:
                     tensors.update(d_kv.snapshot_cpu())
-                    tensors["draft.last_hidden"] = hidden.to("cpu", copy=True).contiguous()
+                    if not wide:
+                        tensors["draft.last_hidden"] = hidden.to("cpu", copy=True).contiguous()
                 prompt_cache.store(prompt_ids[:-1], {"tensors": tensors, "meta": {}}, model_key=key)
 
     logits, h_cur = model.prefill(
         prompt_ids[reused:], cache, chunk=prefill_chunk, drafter=active_drafter, d_kv=d_kv,
         previous_hidden=previous_hidden, save_prefix=save_prefix,
+        image_embeds=image_embeds, image_token_id=image_token_id,
+        position_ids_3d=position_ids_3d, rope_delta=rope_delta,
     )
+    del image_embeds, position_ids_3d
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         stats_out.update(prompt_cached_tokens=reused, prompt_s=prompt_s)
 
-    next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+    next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, generator=generator)
     if d_kv is not None:
-        cache.ensure_verify_buffers(max_t=max(4, draft_steps + 1))
+        cache.ensure_verify_buffers(max_t=max(6, draft_steps + 1))
 
     generated = 1
     yield [next_id]
@@ -2340,15 +2661,15 @@ def stream_qwen4_cuda(
 
     while generated < max_tokens:
         # Always verify at fixed width T = draft_steps + 1 (avoids compiling T=2/T=3 Triton kernels for rare tail tokens!)
-        k_d = draft_steps if (drafter is not None and temp <= 0.0 and draft_steps > 0 and (max_tokens - generated) >= draft_steps) else 0
+        k_d = draft_steps if active_drafter is not None and max_tokens - generated >= draft_steps else 0
         if k_d <= 0:
-            step_in = torch.tensor([[next_id]], dtype=torch.long, device=model.device)
-            use_cg_t1 = use_cuda_graph and (drafter is None)
+            step_in = torch.tensor([[next_id]], dtype=torch.long)
+            use_cg_t1 = use_cuda_graph and (active_drafter is None)
             logits, h_last = model.forward(
                 step_in, cache=cache, return_hidden=True,
                 use_cuda_graph=use_cg_t1,
             )
-            next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+            next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, generator=generator)
             h_cur = h_last[:, -1:, :].clone()
             generated += 1
             decode_tokens += 1
@@ -2360,57 +2681,59 @@ def stream_qwen4_cuda(
             d_base = d_kv.seen
             draft_ids: list[int] = []
             draft_embs: list[torch.Tensor] = []
+            draft_probs: list[torch.Tensor] = []
             h_d = h_cur
             t_d = next_id
             for _ in range(k_d):
                 emb_d = model.embed.lookup_token_dev(t_d)
                 draft_embs.append(emb_d)
-                h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
-                t_d = model.lm_head.argmax_t1(h_d)
+                if wide:
+                    mixed, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None, use_cuda_graph=use_cuda_graph)
+                else:
+                    mixed = h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                if sampled:
+                    # The next native graph replay can overwrite mixed. Keep only the new softmax row.
+                    q = _sampling_probs(model.lm_head(mixed)[0, -1], temp, top_p, top_k)
+                    draft_probs.append(q)
+                    # The packed embedding and target n-gram lookup both consume host token IDs.
+                    t_d = int(torch.multinomial(q, 1, generator=generator).item())
+                else:
+                    t_d = model.lm_head.argmax_t1(mixed)
                 draft_ids.append(t_d)
 
             start_pos = cache.seen_tokens
             prev_ple_ctx = {li: ctx.copy() for li, ctx in cache.ple_ctx.items()} if cache.ple_ctx else None
             verify_ids = [next_id] + draft_ids
-            v_in = torch.tensor([verify_ids], dtype=torch.long, device=model.device)
+            v_in = torch.tensor([verify_ids], dtype=torch.long)
             # Use full-step CUDA Graph for full verify width (T = draft_steps + 1), eager for rare final tail
             use_cg_v = use_cuda_graph and (len(verify_ids) == draft_steps + 1)
             v_logits, v_h = model.forward(
                 v_in, cache=cache, return_hidden=True,
-                use_cuda_graph=use_cg_v, record_hist=True,
+                use_cuda_graph=use_cg_v, record_hist=True, return_wide_hidden=wide,
             )
             verify_calls += 1
 
-            accepted: list[int] = []
-            n_match = 0
-            for j in range(k_d):
-                tgt = int(v_logits[0, j].argmax().item())
-                if tgt == draft_ids[j]:
-                    accepted.append(tgt)
-                    n_match += 1
-                else:
-                    accepted.append(tgt)
-                    break
+            if sampled:
+                target_probs = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                accepted, n_match = _verify_sampled(
+                    v_in[0, 1:].to(model.device, non_blocking=True),
+                    torch.stack(draft_probs), target_probs, generator=generator,
+                )
             else:
-                if generated + len(accepted) < max_tokens:
-                    bonus = int(v_logits[0, k_d].argmax().item())
-                    accepted.append(bonus)
-
-            n_keep = n_match + 1
-            if n_keep < len(verify_ids):
-                # Zero-replay O(1) rollback from per-step verify history!
-                cache.rollback_verify(n_keep, start_pos, prev_ple_ctx, verify_ids[:n_keep])
-            h_cur = v_h[:, n_keep - 1 : n_keep, :].clone()
-
-            # Sync drafter causal KV cache with accepted true target hidden states (slot d_base already exact!)
-            d_kv.seen = d_base + 1
-            if n_keep > 1:
-                if n_keep <= len(draft_embs):
-                    acc_emb = torch.cat(draft_embs[1:n_keep], dim=1)
+                accepted = []
+                n_match = 0
+                for j in range(k_d):
+                    tgt = int(v_logits[0, j].argmax().item())
+                    if tgt == draft_ids[j]:
+                        accepted.append(tgt)
+                        n_match += 1
+                    else:
+                        accepted.append(tgt)
+                        break
                 else:
-                    tail_emb = model.embed(torch.tensor([verify_ids[len(draft_embs) : n_keep]], dtype=torch.long, device=model.device))
-                    acc_emb = torch.cat(draft_embs[1:] + [tail_emb], dim=1)
-                _ = drafter.step(acc_emb, v_h[:, : n_keep - 1, :], kv_cache=d_kv)
+                    if generated + len(accepted) < max_tokens:
+                        bonus = int(v_logits[0, k_d].argmax().item())
+                        accepted.append(bonus)
 
             emit = []
             hit_eos = False
@@ -2422,6 +2745,32 @@ def stream_qwen4_cuda(
                 if tid in eos or generated >= max_tokens:
                     hit_eos = True
                     break
+
+            n_keep = n_match + 1
+            if sampled:
+                # The last emitted token is the pending input, even when EOS or the limit cuts a prefix.
+                n_keep = min(n_keep, len(emit))
+            if n_keep < len(verify_ids):
+                # Zero-replay O(1) rollback from per-step verify history!
+                cache.rollback_verify(n_keep, start_pos, prev_ple_ctx, verify_ids[:n_keep])
+            h_cur = v_h[:, n_keep - 1 : n_keep, :].clone()
+
+            # Sync drafter causal KV cache with accepted true target hidden states (slot d_base already exact!)
+            d_kv.truncate(d_base + 1)
+            if n_keep > 1:
+                if n_keep <= len(draft_embs):
+                    acc_emb = torch.cat(draft_embs[1:n_keep], dim=1)
+                else:
+                    tail_emb = model.embed(torch.tensor([verify_ids[len(draft_embs) : n_keep]], dtype=torch.long))
+                    acc_emb = torch.cat(draft_embs[1:] + [tail_emb], dim=1)
+                if wide:
+                    drafter.step(acc_emb, v_h[:, : n_keep - 1, :], kv_cache=d_kv, logits=False,
+                                 use_cuda_graph=use_cuda_graph)
+                else:
+                    drafter.step(acc_emb, v_h[:, : n_keep - 1, :], kv_cache=d_kv)
+            if wide:
+                d_kv.last_hidden = h_cur
+
             yield emit
             if hit_eos:
                 break

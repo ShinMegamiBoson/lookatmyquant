@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 from .codec import SplitRouters, local_ple_table_meta
+from ..downloads import resolve_with_hub_cache
+from runtime_mlx.vision_common import DEFAULT_VISION_VARIANT, _normalize_vision_variant
 
 
 def _split_modes(directory, manifest, files, api, repo):
@@ -53,6 +55,9 @@ def inspect_qwen4(path_or_repo: str | Path, *, revision: str | None = None) -> d
     File sizes come from the repository listing and router names from a header.
     """
     directory = Path(path_or_repo).expanduser()
+    weight_name = None
+    if directory.is_file() and directory.suffix == ".safetensors":
+        weight_name, directory = directory.name, directory.parent
     repo = None
     if not directory.exists():
         repo = str(path_or_repo)
@@ -60,17 +65,58 @@ def inspect_qwen4(path_or_repo: str | Path, *, revision: str | None = None) -> d
             return None
         from huggingface_hub import snapshot_download
 
-        directory = Path(snapshot_download(repo_id=repo, revision=revision, allow_patterns=[
-            "manifest.json", "config.json", "ple_ngram_meta.json",
-        ]))
+        def metadata(patterns):
+            return Path(resolve_with_hub_cache(
+                repo, lambda source: snapshot_download(repo_id=source, revision=revision, allow_patterns=patterns),
+                revision=revision, allow_patterns=patterns,
+            ))
+
+        if ":" in repo:
+            repo, token = repo.rsplit(":", 1)
+            variant = _normalize_vision_variant(token)
+            if variant is None:
+                raise ValueError(f"Unknown vision variant {token!r}")
+            directory = metadata([f"{variant}/manifest.json"]) / variant
+        else:
+            directory = metadata(["manifest.json", "config.json", "ple_ngram_meta.json"])
+            if not any((directory / filename).is_file() for filename in ("manifest.json", "config.json")):
+                variant = DEFAULT_VISION_VARIANT
+                candidate = metadata([f"{variant}/manifest.json"]) / variant
+                if (candidate / "manifest.json").is_file():
+                    directory = candidate
     elif revision is not None:
         raise ValueError("A revision applies only to a Hugging Face repository")
     if not directory.is_dir():
         return None
+    if not (directory / "manifest.json").is_file() and (directory / "bf16" / "manifest.json").is_file():
+        directory = directory / "bf16"
 
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     fmt = manifest.get("format")
+    if weight_name and (fmt != "qwen4-vision-1" or weight_name != manifest.get("weight_file")):
+        return None
+    if fmt == "qwen4-vision-1":
+        weights = directory / manifest["weight_file"]
+        weight_bytes = manifest.get("weight_bytes")
+        if weight_bytes is None and weights.is_file():
+            weight_bytes = weights.stat().st_size
+            if manifest.get("quantized"):
+                weight_bytes += (directory / manifest["luts_file"]).stat().st_size
+        return {
+            "path": str(directory), "format": fmt, "base_model": manifest.get("base_model"),
+            "variant": manifest.get("variant", "bf16"), "avg_bpw": manifest.get("avg_bpw", 16.0),
+            "dtype": manifest.get("dtype"), "weight_file": manifest["weight_file"],
+            "weight_bytes": weight_bytes, "tensor_count": manifest.get("tensor_count"),
+            "packed_bytes": weight_bytes,
+        }
+    if fmt == "qwen4-mtp-1":
+        return {
+            "path": str(directory), "format": fmt, "base_model": manifest.get("base_model"),
+            "mtp_revision": manifest.get("mtp_revision"), "tier": manifest.get("tier"),
+            "weight_bytes": manifest.get("weight_bytes"), "serialized_bytes": manifest.get("serialized_bytes"),
+            "tensor_count": manifest.get("tensor_count"), "sha256": manifest.get("sha256"),
+        }
     if fmt and not fmt.startswith("qwen4-packed"):
         return None
     if not fmt and (directory / "artifact.json").is_file():

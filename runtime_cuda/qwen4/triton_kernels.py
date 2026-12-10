@@ -193,7 +193,7 @@ if HAS_TRITON:
         tl.store(out_ptr + bh_all * D_H + offs, h.to(tl.bfloat16))
 
     # -----------------------------------------------------------------------
-    # Multi-token T=2..4 fused GatedDeltaNet verify with per-step state history
+    # Multi-token T=2..6 fused GatedDeltaNet verify with per-step state history
     # -----------------------------------------------------------------------
     @triton.jit
     def _q4_dn_conv1d_silu_tk_kernel(
@@ -975,7 +975,7 @@ def fused_qwen4_deltanet_decode_bt1(
 def fused_qwen4_deltanet_verify_tk(
     conv_buf: torch.Tensor,          # [1, 3, QKV_DIM] bf16 (in-place updated)
     conv_hist: torch.Tensor | None,  # [>=T, 3, QKV_DIM] bf16 (optional per-step rollback history)
-    qkv_new: torch.Tensor,           # [1, T, QKV_DIM] bf16 (T in 2..4)
+    qkv_new: torch.Tensor,           # [1, T, QKV_DIM] bf16 (T in 2..6)
     w_conv_t: torch.Tensor,          # [4, QKV_DIM] bf16
     z: torch.Tensor,                 # [1, T, VAL_DIM] bf16
     b_raw: torch.Tensor,             # [1, T, N_VH] bf16
@@ -992,10 +992,10 @@ def fused_qwen4_deltanet_verify_tk(
     head_dim: int,
     gate_sigmoid: bool = True,
 ) -> torch.Tensor:
-    """3-kernel fused multi-token (T=2..4) GatedDeltaNet verify with optional per-step rollback history."""
+    """3-kernel fused multi-token (T=2..6) GatedDeltaNet verify with optional per-step rollback history."""
     assert HAS_TRITON and qkv_new.is_cuda and qkv_new.dtype == torch.bfloat16
     B, T, qkv_dim = qkv_new.shape
-    assert B == 1 and 2 <= T <= 4
+    assert B == 1 and 2 <= T <= 6
     dev = qkv_new.device
     key_dim = n_k_heads * head_dim
     val_dim = n_v_heads * head_dim
@@ -1044,6 +1044,9 @@ def int8_row_gemv(x: torch.Tensor, w_i8: torch.Tensor, scale: torch.Tensor) -> t
     m = int(w_i8.shape[0])
     x2 = x.reshape(-1, n)
     T = int(x2.shape[0])
+    if HAS_TRITON and x.is_cuda and 5 <= T <= 6 and x.dtype == torch.bfloat16:
+        # The register-shared kernel computes up to four rows per launch.
+        return torch.cat([int8_row_gemv(rows, w_i8, scale) for rows in x2.split(3)]).reshape(*orig, m)
     if HAS_TRITON and x.is_cuda and 1 <= T <= 4 and x.dtype == torch.bfloat16:
         bm = 8
         bn = 256 if n >= 512 else 128
@@ -1408,7 +1411,7 @@ def _as_index(x: torch.Tensor) -> torch.Tensor:
 
 
 def _qsa_split_decode(length, capacity, *, dense):
-    return length <= 4 and (not dense or capacity > _QSA_BLOCK_N)
+    return length <= 6 and (not dense or capacity > _QSA_BLOCK_N)
 
 
 def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_mode_id,

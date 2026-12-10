@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lookatmyquant"
-version = "0.6.2"
+version = "0.7.0"
 description = "Quantization compiler and Apple Silicon (MLX) / NVIDIA CUDA runtimes for trellis-quantized models, speculative decoding, and Sentinel monitoring"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 keywords = ["quantization", "llm", "mlx", "cuda", "speculative-decoding", "trellis", "moe"]
 dependencies = [
     "numpy",
+    "pillow",
     "huggingface-hub",
     "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm; sys_platform == 'darwin' and platform_machine == 'arm64'",

@@ -9,9 +9,10 @@ import sys
 import time
 from pathlib import Path
 
-from .downloads import resolve_path
+from .downloads import resolve_path, resolve_with_hub_cache
 
 THINKING_TOKEN = "<|content_thinking|>"
+_MODEL_DRAFTER = object()
 
 
 @dataclass
@@ -21,6 +22,13 @@ class LoadedModel:
     source: str | Path
     engine: str
     ordinal: int
+    vision: object = None
+    drafter: object = None
+    drafter_source: str | None = None
+
+    @property
+    def vision_stats(self):
+        return self.vision.vision_stats if self.vision is not None else {}
 
     @property
     def device(self):
@@ -57,8 +65,9 @@ def _ordinal(device):
 
 @contextmanager
 def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full",
-               global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None):
-    """Open a packed CUDA decoder and tokenizer for a sequence of requests."""
+               global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None,
+               vision=None, vision_mode="auto"):
+    """Open a packed CUDA decoder and tokenizer. Qwen4 resolves its companion on the first image by default."""
     import os
 
     if engine not in ("auto", "native", "triton"):
@@ -68,12 +77,22 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     eff_codec = resolve_codec(codec)
     selected_kv = global_kv if global_kv is not None else (os.environ.get("LAMQ_CUDA_GLOBAL_KV") or os.environ.get("LAMQ_GLOBAL_KV"))
     ordinal = _ordinal(device)
-    path = resolve_path(path_or_repo, revision=revision)
+    path = resolve_with_hub_cache(path_or_repo, lambda source: resolve_path(source, revision=revision), revision=revision)
     from transformers import AutoTokenizer
 
     manifest_path = path / "manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    from .qwen4.codec import QWEN4_MTP_REPO
+
+    if drafter in ("mtp", QWEN4_MTP_REPO) and not str(manifest.get("format", "")).startswith("qwen4-packed"):
+        raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
+    if (vision not in (None, "auto") or vision_mode != "auto") and not str(manifest.get("format", "")).startswith("qwen4-packed"):
+        raise ValueError("Vision requires a Qwen4 packed text model")
+    if manifest:
+        if manifest.get("format") in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
+            raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
+        if manifest.get("format") == "qwen4-vision-1":
+            raise ValueError("Pass the packed Qwen4 text model as the model and the vision bundle with --vision")
         if str(manifest.get("format", "")).startswith("turbo4-packed"):
             import torch
 
@@ -82,7 +101,9 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             if not torch.cuda.is_available():
                 raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
             tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-            mtp_var = str(drafter) if drafter in ("eagle3_v4", "eagle3_v5", "none") else "auto"
+            if drafter is False:
+                drafter = "none"
+            mtp_var = drafter if drafter in ("eagle3_v4", "eagle3_v5", "none") else "auto"
             eng = Turbo4CUDAEngine(path, device=f"cuda:{ordinal}", mtp_variant=mtp_var)
             loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal)
             try:
@@ -109,12 +130,19 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             )
             loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)
             try:
+                from runtime_mlx.vision_common import VisionProjector
+                loaded.vision = VisionProjector(eng, vision, vision_mode, "cuda")
+                loaded.drafter, loaded.drafter_source = _qwen4_drafter(loaded, drafter)
                 yield loaded, tokenizer
             finally:
+                loaded.drafter = None
+                loaded.vision = None
                 loaded.target = None
                 eng.close()
             return
 
+    if drafter is False or drafter == "none":
+        drafter = None
     from .inkling.kv_policy import _default_global_kv_mode
     from .inkling.schema import validate_packed_dir
 
@@ -181,15 +209,29 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     return out
 
 
+def _qwen4_drafter(model, spec, revision=None):
+    from .qwen4 import load_qwen4_drafter_cuda
+    from .qwen4.codec import load_qwen4_companion, qwen4_drafter_source
+
+    source = qwen4_drafter_source(spec, model.target)
+    if source is None:
+        return None, None
+    if revision is None and getattr(model, "drafter_source", None) == str(source) and model.drafter is not None:
+        return model.drafter, model.drafter_source
+
+    def resolve(source):
+        return resolve_path(source, revision=revision, drafter=True, target=model.source)
+
+    draft, _ = load_qwen4_companion(model.target, source, resolve, load_qwen4_drafter_cuda,
+                                    optional=spec is None, revision=revision)
+    return draft, str(source) if draft is not None else None
+
+
 def load_drafter(model, spec, *, context, revision=None):
-    if model.engine == "turbo4":
+    if model.engine == "turbo4" or spec is False or spec == "none":
         return None
     if model.engine == "qwen4":
-        from .qwen4 import Qwen4DrafterCUDA
-
-        path = resolve_path(spec, revision=revision, drafter=True, target=model.source)
-        d_dir = path.parent if path.is_file() else path
-        return Qwen4DrafterCUDA(d_dir, device=model.target.device)
+        return _qwen4_drafter(model, spec, revision)[0]
     if model.engine != "native":
         raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
     from .inkling_cuda.drafter import Drafter
@@ -284,13 +326,41 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
         logits = target.logits(target.decode_step(ids_gpu, cache))
 
 
-def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=None, draft_block_size=2,
-                  temperature=0., seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None):
-    """Yield generated token IDs, including EOS when generated."""
+def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
+    """Prepare keyword arguments for Qwen4CUDAModel.forward from a single sequence of token IDs."""
+    import torch
+
+    if model.engine != "qwen4" or model.vision is None:
+        raise ValueError("Image input requires an open Qwen4 packed text model")
+    prompt = model.vision.prepare(ids, images, max_length=model.context_limit if max_length is None else max_length)
+    return {"input_ids": torch.tensor([prompt.ids], dtype=torch.long), **model.vision.encode(prompt)}
+
+
+def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
+                  temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
+                  images=None, prepared_vision=None):
+    """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
-    ids = list(ids)
-    if not ids or type(max_tokens) is not int or max_tokens < 1 or len(ids) + max_tokens - 1 > model.context_limit:
+    if drafter is _MODEL_DRAFTER:
+        drafter = getattr(model, "drafter", None)
+    if draft_block_size is None:
+        draft_block_size = getattr(drafter, "default_draft_steps", 2)
+    vision_start = None
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
+    if images or prepared_vision is not None:
+        vision_start = time.perf_counter()
+        if model.engine != "qwen4" or model.vision is None:
+            raise ValueError("Image input requires a Qwen4 packed text model")
+        if images and prepared_vision is not None:
+            raise ValueError("Pass images or a prepared vision prompt")
+        if prepared_vision is None:
+            prepared_vision = model.vision.prepare(ids, images, max_length=model.context_limit - max_tokens + 1)
+        ids = prepared_vision.ids
+    else:
+        ids = list(ids)
+    if not ids or len(ids) + max_tokens - 1 > model.context_limit:
         raise ValueError("Prompt and generation exceed the context limit or are empty")
     size = (
         model.target.vocab_size
@@ -305,9 +375,15 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Token ID outside the model vocabulary")
     if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
         raise ValueError("Temperature must be in [0, 2]")
+    if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
+        raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
+    if model.engine != "qwen4" and (top_p != 1 or top_k):
+        raise ValueError("--top-p and --top-k on CUDA require a Qwen4 model")
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
         raise ValueError("Seed must be a 64-bit integer")
-    if drafter is not None and (type(draft_block_size) is not int or draft_block_size < 2):
+    if model.engine == "qwen4" and drafter is not None and (type(draft_block_size) is not int or draft_block_size < 1):
+        raise ValueError("Qwen4 draft steps must be a positive integer")
+    if model.engine != "qwen4" and drafter is not None and (type(draft_block_size) is not int or draft_block_size < 2):
         raise ValueError("DSpark block size must be at least two")
     if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
@@ -324,12 +400,26 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     elif model.engine == "qwen4":
         from .qwen4 import stream_qwen4_cuda
 
+        visual = {}
+        if prepared_vision is not None:
+            visual = model.vision.encode(prepared_vision)
+            stats["vision_stats"] = model.vision_stats
+            prompt_cache = prepared_vision = None
+
+        chunks = stream_qwen4_cuda(
+            model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
+            top_p=top_p, top_k=top_k, seed=seed,
+            drafter=drafter, draft_steps=draft_block_size, stats_out=stats, prefill_chunk=prefill_chunk,
+            prompt_cache=prompt_cache, **visual,
+        )
+        del visual
+
         def _qwen4_flat():
-            for chunk in stream_qwen4_cuda(
-                model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
-                drafter=drafter, stats_out=stats, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
-            ):
-                yield from chunk
+            try:
+                for chunk in chunks:
+                    yield from chunk
+            finally:
+                chunks.close()
 
         tokens = _qwen4_flat()
     elif model.engine == "native":
@@ -338,7 +428,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     else:
         tokens = _triton_tokens(model, ids, max_tokens, eos, blocked_token, temperature, seed, stats,
                                 prompt_cache=prompt_cache)
-    start = time.perf_counter()
+    start = vision_start if vision_start is not None else time.perf_counter()
     first = last = None
     count = 0
     try:

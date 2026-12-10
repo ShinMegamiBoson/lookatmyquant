@@ -94,6 +94,8 @@ def detect_format(path: str | Path) -> str:
             return "turbo4-packed-1"
         if mfmt.startswith("qwen4-packed"):
             return "qwen4-packed-1"
+        if mfmt in ("qwen4-vision-1", "qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
+            return mfmt
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
@@ -108,7 +110,9 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     qwen4 = inspect_qwen4(path_or_repo)
     if qwen4 is not None:
         # Keep the Python dispatch family stable. manifest_format names the exact layout.
-        return {**qwen4, "format": "qwen4-packed-1"}
+        if qwen4["format"].startswith("qwen4-packed"):
+            return {**qwen4, "format": "qwen4-packed-1"}
+        return qwen4
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
     config = json.loads((directory / "config.json").read_text())
@@ -194,6 +198,10 @@ def load(
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    if fmt in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
+        raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
+    if fmt == "qwen4-vision-1":
+        raise ValueError("Pass the packed Qwen4 text model as the model and the vision bundle with --vision")
     if fmt == "opgraph-packed-1":
         from . import fast_q35
 
@@ -363,6 +371,8 @@ class Runtime:
         model_path: Path | None = None,
         drafter_path: Path | None = None,
         format_name: str | None = None,
+        vision: str | Path | None = None,
+        vision_mode: str = "auto",
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -371,13 +381,21 @@ class Runtime:
         self.model_path = model_path
         self.drafter_path = drafter_path
         self.format = format_name
+        self.vision = None
+        if format_name == "qwen4-packed-1":
+            from .vision_common import VisionProjector
+            self.vision = VisionProjector(model, vision, vision_mode, "mlx")
+
+    @property
+    def vision_stats(self):
+        return self.vision.vision_stats if self.vision is not None else {}
 
     @classmethod
     def load(
         cls,
         model: str | Path,
         *,
-        drafter: str | Path | None = None,
+        drafter: str | Path | bool | None = None,
         verify: bool = True,
         kind: str | None = None,
         fuse: bool | None = None,
@@ -392,13 +410,23 @@ class Runtime:
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
         ple_table: str | Path | None = None,
+        vision: str | Path | None = None,
+        vision_mode: str = "auto",
     ) -> Runtime:
-        """Load a quantized model and, optionally, a paired drafter."""
+        """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
+        from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+
+        if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
+            raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
+        if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
+            raise ValueError("Vision requires a Qwen4 packed text model")
         if fmt == "turbo4-packed-1":
             from .turbo4 import load_turbo4
 
+            if drafter is False:
+                drafter = "none"
             mtp_var = str(drafter) if drafter is not None else "auto"
             m, tok = load_turbo4(model_path, verify=verify, mtp_variant=mtp_var)
             return cls(
@@ -409,6 +437,36 @@ class Runtime:
                 format_name=fmt,
             )
 
+        if fmt == "qwen4-packed-1":
+            from .qwen4 import load_qwen4, load_qwen4_drafter_mlx
+
+            m, tok = load_qwen4(
+                model_path,
+                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
+                router_mode=router_mode,
+                ple_ram_mb=float(ple_ram_mb or 0.0),
+                ple_table=ple_table,
+            )
+            try:
+                source = qwen4_drafter_source(drafter, m)
+                draft, drafter_path = load_qwen4_companion(m, source, resolve_path, load_qwen4_drafter_mlx,
+                                                          optional=drafter is None)
+            except BaseException:
+                m.close()
+                raise
+            return cls(
+                m,
+                tok,
+                drafter=draft,
+                model_path=model_path,
+                drafter_path=drafter_path,
+                format_name=fmt,
+                vision=vision,
+                vision_mode=vision_mode,
+            )
+
+        if drafter is False or drafter == "none":
+            drafter = None
         if drafter is None:
             m, tok = load(
                 model_path,
@@ -422,7 +480,7 @@ class Runtime:
                 ple_ram_mb=ple_ram_mb,
                 ple_table=ple_table,
             )
-            return cls(m, tok, model_path=model_path, format_name=fmt)
+            return cls(m, tok, model_path=model_path, format_name=fmt, vision=vision, vision_mode=vision_mode)
 
         if fmt == "inkling2-packed":
             from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
@@ -442,26 +500,6 @@ class Runtime:
                 format_name=fmt,
             )
 
-        if fmt == "qwen4-packed-1":
-            from .qwen4 import Qwen4DrafterMLX, load_qwen4
-
-            drafter_path = resolve_path(drafter)
-            m, tok = load_qwen4(
-                model_path,
-                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
-                router_mode=router_mode,
-                ple_ram_mb=float(ple_ram_mb or 0.0),
-                ple_table=ple_table,
-            )
-            draft = Qwen4DrafterMLX(drafter_path)
-            return cls(
-                m,
-                tok,
-                drafter=draft,
-                model_path=model_path,
-                drafter_path=drafter_path,
-                format_name=fmt,
-            )
 
         if fmt != "opgraph-packed-1":
             raise ValueError(
@@ -530,19 +568,33 @@ class Runtime:
         max_tokens: int = 256,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
+        draft_steps: int | None = None,
         use_drafter: bool = True,
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        images: Sequence[Any] | None = None,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
+        if self.format != "qwen4-packed-1" and (top_k or seed is not None):
+            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 packed model")
+        if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
+            raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
+        if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
+            raise ValueError("seed must be a 64-bit integer")
+        if draft_steps is not None and (self.format != "qwen4-packed-1" or type(draft_steps) is not int or draft_steps < 1):
+            raise ValueError("--draft-steps on MLX requires a packed Qwen4 model and a positive integer")
         ids = _unwrap_ids(prompt_ids)
         if not ids:
             raise ValueError("prompt must contain at least one token")
         if max_tokens <= 0:
             return
+        if images and self.vision is None:
+            raise ValueError("Image input requires a Qwen4 packed text model")
 
         eos = _eos_ids(self.tokenizer)
         if self.format == "turbo4-packed-1":
@@ -617,6 +669,16 @@ class Runtime:
         if self.format == "qwen4-packed-1":
             from .qwen4 import stream_qwen4
 
+            visual = {}
+            vision_s = 0.0
+            if images:
+                before_vision = time.perf_counter()
+                context = self.model.config.max_position_embeddings
+                prepared = self.vision.prepare(ids, images, max_length=context - max_tokens + 1)
+                ids = prepared.ids
+                visual = self.vision.encode(prepared)
+                del prepared
+                vision_s = time.perf_counter() - before_vision
             if self.model_path is not None:
                 for fname in ("config.json", "generation_config.json"):
                     fpath = self.model_path / fname
@@ -641,9 +703,15 @@ class Runtime:
                 top_p=top_p,
                 eos_ids=eos,
                 drafter=self.drafter if use_drafter else None,
+                top_k=top_k, seed=seed,
+                draft_steps=draft_steps,
                 stats_out=stats,
                 prefill_chunk=prefill_chunk,
+                **visual,
             )
+            del visual
+            if images:
+                stats["vision_stats"] = self.vision_stats
             try:
                 for raw_chunk in gen_q4:
                     kept: list[int] = []
@@ -671,6 +739,7 @@ class Runtime:
             rounds_s = float(stats.get("rounds_s", 0.0))
             if rounds_s <= 0.0:
                 rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+            prompt_s += vision_s
             dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
             yield Chunk(
                 text=tail,
@@ -860,14 +929,21 @@ class Runtime:
         thinking: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
+        draft_steps: int | None = None,
         use_drafter: bool = True,
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        images: Sequence[Any] | None = None,
     ) -> Iterator[Chunk]:
         """Encode a prompt and stream output chunks."""
+        if images and isinstance(prompt, str):
+            from .vision_common import image_prompt
+            prompt = image_prompt(prompt, len(images))
         ids = self.encode_prompt(
             prompt,
             chat=chat,
@@ -879,12 +955,15 @@ class Runtime:
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
+            top_k=top_k, seed=seed,
             mode=mode,
             block_size=block_size,
+            draft_steps=draft_steps,
             use_drafter=use_drafter,
             adaptive=adaptive,
             prefill_chunk=prefill_chunk,
             max_thinking_tokens=max_thinking_tokens,
+            images=images,
         )
 
     def stream_chat(
@@ -895,8 +974,11 @@ class Runtime:
         thinking: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
+        draft_steps: int | None = None,
         use_drafter: bool = True,
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
@@ -909,8 +991,10 @@ class Runtime:
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
+            top_k=top_k, seed=seed,
             mode=mode,
             block_size=block_size,
+            draft_steps=draft_steps,
             use_drafter=use_drafter,
             adaptive=adaptive,
             prefill_chunk=prefill_chunk,
@@ -949,12 +1033,16 @@ class Runtime:
         thinking: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
+        draft_steps: int | None = None,
         use_drafter: bool = True,
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        images: Sequence[Any] | None = None,
     ) -> GenerationResult:
         """Generate a complete response for a prompt string or token IDs."""
         return self._collect(
@@ -966,12 +1054,15 @@ class Runtime:
                 thinking=thinking,
                 temp=temp,
                 top_p=top_p,
+                top_k=top_k, seed=seed,
                 mode=mode,
                 block_size=block_size,
+                draft_steps=draft_steps,
                 use_drafter=use_drafter,
                 adaptive=adaptive,
                 prefill_chunk=prefill_chunk,
                 max_thinking_tokens=max_thinking_tokens,
+                images=images,
             )
         )
 
@@ -983,8 +1074,11 @@ class Runtime:
         thinking: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
+        draft_steps: int | None = None,
         use_drafter: bool = True,
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
@@ -998,8 +1092,10 @@ class Runtime:
                 thinking=thinking,
                 temp=temp,
                 top_p=top_p,
+                top_k=top_k, seed=seed,
                 mode=mode,
                 block_size=block_size,
+                draft_steps=draft_steps,
                 use_drafter=use_drafter,
                 adaptive=adaptive,
                 prefill_chunk=prefill_chunk,

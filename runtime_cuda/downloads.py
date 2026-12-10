@@ -2,6 +2,7 @@
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+import sys
 
 HF_PREFIX = "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-"
 MODEL_REVISIONS = {
@@ -46,6 +47,28 @@ def _verify(path, expected):
         raise ValueError(f"SHA-256 verification failed for {path.name}")
 
 
+def download_unavailable(error):
+    if isinstance(error, OSError):
+        return True
+    # Hub versions use requests (an OSError), httpx, or httpx2 for transport.
+    return any(client is not None and isinstance(error, client.HTTPError)
+               for client in (sys.modules.get("httpx"), sys.modules.get("httpx2")))
+
+
+def resolve_with_hub_cache(source, resolve, *, revision=None, allow_patterns=None):
+    """Use a cached Hub snapshot if the online commit lookup is unavailable."""
+    try:
+        return resolve(source)
+    except Exception as error:
+        repo = str(source)
+        if not download_unavailable(error) or repo.count("/") != 1 or repo.startswith((".", "/", "~")):
+            raise
+        from huggingface_hub import snapshot_download
+        selection = {"allow_patterns": allow_patterns} if allow_patterns is not None else {}
+        return Path(snapshot_download(repo_id=repo, revision=revision or REVISIONS.get(repo),
+                                      local_files_only=True, **selection))
+
+
 def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, local_dir=None):
     """Resolve a local pack, the published size name, or a Hugging Face repo ID.
 
@@ -76,7 +99,7 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
     if drafter and repo.lower() == DRAFTER_REPO.lower() and info.sha == REVISIONS[DRAFTER_REPO]:
         size = str(target).rstrip("/").split("/")[-1].rsplit("-", 1)[-1]
         weight_name = DRAFTER_WEIGHTS.get(size, "mtp_4bit.safetensors")
-    patterns = ("config.json", "manifest.json", weight_name or "*.safetensors") if drafter else MODEL_FILES
+    patterns = ("*.json", weight_name or "*.safetensors") if drafter else MODEL_FILES
     files = [f for f in info.siblings if any(fnmatch(f.rfilename, pattern) for pattern in patterns)]
     if weight_name and not any(f.rfilename == weight_name for f in files):
         raise ValueError(f"{repo} at {info.sha} has no {weight_name}")

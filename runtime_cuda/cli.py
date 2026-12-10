@@ -12,6 +12,24 @@ from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
 from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
 
 
+def add_drafter_args(parser):
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--drafter", metavar="PATH_OR_REPO",
+                        help="speculative drafter path or repository (auto selects the Qwen4 model's native MTP)")
+    source.add_argument("--mtp", dest="drafter", action="store_const", const="mtp",
+                        help="use the native MTP companion, including on Qwen4 split models")
+    source.add_argument("--no-mtp", dest="drafter", action="store_const", const=False,
+                        help="run the target alone, even when its manifest declares a companion")
+    parser.add_argument("--draft-block-size", "--draft-steps", type=int, dest="draft_block_size", metavar="N",
+                        help="draft tokens per verification (Qwen4 defaults to 3 with native MTP, 2 with Eagle-3)")
+
+
+def validate_draft_args(args):
+    steps = getattr(args, "draft_block_size", None)
+    if steps is not None and (args.drafter in (False, "none") or steps < 1):
+        raise ValueError("--draft-block-size / --draft-steps requires enabled drafting and a positive size")
+
+
 def add_qwen4_args(parser):
     parser.add_argument("--router-mode", help="split Qwen4 router mode (see the available modes in lamq info)")
     parser.add_argument("--ple-ram-mb", type=float, default=0.0,
@@ -22,6 +40,14 @@ def add_qwen4_args(parser):
                        help="use the published full 16-bit Qwen4 n-gram fact table")
 
 
+def add_vision_args(parser):
+    from runtime_mlx.vision_common import VISION_MODES, VISION_VARIANTS
+    parser.add_argument("--vision", metavar="VARIANT_OR_SOURCE",
+                        help=f"Qwen4 vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
+                             "or a Hugging Face repo ID with an optional :variant suffix")
+    parser.add_argument("--vision-mode", choices=VISION_MODES, default="auto", help="where to keep Qwen4 vision weights")
+
+
 def qwen4_load_kwargs(args):
     options = {}
     if getattr(args, "router_mode", None) is not None:
@@ -30,6 +56,10 @@ def qwen4_load_kwargs(args):
         options["ple_ram_mb"] = args.ple_ram_mb
     if getattr(args, "ple_table", None) is not None:
         options["ple_table"] = args.ple_table
+    if getattr(args, "vision", None) is not None:
+        options["vision"] = args.vision
+    if getattr(args, "vision_mode", "auto") != "auto":
+        options["vision_mode"] = args.vision_mode
     return options
 
 
@@ -98,16 +128,12 @@ def _benchmark_prompt_ids(args, tokenizer):
 def _mlx_benchmark_result(args):
     from runtime_mlx.runtime import Runtime, _eos_ids, detect_format, resolve_path
 
-    if args.engine != "auto" or args.revision is not None or args.seed is not None:
-        raise ValueError("--engine native/triton, --revision and --seed require CUDA")
+    if args.engine != "auto" or args.revision is not None:
+        raise ValueError("--engine native/triton and --revision require CUDA")
     if args.codec != "full":
         raise ValueError("--codec latin is unavailable for Qwen4 MLX")
     if args.max_tokens < 1 or not 0 <= args.temperature <= 2:
         raise ValueError("--max-tokens must be positive and --temperature must be in [0, 2]")
-    if args.draft_block_size is not None and (not args.drafter or args.draft_block_size < 1):
-        raise ValueError("--draft-block-size requires --drafter and a positive size")
-    if args.drafter and args.temperature:
-        raise ValueError("Qwen4 speculative drafting requires --temperature 0")
     if args.tokens is not None and args.reasoning_effort != "none":
         raise ValueError("--reasoning-effort applies to --prompt, not pre-encoded --tokens")
     if args.prefill_chunk is not None and args.prefill_chunk < -1:
@@ -140,7 +166,8 @@ def _mlx_benchmark_result(args):
         start = time.perf_counter()
         with closing(stream_qwen4(
             model, inputs, max_tokens=args.max_tokens, temp=args.temperature, eos_ids=eos,
-            drafter=rt.drafter, draft_steps=args.draft_block_size or 3,
+            top_p=args.top_p, top_k=args.top_k, seed=args.seed,
+            drafter=rt.drafter, draft_steps=args.draft_block_size,
             prefill_chunk=args.prefill_chunk, stats_out=stats,
         )) as chunks:
             for chunk in chunks:
@@ -158,6 +185,11 @@ def _mlx_benchmark_result(args):
 
 
 def benchmark_result(args):
+    validate_draft_args(args)
+    if not 0 <= args.top_p <= 1 or args.top_k < 0:
+        raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
+    if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
+        raise ValueError("--seed must be a 64-bit integer")
     if args.device == "mlx":
         return _mlx_benchmark_result(args)
     from . import eos_ids, load_drafter, open_model, stream_tokens
@@ -180,11 +212,13 @@ def benchmark_result(args):
         context = len(inputs) + args.max_tokens - 1
         if model.engine == "native":
             model.warn_native_kv_pressure(context)
-        drafter = load_drafter(model, args.drafter, context=context) if args.drafter else None
+        drafter = getattr(model, "drafter", None)
+        if model.engine != "qwen4" and args.drafter:
+            drafter = load_drafter(model, args.drafter, context=context)
         stats = {}
         output = list(stream_tokens(model, inputs, max_tokens=args.max_tokens, eos_ids=eos_ids(model, tokenizer),
-                                    drafter=drafter, draft_block_size=2 if args.draft_block_size is None else args.draft_block_size,
-                                    temperature=args.temperature,
+                                    drafter=drafter, draft_block_size=args.draft_block_size,
+                                    temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
                                     seed=args.seed, stats_out=stats, prefill_chunk=getattr(args, "prefill_chunk", None)))
         return {**stats, "prompt_tokens": inputs, "generated_tokens": output, "load_seconds": load_seconds,
                 "text": tokenizer.decode(output, skip_special_tokens=True)}
@@ -240,13 +274,14 @@ def add_benchmark_command(sub):
     bench.add_argument("--max-tokens", type=int, default=32)
     bench.add_argument("--reasoning-effort", default="none")
     bench.add_argument("--temperature", type=float, default=0.)
+    bench.add_argument("--top-p", type=float, default=1.0, help="Qwen4 nucleus sampling probability")
+    bench.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
     bench.add_argument("--seed", type=int)
-    bench.add_argument("--drafter")
+    add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
     bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")
     add_qwen4_args(bench)
-    bench.add_argument("--draft-block-size", type=int, help="draft block size (CUDA DSpark defaults to 2, MLX Qwen4 to 3)")
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)
     bench.set_defaults(func=benchmark)

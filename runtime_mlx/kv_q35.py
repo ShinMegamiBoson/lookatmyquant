@@ -1385,6 +1385,15 @@ class HadamardLloydMaxKVCache(_BaseCache):
 
     step = 256
 
+    @classmethod
+    def from_state(cls, state, meta_state=None):
+        """Restore either MLX-LM cache signature. This format stores its metadata in state."""
+        if meta_state:
+            raise ValueError("HadamardLloydMaxKVCache stores its metadata in the cache state")
+        cache = cls.__new__(cls)
+        cache.state = state
+        return cache
+
     def __init__(self, k_bits: int = 4, v_bits: int = 4, sink_tokens: int = 4):
         if k_bits not in VALID_KV_BITS or v_bits not in VALID_KV_BITS:
             raise ValueError(f"Unsupported KV bits: k_bits={k_bits}, v_bits={v_bits}")

@@ -251,7 +251,9 @@ def attend(q, iq, compressed, buffers, pos, budget, gs, mode_id, host, *, end, d
                          ring_cap=rk.shape[2], ring_min_pos=ring_min_pos)
     length = q.shape[2]
     if dynamic:
-        dense_len = 0 if sparse else length
+        # A verify block can cross the budget. Its graph is keyed by the number
+        # of dense rows so both sides use the same kernels as eager decoding.
+        dense_len = max(0, budget - (end - length)) if sparse else length
         dense_end = min(k.shape[2], budget)
     else:
         dense_len = max(0, min(length, budget - (end - length)))

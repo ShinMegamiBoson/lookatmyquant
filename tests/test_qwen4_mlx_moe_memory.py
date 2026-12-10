@@ -2,14 +2,18 @@
 
 import gc
 import json
+from unittest import SkipTest
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-mx = pytest.importorskip("mlx.core")
+try:
+    import mlx.core as mx
+except ImportError as exc:
+    raise SkipTest("requires MLX") from exc
 if not mx.metal.is_available():
-    pytest.skip("requires Metal", allow_module_level=True)
+    raise SkipTest("requires Metal")
 
 from safetensors.numpy import save_file as save_numpy
 from safetensors.torch import load_file, save_file

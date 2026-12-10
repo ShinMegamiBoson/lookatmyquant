@@ -17,7 +17,9 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from functools import partial
 
-from runtime_cuda.cli import add_benchmark_command, add_qwen4_args, qwen4_load_kwargs
+from runtime_cuda.cli import (
+    add_benchmark_command, add_drafter_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs, validate_draft_args,
+)
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .runtime import Chunk, Runtime, encode_messages, encode_prompt, inspect_model
@@ -28,13 +30,8 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
     parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for CUDA sampling on supported engines")
-    parser.add_argument("--draft-block-size", type=int, help="CUDA DSpark draft block size (default 2)")
-    parser.add_argument(
-        "--drafter",
-        default=None,
-        help="optional DSpark or DSpine drafter directory or Hugging Face repo ID",
-    )
+    parser.add_argument("--seed", type=int, help="random seed for Qwen4 or CUDA sampling")
+    add_drafter_args(parser)
     parser.add_argument(
         "--mode",
         choices=("linear", "chat-fork", "copy-wide", "autodyn16", "autospec", "dense"),
@@ -59,6 +56,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         default=1.0,
         help="nucleus sampling probability when --temp > 0",
     )
+    parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
     parser.add_argument(
         "--prefill-chunk", type=int,
         help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
@@ -142,6 +140,11 @@ def _format_stats(last) -> str:
         parts.append(f"tok/check={last.tokens_per_check:.2f}")
     if last.stats and last.stats.get("serial_steps"):
         parts.append(f"serial={last.stats['serial_steps']}")
+    if last.stats and last.stats.get("vision_stats"):
+        vision = last.stats["vision_stats"]
+        parts.append(f"vision={vision['resolved_mode']} {vision.get('variant', 'bf16')} "
+                     f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
+                     f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
     if last.finish_reason:
         parts.append(f"stop={last.finish_reason}")
     return " | ".join(parts)
@@ -172,17 +175,23 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         thinking=args.thinking,
         temp=args.temp,
         top_p=args.top_p,
+        top_k=args.top_k, seed=args.seed,
         mode=args.mode or "linear",
         block_size=8 if args.block_size is None else args.block_size,
+        draft_steps=args.draft_block_size,
         adaptive=not args.no_adaptive,
         prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
+        **({"images": args.image} if args.image else {}),
     )) as chunks:
         return _write_generation(args, chunks)
 
 
 def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
     with _cuda_session(args) as (tokenizer, stream):
+        if args.image:
+            from .vision_common import image_prompt
+            prompt = image_prompt(prompt, len(args.image))
         if args.raw:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
         else:
@@ -209,28 +218,29 @@ def _cuda_session(args: argparse.Namespace):
     with open_model(args.model, **open_kw) as (model, tokenizer):
         engine = getattr(model, "engine", None)
         if engine == "qwen4":
-            if args.seed is not None:
-                raise ValueError("--seed is unsupported by Qwen4 CUDA sampling")
-            if args.draft_block_size is not None:
-                raise ValueError("--draft-block-size is a DSpark option and unavailable for Qwen4 CUDA")
             if args.engine not in (None, "auto") or args.codec != "full":
                 raise ValueError("Qwen4 CUDA requires --engine auto and --codec full")
-            if args.drafter and args.temp:
-                raise ValueError("Qwen4 speculative drafting requires --temp 0")
         elif engine and qwen4_load_kwargs(args):
             raise ValueError("--router-mode, --ple-ram-mb and --ple-table/--full-table require a Qwen4 model")
-        drafter = None
+        drafter = getattr(model, "drafter", None)
         stop_ids = eos_ids(model, tokenizer)
 
         def stream(ids):
             nonlocal drafter
+            visual = {}
+            if getattr(args, "image", None):
+                if engine != "qwen4":
+                    raise ValueError("--image requires a Qwen4 packed text model")
+                prepared = model.vision.prepare(ids, args.image, max_length=model.context_limit - args.max_tokens + 1)
+                ids = prepared.ids
+                visual["prepared_vision"] = prepared
             context = len(ids) + args.max_tokens - 1
             if not ids or context > model.context_limit:
                 raise ValueError("prompt is empty or prompt and generation exceed the model context")
             if engine == "native":
                 model.warn_native_kv_pressure(context)
             # Native DSpark allocates its KV cache for a particular context.
-            if args.drafter and (drafter is None or getattr(drafter, "context", context) < context):
+            if engine != "qwen4" and args.drafter and (drafter is None or getattr(drafter, "context", context) < context):
                 drafter = None
                 drafter = load_drafter(model, args.drafter, context=context)
             decoder = DecodeStream(skip_special_tokens=True)
@@ -238,8 +248,9 @@ def _cuda_session(args: argparse.Namespace):
             count, finish = 0, "length"
             with closing(stream_tokens(
                 model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
-                drafter=drafter, draft_block_size=args.draft_block_size or 2, temperature=args.temp,
-                seed=args.seed, stats_out=stats, prefill_chunk=args.prefill_chunk,
+                drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temp,
+                seed=args.seed, top_p=args.top_p, top_k=args.top_k, stats_out=stats, prefill_chunk=args.prefill_chunk,
+                **visual,
             )) as tokens:
                 for tid in tokens:
                     if tid in stop_ids:
@@ -283,6 +294,7 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
             "generation_tps": round(result.generation_tps, 2),
             "finish_reason": result.finish_reason,
             "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
+            **({"vision_stats": result.stats["vision_stats"]} if result.stats and "vision_stats" in result.stats else {}),
         }, ensure_ascii=False))
     else:
         print(flush=True)
@@ -298,7 +310,9 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     rt = _load_from_args(args)
     stream_chat = partial(
         rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
+        top_k=args.top_k, seed=args.seed,
         mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
+        draft_steps=args.draft_block_size,
         adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
     )
@@ -396,6 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
+    add_vision_args(p_gen)
+    p_gen.add_argument("--image", action="append", metavar="SOURCE",
+                       help="image path, URL, or base64 image data URI (repeat for multiple images)")
     p_gen.add_argument(
         "-p",
         "--prompt",
@@ -459,8 +476,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    try:
+        validate_draft_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not 0 <= args.top_p <= 1 or args.top_k < 0:
+        parser.error("--top-p must be in [0, 1] and --top-k must be nonnegative")
+    if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
+        parser.error("--seed must be a 64-bit integer")
     if args.device == "mlx":
-        for name in ("engine", "revision", "seed", "draft_block_size"):
+        for name in ("engine", "revision"):
             if getattr(args, name) is not None:
                 parser.error(f"--{name.replace('_', '-')} requires a CUDA device")
         return
@@ -474,16 +499,10 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
             parser.error(f"--{name.replace('_', '-')} is available only with MLX")
     if args.max_thinking_tokens is not None:
         parser.error("--max-thinking-tokens is available only with MLX")
-    if args.top_p != 1:
-        parser.error("CUDA sampling supports --temp and --seed. Leave --top-p at 1")
     if not 0 <= args.temp <= 2:
         parser.error("--temp must be in [0, 2] for CUDA")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive for CUDA")
-    if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
-        parser.error("--seed must be a 64-bit integer")
-    if args.draft_block_size is not None and (not args.drafter or args.draft_block_size < 2):
-        parser.error("--draft-block-size requires --drafter and a size of at least two")
 
 
 def main(argv: list[str] | None = None) -> int:

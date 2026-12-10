@@ -63,6 +63,18 @@ At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With 
 
 `lamq serve MODEL --device cuda --context 131072 --global-kv auto --prompt-cache 2` sets a 131,072-token request limit and keeps two prompt-prefix snapshots for repeated local requests. The MLX runtime supports the same chunk and prompt-cache flags with `bf16`, `q8_0`, or `q4_0` storage.
 
+### Qwen4-35B-A3B native speculative decoding (`--mtp`) and vision (`--image`)
+
+Whole Qwen4 models automatically load their manifest-declared native multi-token prediction (`MTP`) head (`373.6 MB` packed `rtr3`, sharing the target model's embedding and output head) with CUDA-graphed `T=1` draft steps and `T <= 6` verification + rollback. Pass `--no-mtp` (Python: `drafter=False`) to run the target alone, or `--mtp` on 3.5 GB / 5.3 GB mobile splits to opt in. Speculative decoding runs exact lossless rejection sampling for both greedy (`--temp 0`) and sampled decoding (`--temp 1.0 --top-p 0.95 --top-k 20` with optional `--seed`).
+
+Pass `--image <path-or-url>` on `lamq generate` or send OpenAI/Anthropic `image_url` / `image` content blocks to `lamq serve` to run Qwen4's 27-layer vision tower with interleaved 3D multimodal rotary positions (`mRoPE`). Select a precision tier with `--vision 2.5bpw|4.0bpw|5.5bpw|bf16|<path-or-repo>` (default `auto` reads the model's `manifest.json` `"vision_variant"` and downloads only that tier) and choose memory behavior with `--vision-mode`:
+
+- `auto` (default): picks `offload` when the GPU has sufficient headroom and `stream` when VRAM is tight or on mobile splits.
+- `offload`: loads the vision tower onto the GPU for encoding, then frees it (`0 MB` resident VRAM during text decode).
+- `stream`: decodes and executes one vision block at a time (`~65 MB` peak transient VRAM on 16-bit BF16, `0 MB` resident).
+- `resident`: keeps the compact packed vision weights (`139.6–307.0 MB` compressed or `893.1 MB` BF16) on device for low-latency repeated image encodes.
+- `cpu`: runs the vision encoder on CPU (`< 1 MB` GPU VRAM).
+
 ## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
 
 Turbo4 starts with a 4,096-token cache and grows it on demand up to the model's native 262,144-token context (12.5 GiB allocated at full capacity, 14.0 GiB peak during growth on H100).

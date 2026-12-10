@@ -102,8 +102,8 @@ def test_mlx_benchmark_reports_generated_stop_token(split_pack, tmp_path, capsys
     (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--check-telemetry"]),
     (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--engine", "triton"]),
     (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--revision", "main"]),
-    (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--seed", "1"]),
-    (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--draft-block-size", "3"]),
+    (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--seed", str(1 << 64)]),
+    (["benchmark", "model", "--device", "mlx", "--tokens", "42"], ["--draft-block-size", "0"]),
 ])
 def test_rejects_unsupported_options(command, flags, capsys):
     with pytest.raises(SystemExit) as exc:

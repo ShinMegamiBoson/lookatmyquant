@@ -8,6 +8,7 @@ import json
 import math
 import mmap
 import os
+import sys
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -16,11 +17,55 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
+from runtime_mlx.vision_common import MROPE_SECTION
 
-from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, rtr_period_offsets, rtr_wpr
+from ..downloads import download_unavailable, resolve_with_hub_cache
+from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, normalized_hadamard, rtr_bit_offsets, rtr_wpr
 
 
 QWEN4_FULL_TABLE_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16"
+QWEN4_MTP_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp"
+
+
+def qwen4_drafter_source(spec, target):
+    """Only whole models with a declared companion opt in implicitly."""
+    if spec is False or spec == "none":
+        return None
+    if spec is None and (target.is_split or "mtp_repo" not in target.manifest):
+        return None
+    if spec is None or spec in ("auto", "mtp"):
+        source = target.manifest.get("mtp_repo") or QWEN4_MTP_REPO
+        local = target.packed_dir / source
+        return local if local.is_dir() else source
+    return spec
+
+
+def qwen4_drafter_format(directory):
+    directory = Path(directory)
+    bundle = json.loads((directory / "manifest.json").read_text())
+    fmt = bundle.get("format")
+    if fmt == "qwen4-mtp-1":
+        # The Hub can return a metadata-only snapshot offline. Check its
+        # inventory before either backend starts allocating the layer.
+        for name in bundle.get("files", ()):
+            if not (directory / name).is_file():
+                raise FileNotFoundError(directory / name)
+    return fmt
+
+
+def load_qwen4_companion(target, source, resolve, load, *, optional=False, revision=None):
+    if source is None:
+        return None, None
+    try:
+        path = resolve_with_hub_cache(source, resolve, revision=revision)
+        directory = path.parent if path.is_file() else path
+        return load(directory, target), directory
+    except Exception as error:
+        if not optional or not download_unavailable(error):
+            raise
+        print(f"Native MTP companion {source} is unavailable. Continuing with the Qwen4 target alone. ({error})",
+              file=sys.stderr)
+        return None, None
 
 
 class PLETableResolutionError(RuntimeError):
@@ -124,6 +169,8 @@ class Qwen4Config:
     eos_token_id: int = 248044
     max_position_embeddings: int = 1048576
     layer_types: tuple[str, ...] = ()
+    mrope_section: tuple[int, ...] = MROPE_SECTION
+    mtp_rope_theta: float | None = None
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> Qwen4Config:
@@ -172,7 +219,20 @@ class Qwen4Config:
             eos_token_id=int(eos),
             max_position_embeddings=int(tc.get("max_position_embeddings", 1048576)),
             layer_types=lt,
+            mrope_section=tuple(rp.get("mrope_section", MROPE_SECTION)),
+            mtp_rope_theta=tc.get("mtp", {}).get("rope_theta"),
         )
+
+def read_qwen4_mtp_meta(directory: str | Path, config: Qwen4Config) -> dict:
+    """Read the packed layer geometry. The packer keeps the text config in the target."""
+    meta = json.loads((Path(directory) / "layer_00_meta.json").read_text())
+    experts = meta["experts"]
+    actual = experts["hidden_size"], experts["intermediate_size"], experts["num_experts"]
+    expected = config.hidden_size, config.moe_intermediate_size, config.num_experts
+    if actual != expected:
+        raise ValueError(f"Packed MTP expert geometry {actual} disagrees with the target {expected}")
+    return meta
+
 
 E2M1_NP = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -187,18 +247,9 @@ FMT_TO_ID = {
 ID_TO_FMT = {v: k for k, v in FMT_TO_ID.items()}
 PLE_BLOCK_ROWS = 4096
 
-_H16_NP: np.ndarray | None = None
-
-
 def h16_matrix_np() -> np.ndarray:
     """Normalized 16x16 Sylvester Hadamard matrix (float32)."""
-    global _H16_NP
-    if _H16_NP is None:
-        H = np.ones((1, 1), dtype=np.float32)
-        while H.shape[0] < 16:
-            H = np.block([[H, H], [H, -H]])
-        _H16_NP = H * (1.0 / 4.0)
-    return _H16_NP
+    return normalized_hadamard(16)
 
 
 def unpack_signs_np(packed: np.ndarray, n: int | None = None) -> np.ndarray:
@@ -327,8 +378,7 @@ def decode_trellis_np(
     if u.shape[-1] != wpr:
         raise ValueError(f"Trellis row of {n} columns needs {wpr} words, got {u.shape[-1]}")
     u = np.concatenate([u, np.zeros((*u.shape[:-1], 1), dtype=np.uint64)], axis=-1)
-    base = np.arange(n // len(steps) - 1, -1, -1, dtype=np.int64) * sum(steps)
-    bp = base if len(steps) == 1 else (base[:, None] + rtr_period_offsets(steps)).reshape(n)
+    bp = rtr_bit_offsets(n, steps)
     wi, off = bp >> 5, bp & 31
     pair = u[..., wi] | (u[..., wi + 1] << np.uint64(32))
     states = ((pair >> off.astype(np.uint64)) & np.uint64(4095)).astype(np.int64)

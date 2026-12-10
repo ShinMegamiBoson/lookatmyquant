@@ -36,6 +36,25 @@ def rtr_period_offsets(steps: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(sum(steps[i + 1:]) for i in range(len(steps)))
 
 
+def rtr_bit_offsets(n: int, steps: tuple[int, ...]) -> np.ndarray:
+    """Bit position of each 12-bit state in a last-column-first trellis row."""
+    periods = np.arange(n // len(steps) - 1, -1, -1, dtype=np.int32) * sum(steps)
+    if len(steps) == 1:
+        return periods
+    return (periods[:, None] + np.array(rtr_period_offsets(steps), dtype=np.int32)).reshape(n)
+
+
+@lru_cache(maxsize=8)
+def normalized_hadamard(size: int) -> np.ndarray:
+    """Normalized Sylvester matrix for an inverse block rotation."""
+    if size < 1 or size & (size - 1):
+        raise ValueError("Hadamard block size must be a positive power of two")
+    matrix = np.ones((1, 1), dtype=np.float32)
+    while len(matrix) < size:
+        matrix = np.block([[matrix, matrix], [matrix, -matrix]])
+    return matrix / np.float32(np.sqrt(size))
+
+
 # Inkling's on-disk IDs. Qwen4 packs have a separate numbering in qwen4/codec.py.
 ID_TO_FMT = {0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4"}
 NVFP4_FID = 7  # experts only; not a trellis format, so not in ID_TO_FMT / FMT_PARAMS

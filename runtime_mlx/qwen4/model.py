@@ -16,9 +16,9 @@ import math
 import time
 import weakref
 from functools import lru_cache
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 from uuid import uuid4
 
 import mlx.core as mx
@@ -49,6 +49,7 @@ from runtime_cuda.qwen4.codec import (
 from runtime_cuda.qwen4.embedding import StreamingEmbedding
 
 from .. import lamq as L
+from ..vision_common import IMAGE_TOKEN_ID
 from ..prompt_cache_disk import CudaPromptCache
 from ..inkling.fast_kernels import (
     DenseStage,
@@ -64,6 +65,10 @@ from ..inkling.fast_kernels import (
     build_fast_luts,
 )
 from ..inkling.kernels import trellis_dense_matmul
+from ..inkling.model import logits_to_probs
+
+if TYPE_CHECKING:
+    from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
 
 _FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
 _FAST_MOE_FMTS = {*PERIODIC_RTR_KSEQ, "nvfp4r"}
@@ -377,6 +382,12 @@ def _dense_linear(x: mx.array, w: mx.array) -> mx.array:
     if n < 16:
         rows = mx.pad(rows, [(0, 16 - n), (0, 0)])
     return (rows @ w.T)[:n].reshape(*x.shape[:-1], w.shape[0])
+
+
+def _steering_linear(x: mx.array, weight: mx.array) -> mx.array:
+    if weight.dtype == x.dtype:
+        return x @ weight.T
+    return (x.astype(weight.dtype) @ weight.T).astype(x.dtype)
 
 
 def _packed_matvec_mx(
@@ -784,16 +795,19 @@ class PackedQwen4MoEMLX:
         fast_luts: dict[str, mx.array],
         cfg: Qwen4Config,
         cold_store: ColdExpertBlobStore | None = None,
+        *,
+        prefix: str | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.luts = luts
         self.cold_store = cold_store
         self.is_split = bool(layer_meta.get("is_split", False))
-        pref = f"model.language_model.layers.{layer_idx}"
+        pref = prefix or f"model.language_model.layers.{layer_idx}"
 
         self.router_w = steering[f"{pref}.mlp.gate.weight"].astype(mx.float32)
-        self.shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"].astype(mx.bfloat16)
+        shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"]
+        self.shared_gate_w = shared_gate_w if pref.startswith("mtp.") else shared_gate_w.astype(mx.bfloat16)
 
         def _mk(sub: str) -> PackedQwen4LinearMLX:
             info = layer_meta["linears"][sub]
@@ -1023,7 +1037,7 @@ class PackedQwen4MoEMLX:
 
         sh_g, sh_u = self.shared_gu_fused(x)
         sh = self.shared_down(nn.silu(sh_g) * sh_u)
-        sh = mx.sigmoid(x @ self.shared_gate_w.T) * sh
+        sh = mx.sigmoid(_steering_linear(x, self.shared_gate_w)) * sh
 
         logits = x.astype(mx.float32) @ self.router_w.T
         probs = mx.softmax(logits, axis=-1)
@@ -1087,19 +1101,23 @@ class Qwen4GatedResidualMLX:
         self.inv_hc = 1.0 / float(cfg.hc_count)
         self.hidden_size = cfg.hidden_size
         self.eps = cfg.rms_norm_eps
-        self.hc_norm = steering[f"{prefix}.hc_norm.weight"].astype(mx.bfloat16)
+        native = prefix.startswith("mtp.")
+        def weight(role):
+            w = steering[f"{prefix}.{role}.weight"]
+            return w if native else w.astype(mx.bfloat16)
+        self.hc_norm = weight("hc_norm")
         self.use_combine = use_combine
-        self.block_inject = steering[f"{prefix}.block_inject_weight.weight"].astype(mx.bfloat16) if use_combine else None
+        self.block_inject = weight("block_inject_weight") if use_combine else None
         self._fast_q8 = False
         self._down_m = 0
         self._dn_q8: tuple[mx.array, mx.array, mx.array] | None = None
         self._up_q8: tuple[mx.array, mx.array, mx.array] | None = None
 
         if layer_idx is None:
-            self._down_w = steering[f"{prefix}.input_mix_weight_down.weight"].astype(mx.bfloat16)
-            self._up_w = steering[f"{prefix}.input_mix_weight_up.weight"].astype(mx.bfloat16)
-            self.down = lambda x: x @ self._down_w.T
-            self.up = lambda x: x @ self._up_w.T
+            self._down_w = weight("input_mix_weight_down")
+            self._up_w = weight("input_mix_weight_up")
+            self.down = lambda x: _steering_linear(x, self._down_w)
+            self.up = lambda x: _steering_linear(x, self._up_w)
         else:
             sub_base = prefix.split(f"layers.{layer_idx}.")[-1]
             def _mk(s: str):
@@ -1116,7 +1134,7 @@ class Qwen4GatedResidualMLX:
             up = _mk("input_mix_weight_up")
             # Repack real-size (>=256) lm6/lm8 HC down+inject & up into native Metal 4 bf16 8-bit (zero RHT overhead, +0.06% RAM)
             if (
-                dn.fmt in ("lm6", "lm8") and up.fmt in ("lm6", "lm8")
+                not native and dn.fmt in ("lm6", "lm8") and up.fmt in ("lm6", "lm8")
                 and dn.m >= 256 and dn.n >= 256 and (dn.n % 64) == 0
                 and up.m >= 256 and up.n >= 256 and (up.n % 64) == 0
                 and dn.lora_A is None and up.lora_A is None
@@ -1148,7 +1166,7 @@ class Qwen4GatedResidualMLX:
         mixed = _hc_mix_c(self.up(mix_w), h_norm, self.hc_count, self.hidden_size)
         if not self.use_combine:
             return mixed
-        inj = _hc_inj_c(h_norm @ self.block_inject.T, self.inv_hc)
+        inj = _hc_inj_c(_steering_linear(h_norm, self.block_inject), self.inv_hc)
         return mixed, hyper_input, inj
 
 
@@ -1194,10 +1212,13 @@ class Qwen4CacheMLX:
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[self.kv_mode]
         self.raw_ring = max(8, 2 * cfg.indexer_compress_ratio)
-        self.seen_tokens = 0
         gs = cfg.indexer_compress_ratio
         self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
+        self.clear()
 
+    def clear(self) -> None:
+        self.seen_tokens = 0
+        self.rope_delta = 0
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
         self.k_cache: dict[int, mx.array] = {}
@@ -1211,7 +1232,7 @@ class Qwen4CacheMLX:
         self.ple_ctx: dict[int, np.ndarray | None] = {}
         self.ple_conv: dict[int, mx.array | None] = {}
 
-        # Zero-replay per-step history lists for T=2..4 speculative verify
+        # Per-step state for speculative verification.
         self.gdn_conv_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.ple_conv_hist: dict[int, list[mx.array]] = {}
@@ -1232,7 +1253,7 @@ class Qwen4CacheMLX:
         prev_ple_ctx: dict[int, np.ndarray] | None = None,
         kept_ids: list[int] | None = None,
     ) -> None:
-        """Zero-replay O(1) rollback after speculative verify of T<=4 tokens."""
+        """Restore recurrent states and the raw indexer ring at the accepted boundary."""
         idx = n_keep - 1
         for li, hl in self.gdn_conv_hist.items():
             self.gdn_conv[li] = hl[idx]
@@ -1282,6 +1303,9 @@ class Qwen4CacheMLX:
             stored.append(group)
         return stored
 
+    def write_raw_ring(self, li, ring, raw, start):
+        self.qsa_k_raw[li] = _write_ring(ring, raw, start)
+
     def materialize(self, *outputs) -> None:
         mx.eval(*outputs, self.gdn_rec, self.gdn_conv, self.ple_conv, self.qsa_k_raw,
                 self.qsa_k_cmp, *(getattr(self, name) for name in self._kv_names))
@@ -1289,6 +1313,7 @@ class Qwen4CacheMLX:
     def clone_state(self) -> dict[str, Any]:
         return {
             "seen": self.seen_tokens,
+            "rope_delta": self.rope_delta,
             "qsa_k_raw": {li: mx.array(r) for li, r in self.qsa_k_raw.items()},
             "gdn_conv": dict(self.gdn_conv),
             "gdn_rec": dict(self.gdn_rec),
@@ -1298,6 +1323,7 @@ class Qwen4CacheMLX:
 
     def restore_state(self, snap: dict[str, Any]) -> None:
         self.seen_tokens = snap["seen"]
+        self.rope_delta = snap.get("rope_delta", 0)
         self.qsa_k_raw = {li: mx.array(r) for li, r in snap["qsa_k_raw"].items()}
         self.gdn_conv = dict(snap["gdn_conv"])
         self.gdn_rec = dict(snap["gdn_rec"])
@@ -1423,11 +1449,13 @@ class Qwen4DecoderLayerMLX:
         cfg: Qwen4Config,
         ple_reader: PLETableReader | None = None,
         cold_store: ColdExpertBlobStore | None = None,
+        *,
+        prefix: str | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.layer_type = cfg.layer_types[layer_idx]
-        pref = f"model.language_model.layers.{layer_idx}"
+        pref = prefix or f"model.language_model.layers.{layer_idx}"
 
         def _mk(sub: str) -> PackedQwen4LinearMLX:
             info = layer_meta["linears"][sub]
@@ -1441,7 +1469,8 @@ class Qwen4DecoderLayerMLX:
 
         self.attn_hc = Qwen4GatedResidualMLX(f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True)
         self.mlp_hc = Qwen4GatedResidualMLX(f"{pref}.mlp_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True)
-        self.mlp = PackedQwen4MoEMLX(layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, cold_store=cold_store)
+        self.mlp = PackedQwen4MoEMLX(layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg,
+                                    cold_store=cold_store, prefix=pref)
 
         self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
         if self.has_ple:
@@ -1476,15 +1505,25 @@ class Qwen4DecoderLayerMLX:
             self.val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
         else:
             self.q_proj = _mk("self_attn.q_proj")
-            self.k_proj = _mk("self_attn.k_proj")
-            self.v_proj = _mk("self_attn.v_proj")
-            self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
+            native = pref.startswith("mtp.")
+            def attn_weight(role):
+                w = steering[f"{pref}.self_attn.{role}.weight"]
+                return w if native else w.astype(mx.bfloat16)
+            if native:
+                # The native packer leaves both matrices in steering at source precision.
+                k_weight, v_weight = attn_weight("k_proj"), attn_weight("v_proj")
+                q_proj = self.q_proj
+                self.qkv_fused = lambda x: (q_proj(x), _steering_linear(x, k_weight), _steering_linear(x, v_weight))
+            else:
+                self.k_proj = _mk("self_attn.k_proj")
+                self.v_proj = _mk("self_attn.v_proj")
+                self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
             self.o_proj = _mk("self_attn.o_proj")
-            self.q_norm = steering[f"{pref}.self_attn.q_norm.weight"].astype(mx.bfloat16)
-            self.k_norm = steering[f"{pref}.self_attn.k_norm.weight"].astype(mx.bfloat16)
-            self.idx_qk_w = steering[f"{pref}.self_attn.indexer.index_qk_proj.weight"].astype(mx.bfloat16)
-            self.idx_q_norm = steering[f"{pref}.self_attn.indexer.q_layernorm.weight"].astype(mx.bfloat16)
-            self.idx_k_norm = steering[f"{pref}.self_attn.indexer.k_layernorm.weight"].astype(mx.bfloat16)
+            self.q_norm = attn_weight("q_norm")
+            self.k_norm = attn_weight("k_norm")
+            self.idx_qk_w = attn_weight("indexer.index_qk_proj")
+            self.idx_q_norm = attn_weight("indexer.q_layernorm")
+            self.idx_k_norm = attn_weight("indexer.k_layernorm")
 
     @staticmethod
     def _depthwise_causal_conv1d(x_btc: mx.array, w_kc: mx.array, state: mx.array | None, dilation: int) -> tuple[mx.array, mx.array]:
@@ -1552,10 +1591,10 @@ class Qwen4DecoderLayerMLX:
         DK = self.cfg.linear_key_head_dim
         DV = self.cfg.linear_value_head_dim
 
-        # 3-kernel fused Metal GatedDeltaNet for B=1, T=1..4 decode/verify (zero intermediate state writes!)
+        # Keep verification through five proposals on the same recurrence as one-token decode.
         if (
             B == 1
-            and 1 <= T <= 4
+            and 1 <= T <= 6
             and mx.default_device() == mx.gpu
             and cache is not None
             and self.cfg.linear_conv_kernel_dim == 4
@@ -1696,6 +1735,7 @@ class Qwen4DecoderLayerMLX:
         cache: Qwen4CacheMLX | None,
         start_pos: int,
         record_hist: bool = False,
+        custom_rope: bool = False,
     ) -> mx.array:
         B, T, _ = x.shape
         q_raw, k_raw, v_raw = self.qkv_fused(x)
@@ -1709,7 +1749,7 @@ class Qwen4DecoderLayerMLX:
 
         gs = self.cfg.indexer_compress_ratio
         end_pos = start_pos + T
-        iqk = x @ self.idx_qk_w.T
+        iqk = _steering_linear(x, self.idx_qk_w)
         iq_dim = self.cfg.indexer_n_heads * self.cfg.indexer_head_dim
         iq = qwen4_rms_norm_mx(iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim), self.idx_q_norm, self.cfg.rms_norm_eps)
         iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
@@ -1717,31 +1757,57 @@ class Qwen4DecoderLayerMLX:
 
         li = self.layer_idx
         g_lo, g_hi = start_pos // gs, end_pos // gs
-        ik_ext = ik
+        key_dim = ik.shape[-1]
+        rope_dim = cos.shape[-1]
+        ring = cache.qsa_k_raw.get(li) if cache is not None else None
+        # A partial group may start in an image and finish in a later text chunk.
+        # Keep its original rotation with the raw keys, including through verify rollback.
+        with_rope = custom_rope or (ring is not None and ring.shape[-1] != key_dim)
+        raw = ik
+        if with_rope:
+            shape = (B, T, rope_dim)
+            raw = mx.concatenate([ik, mx.broadcast_to(cos, shape), mx.broadcast_to(sin, shape)], axis=-1)
+        ik_ext = raw
         if cache is not None:
             k_parts, v_parts = cache.append_kv(li, start_pos, k_new, v_new)
-            if li not in cache.qsa_k_raw:
-                cache.qsa_k_raw[li] = mx.zeros((B, cache.raw_ring, ik.shape[-1]), dtype=ik.dtype)
-                cache.qsa_k_cmp[li] = mx.zeros((B, cache.cap // gs, ik.shape[-1]), dtype=ik.dtype)
-            ring = cache.qsa_k_raw[li]
+            if ring is None:
+                ring = mx.zeros((B, cache.raw_ring, raw.shape[-1]), dtype=raw.dtype)
+                cache.qsa_k_cmp[li] = mx.zeros((B, cache.cap // gs, key_dim), dtype=ik.dtype)
+            elif with_rope and ring.shape[-1] == key_dim:
+                # The caller appended an image to a previously text-only cache.
+                extra = mx.zeros((B, cache.raw_ring, 2 * rope_dim), dtype=raw.dtype)
+                prior = start_pos % gs
+                if prior:
+                    first = start_pos - prior
+                    p = first + cache.rope_delta
+                    rotations = mx.concatenate([cos_table[p:p + prior], sin_table[p:p + prior]], axis=-1)
+                    extra = _write_ring(extra, rotations[None], first)
+                ring = mx.concatenate([ring, extra], axis=-1)
             if start_pos % gs:
                 prev = mx.arange(g_lo * gs, start_pos) % cache.raw_ring
-                ik_ext = mx.concatenate([mx.take(ring, prev, axis=1), ik], axis=1)
+                ik_ext = mx.concatenate([mx.take(ring, prev, axis=1), raw], axis=1)
             if record_hist:
-                cache.qsa_raw_hist[li] = (ring, ik)
-            cache.qsa_k_raw[li] = _write_ring(ring, ik, start_pos)
+                cache.qsa_raw_hist[li] = (ring, raw)
+            cache.write_raw_ring(li, ring, raw, start_pos)
         else:
             k_parts, v_parts = (k_new,), (v_new,)
 
         groups = None
         if g_hi > g_lo:
             n = g_hi - g_lo
-            gk = ik_ext[:, :n * gs].reshape(B, n, gs, ik.shape[-1])
+            grouped = ik_ext[:, :n * gs].reshape(B, n, gs, raw.shape[-1])
+            if with_rope:
+                gk = grouped[..., :key_dim]
+                group_cos = grouped[:, :, 0, key_dim:key_dim + rope_dim]
+                group_sin = grouped[:, :, 0, key_dim + rope_dim:]
+            else:
+                gk = grouped
+                starts = mx.arange(g_lo * gs, g_hi * gs, gs)
+                group_cos, group_sin = cos_table[starts][None], sin_table[starts][None]
             pooled = mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype)
             pooled = qwen4_rms_norm_mx(pooled, self.idx_k_norm, self.cfg.rms_norm_eps)
-            starts = mx.arange(g_lo * gs, g_hi * gs, gs)
             groups = _apply_partial_rope_mx(pooled[:, :, None], None,
-                                             cos_table[starts][None], sin_table[starts][None], axis=2).squeeze(2)
+                                             group_cos, group_sin, axis=2).squeeze(2)
             if cache is not None:
                 cache.qsa_k_cmp[li][:, g_lo:g_hi] = groups
         if cache is not None:
@@ -1764,6 +1830,7 @@ class Qwen4DecoderLayerMLX:
         *,
         start_pos: int,
         record_hist: bool = False,
+        custom_rope: bool = False,
     ) -> mx.array:
         if self.has_ple:
             hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
@@ -1774,6 +1841,7 @@ class Qwen4DecoderLayerMLX:
         else:
             a_out = self._run_full_attn_common(
                 h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
+                custom_rope=custom_rope,
             )
         hidden_states = _hc_combine_c(hyper_in, a_out, inj)
 
@@ -1782,7 +1850,58 @@ class Qwen4DecoderLayerMLX:
         return _hc_combine_c(hyper_in, m_out, inj)
 
 
-class Qwen4MLXModel:
+class _Qwen4RotaryMLX:
+    def __init__(self, cfg, theta):
+        self.config = cfg
+        rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
+        axes = np.zeros(rot_dim // 2, dtype=np.intp)
+        for axis in (1, 2):
+            axes[axis:3 * self.config.mrope_section[axis]:3] = axis
+        self._mrope_axes = np.tile(axes, 2)
+        self.inv_freq = 1.0 / (theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
+        self._rope_len = 0
+        self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+        self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+
+    def _ensure_rope(self, needed: int) -> None:
+        if needed <= self._rope_len:
+            return
+        new_len = max(needed, self._rope_len * 2, 8192)
+        pos = mx.arange(0, new_len, dtype=mx.float32)
+        freqs = pos[:, None] * self.inv_freq[None, :]
+        emb = mx.concatenate([freqs, freqs], axis=-1)
+        self.cos_table = mx.cos(emb).astype(mx.bfloat16)
+        self.sin_table = mx.sin(emb).astype(mx.bfloat16)
+        mx.eval(self.cos_table, self.sin_table)
+        self._rope_len = new_len
+
+    @staticmethod
+    def _positions_3d(position_ids_3d, length):
+        positions = np.asarray(position_ids_3d)
+        if (positions.shape != (3, length) or not np.issubdtype(positions.dtype, np.integer)
+                or positions.min() < 0):
+            raise ValueError(f"position_ids_3d must contain nonnegative integers of shape (3, {length})")
+        return positions
+
+    def angles(self, start_pos, T, delta, position_ids_3d):
+        end_pos = start_pos + T
+        if position_ids_3d is None:
+            if start_pos + delta < 0:
+                raise ValueError("rope_delta produces a negative rotary position")
+            self._ensure_rope(end_pos + delta + self.config.indexer_compress_ratio + 16)
+            cos = mx.expand_dims(self.cos_table[start_pos + delta:end_pos + delta], axis=0)
+            sin = mx.expand_dims(self.sin_table[start_pos + delta:end_pos + delta], axis=0)
+        else:
+            positions = self._positions_3d(position_ids_3d, T)
+            self._ensure_rope(int(positions.max()) + 1)
+            # Select T/H/W independently for each rotary frequency, in both halves.
+            rows = mx.array(positions[self._mrope_axes].T, dtype=mx.int32)
+            columns = mx.arange(len(self._mrope_axes))
+            cos, sin = self.cos_table[rows, columns][None], self.sin_table[rows, columns][None]
+        return cos, sin
+
+
+class Qwen4MLXModel(_Qwen4RotaryMLX):
     """Complete Apple Silicon MLX `qwen4-packed-1` and `qwen4-packed-1-split` engine."""
 
     def __init__(
@@ -1798,7 +1917,8 @@ class Qwen4MLXModel:
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
-        self.config = Qwen4Config.from_dict(json.loads((self.packed_dir / "config.json").read_text()))
+        cfg = json.loads((self.packed_dir / "config.json").read_text())
+        self.config = Qwen4Config.from_dict(cfg)
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
         if not self.is_split and router_mode is not None:
             self.set_router_mode(router_mode)
@@ -1849,26 +1969,10 @@ class Qwen4MLXModel:
                 "model.language_model.hyper_connection_mixer", None, None, None, steering, self.luts, self.fast_luts, self.config, use_combine=False
             )
 
-            rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
-            self.inv_freq = 1.0 / (self.config.rope_theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
-            self._rope_len = 0
-            self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
-            self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+            super().__init__(self.config, self.config.rope_theta)
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
-
-    def _ensure_rope(self, needed: int) -> None:
-        if needed <= self._rope_len:
-            return
-        new_len = max(needed, self._rope_len * 2, 8192)
-        pos = mx.arange(0, new_len, dtype=mx.float32)
-        freqs = pos[:, None] * self.inv_freq[None, :]
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        self.cos_table = mx.cos(emb).astype(mx.bfloat16)
-        self.sin_table = mx.sin(emb).astype(mx.bfloat16)
-        mx.eval(self.cos_table, self.sin_table)
-        self._rope_len = new_len
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
@@ -1885,6 +1989,32 @@ class Qwen4MLXModel:
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
         return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode)
 
+    def _image_rows(self, ids, image_embeds, image_token_id):
+        mask = ids == image_token_id
+        count = int(mask.sum())
+        images = mx.array(image_embeds)
+        if images.shape != (count, self.config.hidden_size):
+            raise ValueError(f"Expected image_embeds shape {(count, self.config.hidden_size)}, got {images.shape}")
+        rows = np.full(ids.shape, -1, dtype=np.int32)
+        rows[mask] = np.arange(count, dtype=np.int32)
+        return images, rows
+
+    def _embed_image_rows(self, ids, images, rows):
+        x = self.embed.lookup_np(ids)
+        batch, token = np.nonzero(rows >= 0)
+        if len(token):
+            x[mx.array(batch), mx.array(token)] = images[mx.array(rows[batch, token])].astype(x.dtype)
+        return x
+
+    def _checked_inputs_embeds(self, ids, inputs_embeds, image_embeds):
+        if image_embeds is not None:
+            raise ValueError("Pass either inputs_embeds or image_embeds")
+        x = mx.array(inputs_embeds, dtype=mx.bfloat16)
+        expected = (*ids.shape, self.config.hidden_size)
+        if x.shape != expected:
+            raise ValueError(f"Expected inputs_embeds shape {expected}, got {x.shape}")
+        return x
+
     def __call__(
         self,
         input_ids: mx.array,
@@ -1893,7 +2023,13 @@ class Qwen4MLXModel:
         *,
         ids_np: np.ndarray | None = None,
         record_hist: bool = False,
+        return_wide_hidden: bool = False,
         logits_mode: str = "all",
+        inputs_embeds: mx.array | None = None,
+        image_embeds: mx.array | None = None,
+        image_token_id: int = IMAGE_TOKEN_ID,
+        position_ids_3d: np.ndarray | None = None,
+        rope_delta: int = 0,
     ):
         if logits_mode not in ("all", "last", "none"):
             raise ValueError("logits_mode must be 'all', 'last', or 'none'")
@@ -1902,27 +2038,48 @@ class Qwen4MLXModel:
             ids_np = np.array(input_ids, dtype=np.int64)
         start_pos = cache.seen_tokens if cache is not None else 0
         end_pos = start_pos + T
-        self._ensure_rope(end_pos + self.config.indexer_compress_ratio + 16)
+        delta = int(rope_delta)
+        if cache is not None and position_ids_3d is None and not delta:
+            delta = cache.rope_delta
+        cos, sin = self.angles(start_pos, T, delta, position_ids_3d)
+        if inputs_embeds is not None:
+            x = self._checked_inputs_embeds(ids_np, inputs_embeds, image_embeds)
+        elif image_embeds is not None:
+            images, rows = self._image_rows(ids_np, image_embeds, image_token_id)
+            x = self._embed_image_rows(ids_np, images, rows)
+        else:
+            x = self.embed.lookup_np(ids_np)
         if cache is not None:
             cache.ensure_capacity(end_pos, batch_size=B)
-
-        x = self.embed.lookup_np(ids_np)
-        cos = mx.expand_dims(self.cos_table[start_pos:end_pos], axis=0)
-        sin = mx.expand_dims(self.sin_table[start_pos:end_pos], axis=0)
         h = mx.tile(x, (1, 1, self.config.hc_count))
 
+        custom_rope = position_ids_3d is not None or delta != 0
         for layer in self.layers:
-            h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache, start_pos=start_pos, record_hist=record_hist)
-        h_final = self.final_mixer(h)
+            h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
+                                    start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope)
         if cache is not None:
             cache.seen_tokens += T
+            cache.rope_delta = delta
+        # Native MTP consumes the residual before the final mixer. For its prompt
+        # chunks only the last token requiring logits needs the target mixer.
+        if return_wide_hidden:
+            logits = None
+            if logits_mode != "none":
+                logits = self.lm_head(self.final_mixer(h[:, -1:] if logits_mode == "last" else h))
+            return logits, h
+        if logits_mode == "none" and not return_hidden:
+            return None
+        h_final = self.final_mixer(h)
         logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
         return (logits, h_final) if return_hidden else logits
 
     def prefill(
         self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int = 512,
-        drafter: Qwen4DrafterMLX | None = None, d_kv: Qwen4DrafterCacheMLX | None = None,
+        drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
+        d_kv: Qwen4DrafterCacheMLX | Qwen4NativeMTPCacheMLX | None = None,
         output_head: bool = True,
+        inputs_embeds: mx.array | None = None, image_embeds: mx.array | None = None,
+        image_token_id: int = IMAGE_TOKEN_ID, position_ids_3d: np.ndarray | None = None, rope_delta: int = 0,
     ):
         """Append a prompt or suffix, returning its last-token logits and hidden state."""
         ids = np.asarray(prompt_ids, dtype=np.int64)
@@ -1935,27 +2092,47 @@ class Qwen4MLXModel:
         if d_kv is not None and (d_kv.seen != max(0, cache.seen_tokens - 1)
                                  or (cache.seen_tokens and d_kv.last_hidden is None)):
             raise ValueError("Target and drafter prefill must resume at the same prefix")
+        if inputs_embeds is not None:
+            inputs_embeds = self._checked_inputs_embeds(ids, inputs_embeds, image_embeds)
+        if image_embeds is not None:
+            images, rows = self._image_rows(ids, image_embeds, image_token_id)
+        if position_ids_3d is not None:
+            position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
         step = chunk if chunk and chunk > 0 else 512
+        wide = drafter is not None and drafter.needs_wide_hidden
         logits = h_cur = None
         for i in range(0, ids.shape[1], step):
             part = ids[:, i:i + step]
+            embeddings = None
+            if image_embeds is not None:
+                embeddings = self._embed_image_rows(part, images, rows[:, i:i + step])
+            elif inputs_embeds is not None:
+                embeddings = inputs_embeds[:, i:i + step]
+            elif drafter is not None:
+                embeddings = self.embed.lookup_np(part)
+            positions = None if position_ids_3d is None else position_ids_3d[:, i:i + step]
             last = i + part.shape[1] == ids.shape[1]
             need_hidden = drafter is not None or (last and output_head)
             result = self(mx.array(part, dtype=mx.int32), cache, return_hidden=need_hidden, ids_np=part,
-                          logits_mode="last" if last and output_head else "none")
+                          logits_mode="last" if last and output_head else "none", inputs_embeds=embeddings,
+                          position_ids_3d=positions, rope_delta=rope_delta, return_wide_hidden=wide)
             if need_hidden:
                 logits, h = result
                 h_cur = mx.array(h[:, -1:])
                 if d_kv is not None:
-                    if d_kv.last_hidden is None:
-                        tokens, previous = part[:, 1:], h[:, :-1]
-                    else:
-                        tokens = part
-                        previous = mx.concatenate([d_kv.last_hidden, h[:, :-1]], axis=1)
-                    if tokens.shape[1]:
-                        drafter.step(self.embed.lookup_np(tokens), previous, kv_cache=d_kv)
+                    offset = int(d_kv.last_hidden is None)
+                    if wide:
+                        d_kv.rope_delta = cache.rope_delta
+                    if offset < part.shape[1]:
+                        previous = h[:, :-1] if offset else mx.concatenate([d_kv.last_hidden, h[:, :-1]], axis=1)
+                        tok_emb = embeddings[:, offset:]
+                        if wide:
+                            drafter.step(tok_emb, previous, kv_cache=d_kv, logits=False,
+                                         position_ids_3d=None if positions is None else positions[:, offset:])
+                        else:
+                            drafter.step(tok_emb, previous, kv_cache=d_kv)
                     d_kv.last_hidden = h_cur
-            pending = (d_kv.k, d_kv.v) if d_kv is not None else ()
+            pending = d_kv.pending_arrays() if d_kv is not None else ()
             cache.materialize(logits, h_cur, *pending)
         return logits, h_cur
 
@@ -1995,6 +2172,14 @@ class Qwen4DrafterCacheMLX:
                 "v": [mx.array(a[:, :, :self.seen]) for a in self.v]}
         mx.eval(snap)
         return snap
+
+    def pending_arrays(self):
+        return self.k, self.v
+
+    def truncate(self, pos: int) -> None:
+        if not 0 <= pos <= self.seen:
+            raise ValueError(f"Cannot truncate drafter cache from {self.seen} to {pos}")
+        self.seen = pos
 
     def restore_from_snapshot(self, snap: dict[str, Any]) -> None:
         self.seen = snap["seen"]
@@ -2065,6 +2250,9 @@ def _drafter_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> m
 
 class Qwen4DrafterMLX:
     """51.9 MB 4-bit `nvfp4r` 2-layer Eagle-3 speculative drafter on Apple Silicon MLX."""
+
+    needs_wide_hidden = False
+    default_draft_steps = 2
 
     def __init__(self, drafter_dir: str | Path):
         p = Path(drafter_dir)
@@ -2148,27 +2336,91 @@ class Qwen4DrafterMLX:
         return self._rms(x, self.norm_out)
 
 
-def _sample_next_mx(logits: mx.array, temp: float = 0.0, top_p: float = 1.0, top_k: int = 0) -> int:
+def _sampling_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> mx.array:
+    """Return Qwen4's normalized sampling distribution for each vocabulary row."""
+    logits = logits.astype(mx.float32)
+    if temp <= 0.0:
+        return (mx.arange(logits.shape[-1]) == mx.argmax(logits, axis=-1, keepdims=True)).astype(mx.float32)
+    # Qwen4 keeps ties at the kth logit and includes the token immediately
+    # after an exact nucleus boundary. Inkling's filters differ in both cases.
+    # Metal flushes subnormal scalars. Use CPU double precision only when
+    # temperature scaling is outside Metal's normal single-precision range.
+    wide_temp = not 2.0**-126 <= temp <= 2.0**126
+    with mx.stream(mx.cpu) if wide_temp else nullcontext():
+        if wide_temp:
+            logits = logits.astype(mx.float64)
+        order = None
+        if 0.0 < top_p < 1.0:
+            order = mx.argsort(-logits, axis=-1)
+            logits = mx.take_along_axis(logits, order, axis=-1)
+        if 0 < top_k < logits.shape[-1]:
+            if order is not None:
+                threshold = logits[..., top_k - 1:top_k]
+            else:
+                idx = logits.shape[-1] - top_k
+                threshold = mx.partition(logits, idx, axis=-1)[..., idx:idx + 1]
+            logits = mx.where(logits >= threshold, logits, -math.inf)
+        logits = logits - mx.max(logits, axis=-1, keepdims=True)
+        if wide_temp:
+            logits = mx.where(logits == -math.inf, -math.inf, logits / mx.array(temp, mx.float64)).astype(mx.float32)
+            temp = 1.0
+    probs = logits_to_probs(logits, temp=temp)
+    if order is not None:
+        kept = mx.where(mx.cumsum(probs, axis=-1, inclusive=False) <= top_p, probs, 0.0)
+        kept = kept / mx.sum(kept, axis=-1, keepdims=True)
+        probs = mx.put_along_axis(mx.zeros_like(probs), order, kept, axis=-1)
+    return probs
+
+
+def _draw_token(weights: mx.array, key: mx.array | None) -> mx.array:
+    # Categorical accepts unnormalized weights in log space. log(0) is -inf.
+    return mx.random.categorical(mx.log(weights), key=key)
+
+
+@mx.compile
+def _verification_weights(probs: mx.array) -> mx.array:
+    # Multiply all probabilities by the same power of two before subtracting.
+    # Metal flushes FP32 subnormals in arithmetic. Decode their mantissas in
+    # integer space so even the smallest positive residual stays representable.
+    probs = probs.astype(mx.float32)
+    bits = probs.view(mx.uint32)
+    return mx.where(bits < (1 << 23), bits.astype(mx.float32) * 2.0**-117, probs * 2.0**32)
+
+
+def _verify_sampled(
+    proposals: mx.array, draft_probs: mx.array, target_probs: mx.array, *, key: mx.array | None = None,
+) -> tuple[list[int], int]:
+    """Verify a draft block and draw its correction or bonus in vocabulary order."""
+    k = proposals.shape[0]
+    if k == 0:
+        return [int(_draw_token(_verification_weights(target_probs[0]), key).item())], 0
+    accept_key, final_key = (None, None) if key is None else mx.random.split(key)
+    rows = mx.arange(k)
+    p = _verification_weights(target_probs[rows, proposals])
+    q = _verification_weights(draft_probs[rows, proposals])
+    uniforms = mx.random.uniform(shape=(k,), key=accept_key)
+    accept = (q > 0) & ((p >= q) | (uniforms * q < p))
+    matches = mx.sum(mx.cumprod(accept.astype(mx.int32), axis=0)).astype(mx.int32)
+
+    p_row = _verification_weights(target_probs[matches])
+    q_row = _verification_weights(draft_probs[mx.minimum(matches, k - 1)])
+    residual = mx.maximum(p_row - q_row, 0.0)
+    weights = mx.where((matches == k) | ~mx.any(residual > 0), p_row, residual)
+    final_token = _draw_token(weights, final_key)
+    mx.eval(matches, final_token, proposals)
+    n = int(matches.item())
+    return proposals.tolist()[:n] + [int(final_token.item())], n
+
+
+def _sample_next_mx(
+    logits: mx.array, temp: float = 0.0, top_p: float = 1.0, top_k: int = 0, *, key: mx.array | None = None,
+) -> int:
     lg = logits.astype(mx.float32).reshape(-1)
     if temp <= 0.0:
         tok = mx.argmax(lg)
         mx.eval(tok)
         return int(tok.item())
-    if top_k > 0 and top_k < lg.shape[0]:
-        kth = mx.sort(mx.partition(-lg, top_k)[:top_k])[-1]
-        lg = mx.where(lg >= -kth, lg, mx.array(-1e9, dtype=mx.float32))
-    probs = mx.softmax(lg / temp, axis=-1)
-    mx.eval(probs)
-    p = np.array(probs, dtype=np.float64)
-    p = p / p.sum()
-    if 0.0 < top_p < 1.0:
-        order = np.argsort(-p)
-        cs = np.cumsum(p[order])
-        keep = (cs - p[order]) <= top_p
-        p_k = p[order[keep]]
-        p_k /= p_k.sum()
-        return int(np.random.choice(order[keep], p=p_k))
-    return int(np.random.choice(len(p), p=p))
+    return int(_draw_token(_sampling_probs(lg, temp, top_p, top_k), key).item())
 
 
 Qwen4PackedModelMLX = Qwen4MLXModel
@@ -2210,21 +2462,43 @@ def stream_qwen4(
     temp: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 0,
+    seed: int | None = None,
     eos_ids: set[int] | None = None,
-    drafter: Qwen4DrafterMLX | None = None,
-    draft_steps: int = 3,
+    drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
+    draft_steps: int | None = None,
     prefill_chunk: int = 512,
     prompt_cache: Qwen4PromptCache | None = None,
     stats_out: dict[str, Any] | None = None,
+    image_embeds: mx.array | None = None,
+    image_token_id: int = IMAGE_TOKEN_ID,
+    position_ids_3d: np.ndarray | None = None,
+    rope_delta: int = 0,
 ) -> Iterator[list[int]]:
+    sampling = temp > 0.0
+    if sampling and max_tokens <= 0:
+        return
+    rng_key = mx.random.key(int(seed) & ((1 << 64) - 1)) if sampling and seed is not None else None
+
+    def next_key() -> mx.array | None:
+        nonlocal rng_key
+        if rng_key is None:
+            return None
+        rng_key, draw_key = mx.random.split(rng_key)
+        return draw_key
+
     eos = eos_ids or {model.config.eos_token_id}
     t0 = time.perf_counter()
     n = len(prompt_ids)
     max_seq = min(n + max_tokens + 64, max(2048, n + 1024))
     cache = model.make_cache(max_seq=max_seq)
-    drafter = drafter if temp <= 0.0 and draft_steps > 0 else None
+    if draft_steps is None:
+        draft_steps = drafter.default_draft_steps if drafter is not None else 0
+    drafter = drafter if draft_steps > 0 else None
+    wide = drafter is not None and drafter.needs_wide_hidden
     d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
     reused = 0
+    if image_embeds is not None or position_ids_3d is not None or rope_delta:
+        prompt_cache = None  # Text prefix keys identify token IDs only.
     if prompt_cache is not None and prompt_cache.max_entries > 0 and n - 1 >= max(1, prompt_cache.min_tokens):
         key = json.dumps((str(model.packed_dir), model._prefix_identity, model.active_router_mode,
                           model.kv_mode, drafter._prefix_identity if drafter is not None else None))
@@ -2241,12 +2515,14 @@ def stream_qwen4(
             snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
             prompt_cache.store(prompt_ids[:-1], snap, model_key=key)
     logits, h_cur = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk,
-                                  drafter=drafter, d_kv=d_kv)
+                                  drafter=drafter, d_kv=d_kv, image_embeds=image_embeds,
+                                  image_token_id=image_token_id, position_ids_3d=position_ids_3d, rope_delta=rope_delta)
+    del image_embeds, position_ids_3d
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         # A streaming caller can close the generator as soon as it sees EOS.
         stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused)
-    next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+    next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
 
     generated = 1
     yield [next_id]
@@ -2264,15 +2540,8 @@ def stream_qwen4(
         if k_d <= 0:
             step_np = np.array([[next_id]], dtype=np.int64)
             step_in = mx.array(step_np, dtype=mx.int32)
-            logits, h_last = model(step_in, cache=cache, return_hidden=True, ids_np=step_np)
-            if temp <= 0.0:
-                tok_mx = mx.argmax(logits[0, -1])
-                mx.eval(tok_mx, h_last)
-                next_id = int(tok_mx.item())
-            else:
-                mx.eval(logits, h_last)
-                next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
-            h_cur = h_last[:, -1:, :]
+            logits = model(step_in, cache=cache, ids_np=step_np)
+            next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
             generated += 1
             decode_tokens += 1
             yield [next_id]
@@ -2282,13 +2551,23 @@ def stream_qwen4(
             assert drafter is not None and d_kv is not None
             d_base = d_kv.seen
             draft_ids: list[int] = []
+            draft_probs: list[mx.array] = []
             h_d = h_cur
             t_d = next_id
             for _ in range(k_d):
                 emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
-                h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
-                lg_d = model.lm_head(h_d)
-                tok_d = mx.argmax(lg_d[0, 0])
+                if wide:
+                    lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                else:
+                    h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                    lg_d = model.lm_head(h_d)
+                if sampling:
+                    q = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
+                    draft_probs.append(q)
+                    tok_d = _draw_token(q, next_key())
+                else:
+                    tok_d = mx.argmax(lg_d[0, 0])
+                # The packed embeddings live on the host and need this token ID.
                 mx.eval(tok_d, h_d)
                 t_d = int(tok_d.item())
                 draft_ids.append(t_d)
@@ -2297,37 +2576,29 @@ def stream_qwen4(
             verify_ids = [next_id] + draft_ids
             v_np = np.array([verify_ids], dtype=np.int64)
             v_in = mx.array(v_np, dtype=mx.int32)
-            v_logits, v_h = model(v_in, cache=cache, return_hidden=True, ids_np=v_np, record_hist=True)
-            v_toks = mx.argmax(v_logits[0], axis=-1)
-            mx.eval(v_toks, v_h)
-            v_tok_list = [int(x) for x in v_toks.tolist()]
+            v_logits, v_h = model(v_in, cache=cache, return_hidden=True, ids_np=v_np, record_hist=True,
+                                  return_wide_hidden=wide)
             verify_calls += 1
-
-            accepted: list[int] = []
-            n_match = 0
-            for j in range(k_d):
-                tgt = v_tok_list[j]
-                if tgt == draft_ids[j]:
-                    accepted.append(tgt)
-                    n_match += 1
+            if sampling:
+                p = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                accepted, n_match = _verify_sampled(v_in[0, 1:], mx.stack(draft_probs), p, key=next_key())
+            else:
+                v_toks = mx.argmax(v_logits[0], axis=-1)
+                mx.eval(v_toks, v_h)
+                v_tok_list = [int(x) for x in v_toks.tolist()]
+                accepted = []
+                n_match = 0
+                for j in range(k_d):
+                    tgt = v_tok_list[j]
+                    if tgt == draft_ids[j]:
+                        accepted.append(tgt)
+                        n_match += 1
+                    else:
+                        accepted.append(tgt)
+                        break
                 else:
-                    accepted.append(tgt)
-                    break
-            else:
-                if generated + len(accepted) < max_tokens:
-                    accepted.append(v_tok_list[k_d])
-
-            n_keep = n_match + 1
-            if n_keep < len(verify_ids):
-                cache.rollback_verify(n_keep, start_pos)
-            else:
-                cache.clear_verify_history()
-            h_cur = v_h[:, n_keep - 1 : n_keep, :]
-
-            d_kv.seen = d_base + 1
-            if n_keep > 1:
-                acc_emb = model.embed.lookup_np(np.array([verify_ids[1:n_keep]], dtype=np.int64))
-                _ = drafter.step(acc_emb, v_h[:, : n_keep - 1, :], kv_cache=d_kv)
+                    if generated + len(accepted) < max_tokens:
+                        accepted.append(v_tok_list[k_d])
 
             emit = []
             hit_eos = False
@@ -2339,6 +2610,30 @@ def stream_qwen4(
                 if tid in eos or generated >= max_tokens:
                     hit_eos = True
                     break
+            n_keep = n_match + 1
+            if sampling:
+                # The anchor and all emitted tokens before the next anchor
+                # belong in both caches, even if EOS fell inside the block.
+                n_keep = min(n_keep, len(emit))
+            if n_keep < len(verify_ids):
+                cache.rollback_verify(n_keep, start_pos)
+            else:
+                cache.clear_verify_history()
+            h_cur = v_h[:, n_keep - 1 : n_keep, :]
+
+            d_kv.truncate(d_base + 1)
+            if n_keep > 1:
+                acc_emb = model.embed.lookup_np(np.array([verify_ids[1:n_keep]], dtype=np.int64))
+                if wide:
+                    drafter.step(acc_emb, v_h[:, :n_keep - 1], kv_cache=d_kv, logits=False)
+                else:
+                    drafter.step(acc_emb, v_h[:, :n_keep - 1], kv_cache=d_kv)
+            d_kv.last_hidden = h_cur
+            if wide:
+                # The raw indexer history is only read on a rewind. Submit
+                # accepted writes now so a long decode has bounded lazy state.
+                mx.async_eval(*d_kv.pending_arrays())
+
             yield emit
             if hit_eos:
                 break

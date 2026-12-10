@@ -89,7 +89,7 @@ class CLITests(unittest.TestCase):
                  {"tokenize": True, "add_generation_prompt": True, "reasoning_effort": "none"}),
                 ("stream", [4, 5], {"max_tokens": 8, "eos_ids": {99},
                                      "drafter": ("draft", 9), "draft_block_size": 3, "temperature": 0.7, "seed": 12,
-                                     "prefill_chunk": None}),
+                                     "top_p": 1.0, "top_k": 0, "prefill_chunk": None}),
                 ("close",),
             ])
             calls.clear()
@@ -113,8 +113,8 @@ class CLITests(unittest.TestCase):
     def test_backend_flag_validation(self):
         for extra in (
             ["--mode", "linear"], ["--block-size", "8"], ["--no-verify"],
-            ["--full-vocab"], ["--dense-drafter"], ["--no-adaptive"], ["--top-p", "0.9"],
-            ["--temp", "nan"], ["--max-tokens", "0"], ["--draft-block-size", "4"],
+            ["--full-vocab"], ["--dense-drafter"], ["--no-adaptive"], ["--top-p", "1.1"],
+            ["--temp", "nan"], ["--max-tokens", "0"], ["--draft-block-size", "0"],
         ):
             with self.subTest(extra=extra):
                 code, _, err = self.invoke("generate", "model", "--device", "cuda", *extra)
@@ -122,7 +122,7 @@ class CLITests(unittest.TestCase):
                 self.assertIn(extra[0], err)
         for args in (
             ["generate", "model", "--device", "cpu"],
-            ["generate", "model", "--seed", "1"],
+            ["generate", "model", "--seed", str(1 << 64)],
             ["chat", "model", "--device", "cuda"],
         ):
             with self.subTest(args=args):
