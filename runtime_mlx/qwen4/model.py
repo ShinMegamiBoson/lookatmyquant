@@ -721,6 +721,9 @@ class PackedQwen4LMHeadMLX:
 
 
 _MAX_ROUTED_SLOTS = 256  # The grouped Metal kernel encodes each slot index in one byte.
+# Split-model streaming switches (set to "0" to restore the original behaviour for comparison).
+_SPLIT_PREFETCH = __import__("os").environ.get("LAMQ_SPLIT_PREFETCH", "1") != "0"
+_SPLIT_COLD_EVAL = __import__("os").environ.get("LAMQ_SPLIT_COLD_EVAL", "0") != "0"
 
 
 @lru_cache(maxsize=_MAX_ROUTED_SLOTS)
@@ -1062,12 +1065,16 @@ class PackedQwen4MoEMLX:
         # Stream one expert at a time, then restore router order for the same reduction as whole packs.
         ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
+        uniq = np.unique(ids)
+        if _SPLIT_PREFETCH and self.cold_store is not None:
+            # Fetch this layer's cold experts concurrently instead of one blocking pread per expert.
+            self.cold_store.prefetch(self.layer_idx, [e for e in uniq if self.gu_slot[e] < 0])
         positions, outputs = [], []
-        for e in np.unique(ids):
+        for e in uniq:
             pos = np.flatnonzero(ids == e)
             tok = mx.array(pos // k, dtype=mx.int32)
             y = self._run_one_expert(e, x[tok], xr_all[tok], N * k).astype(mx.float32)
-            if self.gu_slot[e] < 0:
+            if _SPLIT_COLD_EVAL and self.gu_slot[e] < 0:
                 # Break the lazy graph's references to cold weights before staging another expert.
                 mx.eval(y)
             positions.append(pos)

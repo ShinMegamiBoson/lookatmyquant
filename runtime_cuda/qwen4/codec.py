@@ -778,7 +778,23 @@ class ColdExpertBlobStore:
         with self._lock:
             return self._get(layer_idx, expert_id)
 
-    def _get(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
+    def prefetch(self, layer_idx: int, expert_ids) -> None:
+        """Read every uncached expert of `expert_ids` in parallel (pread releases the GIL), then cache them."""
+        with self._lock:
+            missing = [int(e) for e in expert_ids if (layer_idx, int(e)) not in self._cache]
+        if len(missing) < 2:
+            return
+        fd, index = self._fds[layer_idx], self._index[layer_idx]
+        pool = getattr(self, "_pool", None)
+        if pool is None:
+            pool = self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lamq-cold")
+        raws = list(pool.map(lambda e: _pread_exact(fd, index[e]["nbytes"], index[e]["offset"]), missing))
+        with self._lock:
+            for e, raw in zip(missing, raws):
+                if (layer_idx, e) not in self._cache:
+                    self._get(layer_idx, e, raw=raw)
+
+    def _get(self, layer_idx: int, expert_id: int, raw: bytes | None = None) -> dict[str, Any]:
         key = (layer_idx, expert_id)
         hit = self._cache.get(key)
         if hit is not None:
@@ -788,7 +804,8 @@ class ColdExpertBlobStore:
 
         self.misses += 1
         entry = self._index[layer_idx][expert_id]
-        raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
+        if raw is None:
+            raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
         self.bytes_read += len(raw)
 
         parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
