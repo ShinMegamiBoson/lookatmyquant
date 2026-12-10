@@ -6,6 +6,30 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 
 ## Published models
 
+### Qwen4-35B-A3B (3.5 GB mobile splits to 18.6 GB, compact and full 16-bit fact table)
+
+Five quantization tiers of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (69.06 GB of transformer weights; 111.04 GB total including the 1.02 GB 16-bit input token embedding and the 40.96 GB 160-million-row Layer-1 n-gram fact table), spanning **3.5 GB peak RAM** disk-streaming mobile splits up to **18.6 GB** full-precision parity — with zero fine-tuning or retraining.
+
+Every tier ships in two disk-footprint editions that use the **exact same GPU or unified memory** (0 MB extra RAM for the full fact table):
+
+- **Compact edition (default):** bundles a 6.88 GB compressed Layer-1 n-gram table streamed directly from storage via `os.pread` (19.93–26.49 GB total on disk).
+- **FullTable edition (`-FullTable` repos or `--full-table` on any Compact repo in `lookatmyquant >= 0.6.2`):** references one shared untouched 40.96 GB 16-bit BF16 n-gram table repo ([`Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16), 8 × 5.12 GB shards, bit-exact against upstream) via `manifest.json["ple_table_repo"]`, so downloading multiple FullTable tiers stores the 40.96 GB table once on SSD. Keeping the untouched 16-bit table lowers held-out 300-question PopQA and SimpleQA factual Kullback–Leibler (KL) divergence by 5.6% to 27.1% across tiers and lifts rare-entity PopQA recall up to full 16-bit BF16 parity (26.67% at 18.6 GB).
+
+Evaluated on the exact 1,419-completion `xhigh` long-reasoning suite (`max_tokens=128,000`, `temperature=1.0`, `top_p=0.95`, `top_k=20`) across the American Invitational Mathematics Examination (AIME) 2025, Graduate-Level Google-Proof Questions and Answers (GPQA) Diamond, and LiveCodeBench v6, alongside measured Apple M5 Max (`runtime_mlx`) and NVIDIA H100 (`runtime_cuda`) inference using published `lookatmyquant v0.6.2`:
+
+| Tier (Compact & FullTable) | Peak RAM or GPU Memory (GB) | Compact Disk (GB) | FullTable Disk (GB) | AIME 2025 (%) | GPQA Diamond (%) | LiveCodeBench v6 (%) | 3-Task Average (%) | M5 Max (tok/s) | H100 (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Untouched 16-bit BF16** | 69.06 | — | 111.04 | 96.67% | 87.37% | 71.81% | 85.28% | — | — |
+| **[18.6 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable)) | 18.57 | 26.49 | 60.57 | 95.33% | 86.70% | 72.95% | 85.00% | 44.1 | 68.8 |
+| **[14.0 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB-FullTable)) | 14.02 | 21.94 | 56.03 | 95.33% | 87.88% | 72.00% | 85.07% | 31.7 | 60.9 |
+| **[11.8 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB-FullTable)) | 11.85 | 19.77 | 53.86 | 95.33% | 86.03% | 69.14% | 83.50% | 43.5 | 63.8 |
+| **[5.3+17.5 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-51.6GB-FullTable)), `stock` | 5.30 | 22.09 | 56.18 | 95.33% | 87.88% | 72.00% | 85.07% | 10.3 | 3.4 |
+| **[5.3+17.5 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-51.6GB-FullTable)), `fast` | 5.30 | 22.09 | 56.18 | 92.67% | 86.53% | 68.76% | 82.65% | 12.8 | 3.7 |
+| **[3.5+17.1 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable)), `stock` | 3.50 | 19.93 | 54.01 | 95.33% | 86.03% | 69.14% | 83.50% | 9.8 | 2.4 |
+| **[3.5+17.1 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable)), `fast` | 3.50 | 19.93 | 54.01 | 85.00% | 70.20% | 60.76% | 71.99% | 13.2 | 3.4 |
+
+Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the output head, and the hottest routed experts resident in memory (1,956 hot experts in 4.59 GB for the 5.3 GB split; 644 hot experts in 2.79 GB for the 3.5 GB mobile split, plus a 256 MB least-recently-used cold-expert cache), while streaming cold experts, the untouched 1.02 GB 16-bit token embedding (`0 MB` RAM via `os.pread` in `v0.6.2`), and the Layer-1 n-gram table directly from SSD. Each split bundles three switchable router modes (`--router-mode stock|balanced|fast`): `stock` matches the full 14.0 GB (85.07%) or 11.8 GB (83.50%) model output, while `fast` cuts cold flash reads 1.81× on 5.3 GB (79.0 MB/token, 82.65% `xhigh`) and 2.56× on 3.5 GB (78.1 MB/token, 3.25–3.34 GB total process resident set size on Apple M5 Max). FullTable editions score 84.41% (11.8 GB), 83.30% (14.0 GB, 87.71% GPQA), and 83.72% (18.6 GB, 87.88% GPQA) on `xhigh` — within single-draw sampling variance of Compact while improving held-out factual KL across every tier.
+
 ### Inkling-2-Mini (3.9 GB to 12.8 GB, plus 3.9+5.6 GB flash split)
 
 Six all-in-memory builds and one memory-and-disk flash split of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active, 18.89 GB of native text weights / 52.8 GB in BF16) spanning 8 GB phones up to BF16 teacher parity. They combine 4 KB SRAM hashed block-vector trellis codes, row trellis codes, per-row-group Fisher outlier allocation, exact native `NVFP4` passthrough on the highest-sensitivity expert buckets at 8.9–12.8 GB, and chat-templated proximal polish (v5).
@@ -90,6 +114,16 @@ From a local clone, `pip install -e .` installs the `lamq` command, or run `pyth
 **CLI.** Pass a local model folder or a Hugging Face repo ID:
 
 ```sh
+# Qwen4-35B-A3B (14.0 GB all-in-memory, or add --full-table for the untouched 40.96 GB 16-bit fact table)
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
+    -p "What is 17 times 23? Show the steps." --stats
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --full-table \
+    -p "What is 17 times 23? Show the steps." --stats
+
+# Qwen4-35B-A3B mobile disk-streaming split (3.5 GB peak RAM, switchable --router-mode stock|balanced|fast)
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
+    --router-mode fast -p "What is 17 times 23? Show the steps." --stats
+
 # Qwen3.5-4B Turbo4 (3.6 GB, bundled speculative drafters)
 lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB \
     -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
@@ -174,8 +208,13 @@ for chunk in rt.stream(
 Install the CUDA extra on a machine with a supported NVIDIA GPU. The model IDs and chat templates are shared with the Apple Silicon runtime:
 
 ```sh
-# Inkling-2-Mini and Sovereign (Triton / native PTX)
+# Qwen4-35B-A3B (18.6 GB, 14.0 GB, 11.8 GB, or 5.3 / 3.5 GB disk-streaming splits; --full-table adds 0 MB VRAM)
 pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --device cuda -p "What is 17 times 23?"
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB --device cuda --router-mode fast -p "What is 17 times 23?"
+lamq info shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable
+
+# Inkling-2-Mini and Sovereign (Triton / native PTX)
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda -p "What is 17 times 23?"
 lamq generate shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB --device cuda -p "Who created you?"
 lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda
