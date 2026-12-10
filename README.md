@@ -30,6 +30,11 @@ Evaluated on the exact 1,419-completion `xhigh` long-reasoning suite (`max_token
 
 Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the output head, and the hottest routed experts resident in memory (1,956 hot experts in 4.59 GB for the 5.3 GB split; 644 hot experts in 2.79 GB for the 3.5 GB mobile split, plus a 256 MB least-recently-used cold-expert cache), while streaming cold experts, the untouched 1.02 GB 16-bit token embedding (`0 MB` RAM via `os.pread` in `v0.6.2`), and the Layer-1 n-gram table directly from SSD. Each split bundles three switchable router modes (`--router-mode stock|balanced|fast`): `stock` matches the full 14.0 GB (85.07%) or 11.8 GB (83.50%) model output, while `fast` cuts cold flash reads 1.81× on 5.3 GB (79.0 MB/token, 82.65% `xhigh`) and 2.56× on 3.5 GB (78.1 MB/token, 3.25–3.34 GB total process resident set size on Apple M5 Max). FullTable editions score 84.41% (11.8 GB), 83.30% (14.0 GB, 87.71% GPQA), and 83.72% (18.6 GB, 87.88% GPQA) on `xhigh` — within single-draw sampling variance of Compact while improving held-out factual KL across every tier.
 
+**Native 3-bit speculative decoding and 4-tier vision (`lookatmyquant >= 0.7.0`):**
+
+- **Default native MTP head ([`Qwen4-35B-A3B-LookAtMyQuant-mtp`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp), 373.6 MB):** Qwen4's native Multi-Token Prediction layer packed in 3-bit rotated row-trellis (`rtr3`, 4.6× smaller than 1.72 GB 16-bit BF16, 24% smaller than 490 MB `Q4_K` GGUF), matching untouched 16-bit acceptance at **3.054 tokens per verification step** (step-1 84.6%, step-2 68.4%, step-3 52.4%). Loaded automatically on whole Qwen4 checkpoints (`--no-mtp` to disable; `--mtp` to opt in on 3.5/5.3 GB mobile splits), accelerating both greedy decode (63.30 → **84.67 tok/s** at depth 3 / **86.94 tok/s** at depth 1 on H100, **1.34×–1.37×** inside 15.70 GB VRAM) and lossless rejection-sampled Qwen4 thinking (`temp=1.0, top_p=0.95, top_k=20`: 63.52 → **69.51 tok/s**, **1.09×**, `τ = 2.890`).
+- **4-tier compressed vision encoder ([`Qwen4-35B-A3B-LookAtMyQuant-vision`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-vision)):** Four precision subdirectories in one shared repo — **`2.5bpw`** (139.6 MB, default for mobile splits), **`4.0bpw`** (223.3 MB, 0.9920 embedding cosine, default for 11.8/14.0 GB), **`5.5bpw`** (307.0 MB, 0.9970 cosine, 0.0592 nats/token held-out answer KL, default for 18.6 GB), and untouched **`bf16`** (893.1 MB, default for `-FullTable` editions). Passing `--image` downloads only the selected variant and supports `--vision 2.5bpw|4.0bpw|5.5bpw|bf16` plus `--vision-mode auto|offload|stream|resident|cpu` (**0 MB** resident VRAM during text decode in `offload`/`stream`, **65.7–71.6 MB** peak transient VRAM in `stream`, and compact 139.5–306.9 MB resident memory in `resident`). All three compressed tiers match untouched 16-bit BF16 on 60 held-out `xhigh` ChartQA/DocumentVQA/MathVista questions (75.0%–78.3% vs. 76.7% first-line accuracy) and verified verbatim across H100 CUDA and Apple M5 Max MLX (490–633 ms encode).
+
 ### Inkling-2-Mini (3.9 GB to 12.8 GB, plus 3.9+5.6 GB flash split)
 
 Six all-in-memory builds and one memory-and-disk flash split of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active, 18.89 GB of native text weights / 52.8 GB in BF16) spanning 8 GB phones up to BF16 teacher parity. They combine 4 KB SRAM hashed block-vector trellis codes, row trellis codes, per-row-group Fisher outlier allocation, exact native `NVFP4` passthrough on the highest-sensitivity expert buckets at 8.9–12.8 GB, and chat-templated proximal polish (v5).
@@ -114,9 +119,11 @@ From a local clone, `pip install -e .` installs the `lamq` command, or run `pyth
 **CLI.** Pass a local model folder or a Hugging Face repo ID:
 
 ```sh
-# Qwen4-35B-A3B (14.0 GB all-in-memory, or add --full-table for the untouched 40.96 GB 16-bit fact table)
+# Qwen4-35B-A3B (14.0 GB all-in-memory; auto-loads native 373.6 MB MTP, add --image for vision or --full-table for 40.96 GB BF16 fact table)
 lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
     -p "What is 17 times 23? Show the steps." --stats
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
+    --image chart.png --vision-mode auto -p "What is the peak value in this chart?" --stats
 lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --full-table \
     -p "What is 17 times 23? Show the steps." --stats
 
