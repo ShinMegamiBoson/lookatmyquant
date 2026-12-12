@@ -39,9 +39,9 @@ Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the outpu
 
 Six all-in-memory versions (`3.9 GB` to `12.8 GB`) and one mobile memory-and-disk split (`3.9+5.6 GB`) of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active across 48 logical layer visits, 18.89 GB native text weights) compiled with LookAtMyQuant v4 (`lookatmyquant >= 0.8.0`). All six all-in-memory tiers pack cleanly into `.safetensors` with zero steering-adapter overhead, retain the untouched 636.6 MB BF16 vision tower, and run natively on Apple Silicon (MLX) and NVIDIA CUDA with optional lossless speculative decoding via the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter).
 
-All six builds share one 24-layer, 48-visit candidate library with 4 KB SRAM hashed block-vector and row-trellis codes, loop-aware Hessians across all three recurrent passes of layers 6–17, and exact native `NVFP4` passthrough on high-sensitivity expert buckets at `8.9–12.8 GB`, allocated under exact byte budgets by multi-visit Rate-Constrained Optimization (RCO). Because three recurrent loop passes magnify quantization error below two bits per weight, the `5.4 GB`, `4.7 GB`, and `3.9 GB` builds add a 160-step zero-byte distillation pass (`qad_spine`) over continuous spine parameters, bounded MoE routers, and existing FP16 row scales while freezing all quantized codes.
+All six builds share one 24-layer, 48-visit candidate library with 4 KB SRAM hashed block-vector and row-trellis codes, loop-aware Hessians across all three recurrent passes of layers 6–17, and exact native `NVFP4` passthrough on high-sensitivity expert buckets at `8.9–12.8 GB`, allocated under exact byte budgets by multi-visit Rate-Constrained Optimization (RCO). Because three recurrent loop passes magnify quantization error below two bits per weight, the `4.7 GB` and `3.9 GB` builds add a 160-step zero-byte distillation pass (`qad_spine`) over continuous spine parameters, bounded MoE routers, and existing FP16 row scales while freezing all quantized codes, and the `5.4 GB` build reclaims 43.7 MB via lossless BF16 `steering.safetensors` for budget-shifted RCO followed by 640 micro-steps of native-format end-to-end quantization-aware training (QAT) with three accepted Viterbi trellis refreshes at zero extra bytes.
 
-That single compiler refresh cuts 13-language KL divergence by 21% to 38% across every tier relative to the earlier v5 releases while dropping their 121.8 MB steering adapters:
+That single compiler refresh cuts 13-language KL divergence by 21% to 44% across every tier relative to the earlier v5 releases while dropping their 121.8 MB steering adapters:
 
 | Build | Text size (GB) | Bits per parameter | General English KL (nats) | 13-Language KL (nats) | 6-Class Templated KL (nats) | Held-Out Thinking KL (nats) | Method |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -49,24 +49,24 @@ That single compiler refresh cuts 13-language KL divergence by 21% to 38% across
 | **[12.8 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB)** | 12.74 | 3.91 | 0.0106 | **0.0159** | 0.0597 | **0.0101** | One-shot v4 RCO + NVFP4 |
 | **[11.2 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB)** | 11.16 | 3.42 | 0.0166 | **0.0243** | 0.0741 | **0.0151** | One-shot v4 RCO + NVFP4 |
 | **[8.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB)** | 8.85 | 2.72 | 0.0348 | **0.0497** | 0.0930 | **0.0296** | One-shot v4 RCO + NVFP4 |
-| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.1169 | **0.1657** | 0.1591 | **0.1107** | v4 RCO + 160-step zero-byte QAD |
+| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.1062 | **0.1504** | 0.1313 | **0.0973** | Budget-shifted v4 RCO + native QAT |
 | **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1735 | **0.2518** | 0.1987 | **0.1506** | v4 RCO + 160-step zero-byte QAD |
 | **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2590 | **0.3935** | 0.2467 | **0.2469** | v4 RCO + 160-step zero-byte QAD |
 
-On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-token budget, `temp = 1.0`), non-thinking tasks, 16K multi-needle recall, and vision, the `5.4 GB` v4 build solves **938 / 1,206 items (77.8%)** versus **766 / 1,206 (63.5%)** for v5 (`+211` wins / `-39` losses, paired sign test `p = 9.6e-30`), lifting AIME from `10.0%` to `48.3%`, GPQA from `18.7%` to `46.0%`, MMLU-Pro from `58.0%` to `74.5%`, MATH-500 from `62.0%` to `77.5%`, and restoring `16 / 16` 16K recall. Compared with Majorana-1 (`5.59 GB`, full end-to-end QAT), `5.4 GB` v4 is `214 MB` smaller, cuts 13-language KL divergence in half (`0.1657` vs `0.3310` nats), ties AIME (`48.3%`), and edges ahead on MMLU-Pro (`74.5%` vs `73.0%`):
+On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-token budget, `temp = 1.0`), non-thinking tasks, 16K multi-needle recall, and vision, the 5.4 GB v4 build solves **942 / 1,206 items (78.1%)** versus **766 / 1,206 (63.5%)** for v5 (216 paired wins, 40 losses, two-sided sign test p = 2.2e-30), lifting AIME from 10.0% to 50.0%, GPQA Diamond from 18.7% to 48.5%, MMLU-Pro from 58.0% to 73.5%, MATH-500 from 62.0% to 76.5%, no-thinking HumanEval from 86.0% to 95.7%, and restoring 16 / 16 16K recall:
 
-| Suite (Items) | Untouched BF16 (18.89 GB) | LookAtMyQuant v4 5.4 GB (5.38 GB) | Previous v5 5.4 GB (5.38 GB) | Majorana-1 (5.59 GB) |
-|---|---:|---:|---:|---:|
-| **AIME (60, high effort)** | 53.3% (32/60) | **48.3% (29/60)** | 10.0% (6/60) | 48.3% (29/60) |
-| **MATH-500 (200, high effort)** | 77.0% (154/200) | **77.5% (155/200)** | 62.0% (124/200) | 78.0% (156/200) |
-| **GPQA (198, high effort)** | 57.6% (114/198) | **46.0% (91/198)** | 18.7% (37/198) | 54.0% (107/198) |
-| **HumanEval (164, high effort)** | 97.6% (160/164) | **92.1% (151/164)** | 83.5% (137/164) | 96.3% (158/164) |
-| **MMLU-Pro (200, high effort)** | 75.5% (151/200) | **74.5% (149/200)** | 58.0% (116/200) | 73.0% (146/200) |
-| **GSM8K (200, high effort)** | 96.0% (192/200) | **96.0% (192/200)** | 93.5% (187/200) | 97.0% (194/200) |
-| **HumanEval (164, no thinking)** | 97.0% (159/164) | **92.1% (151/164)** | 86.0% (141/164) | 93.9% (154/164) |
-| **16K Multi-Needle Recall (16)** | 100.0% (16/16) | **100.0% (16/16)** | 87.5% (14/16) | 100.0% (16/16) |
-| **Vision VQA (4)** | 100.0% (4/4) | **100.0% (4/4)** | 100.0% (4/4) | 100.0% (4/4) |
-| **Total Solved (1,206)** | **81.4% (982/1,206)** | **77.8% (938/1,206)** | 63.5% (766/1,206) | 79.9% (964/1,206) |
+| Suite (Items) | Untouched BF16 (18.89 GB) | Updated LookAtMyQuant v4 (5.38 GB) | Previous v5 (5.38 GB) |
+|---|---:|---:|---:|
+| **AIME (60, high effort)** | 53.3% (32/60) | **50.0% (30/60)** | 10.0% (6/60) |
+| **MATH-500 (200, high effort)** | 77.0% (154/200) | **76.5% (153/200)** | 62.0% (124/200) |
+| **GPQA Diamond (198, high effort)** | 57.6% (114/198) | **48.5% (96/198)** | 18.7% (37/198) |
+| **HumanEval (164, high effort)** | 97.6% (160/164) | **91.5% (150/164)** | 83.5% (137/164) |
+| **MMLU-Pro (200, high effort)** | 75.5% (151/200) | **73.5% (147/200)** | 58.0% (116/200) |
+| **GSM8K (200, high effort)** | 96.0% (192/200) | **94.5% (189/200)** | 93.5% (187/200) |
+| **HumanEval (164, no thinking)** | 97.0% (159/164) | **95.7% (157/164)** | 86.0% (141/164) |
+| **16K Multi-Needle Recall (16)** | 100.0% (16/16) | **100.0% (16/16)** | 87.5% (14/16) |
+| **Visual Question Answering (4)** | 100.0% (4/4) | **100.0% (4/4)** | 100.0% (4/4) |
+| **Total Solved (1,206)** | **81.4% (982/1,206)** | **78.1% (942/1,206)** | 63.5% (766/1,206) |
 
 The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
