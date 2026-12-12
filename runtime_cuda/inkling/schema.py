@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import json
 import re
-import zipfile
 from pathlib import Path
 
 import numpy as np
 
-from ..format_metadata import E2M1, EXPERT_FIDS, FMT_PARAMS, NVFP4_FID, e4m3_table_np
+from ..format_metadata import E2M1, EXPERT_FIDS, FMT_ID, FMT_PARAMS, NVFP4_FID, e4m3_table_np, embedded_lut_format
+from .artifacts import open_packed, packed_path
 
-LM_FMTS = ("lm6", "lm8")
+LM_FMTS = ("lm4", "lm5", "lm6", "lm8")
 LINEAR_FMTS = set(FMT_PARAMS) | set(LM_FMTS)
 LINEAR_NAMES = {
     "self_attn.q_proj.linear", "self_attn.k_proj.linear", "self_attn.v_proj.linear", "self_attn.o_proj.linear",
@@ -31,16 +31,19 @@ class UnsupportedPackedFile(ValueError):
     """The packed file uses something this runtime does not implement."""
 
 
-def _npz_keys(path: Path) -> list[str]:
-    with zipfile.ZipFile(path) as z:  # names only: no arrays are read
-        return [n[:-4] if n.endswith(".npy") else n for n in z.namelist()]
+def _packed_keys(path: Path) -> list[str]:
+    with open_packed(path) as arrays:
+        return list(arrays)
 
 
 def _layer_key_ok(key: str) -> bool:
     m = re.fullmatch(r"lin_(\w+?)_(codes|scales|signs_in|signs_out|levels)", key)
     if m:
         return True
-    if key in ("gu_signs_in", "dn_signs_in", "gu_map", "dn_map", "gu_rg_map", "dn_rg_map"):
+    if embedded_lut_format(key) is not None:
+        return True
+    if key in ("gu_signs_in", "dn_signs_in", "gu_signs_out", "dn_signs_out",
+               "gu_map", "dn_map", "gu_rg_map", "dn_rg_map"):
         return True
     m = re.fullmatch(r"(gu|dn)_(\w+)_(codes|scales|outer)", key)
     if m:
@@ -49,10 +52,10 @@ def _layer_key_ok(key: str) -> bool:
     return False
 
 
-def check_layer(path: Path, meta: dict, arrays=None) -> list[str]:
-    """One layer: its tensors, linear formats and expert format ids. `arrays` (an open npz) enables the map check."""
+def check_layer(path: Path, meta: dict, arrays=None, *, deep: bool = True) -> list[str]:
+    """Check layer metadata and, when the packed arrays are open, the expert maps."""
     name = path.name
-    keys = _npz_keys(path)
+    keys = list(arrays) if arrays is not None else _packed_keys(path)
     unknown = [k for k in keys if not _layer_key_ok(k)]
     if unknown:
         raise UnsupportedPackedFile(f"{name}: unknown tensors {unknown[:6]}")
@@ -69,7 +72,7 @@ def check_layer(path: Path, meta: dict, arrays=None) -> list[str]:
         bad = fmts - set(FMT_PARAMS) - {"nvfp4"}
         if bad:
             raise UnsupportedPackedFile(f"{name}: experts ({side}) use unknown formats {sorted(bad)}")
-        if arrays is not None:
+        if arrays is not None and deep:
             legacy, grouped = f"{side}_map", f"{side}_rg_map"
             if (legacy in keys) == (grouped in keys):
                 raise UnsupportedPackedFile(f"{name}: expected exactly one {side} expert map")
@@ -87,15 +90,7 @@ def check_layer(path: Path, meta: dict, arrays=None) -> list[str]:
                 codes = f"{side}_{fmt}_codes"
                 if codes not in keys:
                     raise UnsupportedPackedFile(f"{name}: {key} references missing {codes}")
-                with zipfile.ZipFile(path) as archive, archive.open(f"{codes}.npy") as handle:
-                    version = np.lib.format.read_magic(handle)
-                    if version == (1, 0):
-                        shape, _, _ = np.lib.format.read_array_header_1_0(handle)
-                    elif version in ((2, 0), (3, 0)):
-                        # Pack arrays use simple ASCII numeric dtype descriptors. NPY 3 changes only the encoding.
-                        shape, _, _ = np.lib.format.read_array_header_2_0(handle)
-                    else:
-                        raise UnsupportedPackedFile(f"{name}: {codes} uses unknown NPY version {version}")
+                shape = arrays.shape(codes) if hasattr(arrays, "shape") else arrays[codes].shape
                 locs = pairs[pairs[:, 0] == fid, 1]
                 if locs.max() >= shape[0] or locs.min() < 0:
                     raise UnsupportedPackedFile(f"{name}: {side} {fmt} index outside the slab")
@@ -103,7 +98,7 @@ def check_layer(path: Path, meta: dict, arrays=None) -> list[str]:
 
 
 def check_buckets(path: Path, meta: list[dict]) -> None:
-    keys = set(_npz_keys(path))
+    keys = set(_packed_keys(path))
     for bm in meta:
         if bm["opt"] not in LINEAR_FMTS:
             raise UnsupportedPackedFile(f"{path.name}: bucket {bm['kb']} uses unknown format {bm['opt']!r}")
@@ -144,57 +139,71 @@ def validate_packed_dir(packed_dir: str | Path, deep: bool = True) -> dict:
     d = Path(packed_dir)
     n_layers = check_config(d / "config.json")
     layer_stems = [f"layer_{index:02d}" for index in range(n_layers)]
-    for suffix in ("_packed.npz", "_meta.json"):
-        expected = {stem + suffix for stem in layer_stems}
-        actual = {path.name for path in d.glob(f"layer_*{suffix}") if path.is_file()}
-        if expected != actual:
-            raise UnsupportedPackedFile(
-                f"invalid layer files for {suffix}: missing {sorted(expected - actual)}, "
-                f"unexpected {sorted(actual - expected)}"
-            )
+    expected = {packed_path(d, f"{stem}_packed").name for stem in layer_stems}
+    expected.update(f"{stem}_meta.json" for stem in layer_stems)
+    actual = {path.name for path in d.glob("layer_*_meta.json") if path.is_file()}
+    for suffix in (".safetensors", ".npz"):
+        actual.update(packed_path(d, path.stem).name for path in d.glob(f"layer_*_packed{suffix}") if path.is_file())
+    if expected != actual:
+        raise UnsupportedPackedFile(
+            f"invalid layer files: missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}"
+        )
     man = d / "manifest.json"
     if man.exists():
         fmt = json.loads(man.read_text()).get("format", "")
         if not MANIFEST_FORMATS.match(fmt):
             raise UnsupportedPackedFile(f"manifest: unknown format {fmt!r}")
         ids = json.loads(man.read_text()).get("fmt_ids", {})
-        known = {v: k for k, v in EXPERT_FIDS.items()}
+        known = FMT_ID
         for k, v in ids.items():
             if known.get(k, v) != v:
                 raise UnsupportedPackedFile(f"manifest: format {k} has id {v}, this runtime expects {known[k]}")
             if k not in known:
                 raise UnsupportedPackedFile(f"manifest: unknown format {k!r} (id {v})")
-    luts = set(_npz_keys(d / "luts.npz"))
-    if luts - LUT_NAMES:
-        raise UnsupportedPackedFile(f"luts.npz: unknown tables {sorted(luts - LUT_NAMES)}")
-    if luts & {"nvfp4_e2m1", "nvfp4_e4m3"}:  # upstream reads these when present; the kernels use formats.py's tables
-        lz = np.load(d / "luts.npz")
-        if "nvfp4_e2m1" in luts and not np.array_equal(lz["nvfp4_e2m1"].astype(np.float32).reshape(-1), np.array(E2M1, np.float32)):
-            raise UnsupportedPackedFile("luts.npz: nvfp4_e2m1 differs from the standard E2M1 table")
-        if "nvfp4_e4m3" in luts and not np.array_equal(lz["nvfp4_e4m3"].astype(np.float32).reshape(-1), e4m3_table_np()):
-            raise UnsupportedPackedFile("luts.npz: nvfp4_e4m3 differs from the standard E4M3 table")
+    lut_path = packed_path(d, "luts")
+    with open_packed(lut_path) as tables:
+        unknown = set(tables) - LUT_NAMES
+        if unknown:
+            raise UnsupportedPackedFile(f"{lut_path.name}: unknown tables {sorted(unknown)}")
+        for key, standard in (("nvfp4_e2m1", E2M1), ("nvfp4_e4m3", e4m3_table_np())):
+            if key in tables and not np.array_equal(tables[key].reshape(-1), standard):
+                raise UnsupportedPackedFile(f"{lut_path.name}: {key} differs from the standard table")
     used: dict[str, int] = {}
+    safe_shards = int(lut_path.suffix == ".safetensors")
     for stem in layer_stems:
-        p = d / f"{stem}_packed.npz"
+        p = packed_path(d, f"{stem}_packed")
+        overrides = packed_path(d, f"{stem}_luts")
+        safe_shards += (p.suffix == ".safetensors") + (overrides.suffix == ".safetensors")
+        if overrides.is_file():
+            unknown = set(_packed_keys(overrides)) - FMT_PARAMS.keys()
+            if unknown:
+                raise UnsupportedPackedFile(f"{overrides.name}: unknown tables {sorted(unknown)}")
         meta = json.loads((d / f"{stem}_meta.json").read_text())
-        if deep:
-            with np.load(p) as arrays:
-                keys = check_layer(p, meta, arrays)
-        else:
-            keys = check_layer(p, meta)
-        for side in ("gu", "dn"):
-            if f"{side}_nvfp4_codes" in keys:
-                used.setdefault("experts:nvfp4", 0)
+        with open_packed(p) as arrays:
+            keys = check_layer(p, meta, arrays, deep=deep)
+            if overrides.is_file() or any(embedded_lut_format(key) is not None for key in keys):
+                used["layer_luts"] = used.get("layer_luts", 0) + 1
+            for side in ("gu", "dn"):
+                if f"{side}_signs_out" in arrays:
+                    used["experts:out_rot"] = used.get("experts:out_rot", 0) + 1
+                counts = meta.get("experts", {}).get(side, {}).copy()
+                for fmt in EXPERT_FIDS.values():
+                    codes = f"{side}_{fmt}_codes"
+                    if fmt not in counts and codes in arrays:
+                        counts[fmt] = arrays.shape(codes)[0]
+                for f, count in counts.items():
+                    used[f"experts:{f}"] = used.get(f"experts:{f}", 0) + count
         for lm in meta["linears"].values():
             used[lm["fmt"]] = used.get(lm["fmt"], 0) + 1
-        for side in ("gu", "dn"):
-            for f, c in meta.get("experts", {}).get(side, {}).items():
-                used[f"experts:{f}"] = used.get(f"experts:{f}", 0) + c
     for kind in ("embed", "head"):
         meta = json.loads((d / f"{kind}_meta.json").read_text())
-        check_buckets(d / f"{kind}_packed.npz", meta)
+        bucket_path = packed_path(d, f"{kind}_packed")
+        safe_shards += bucket_path.suffix == ".safetensors"
+        check_buckets(bucket_path, meta)
         for bm in meta:
             used[f"{kind}:{bm['opt']}"] = used.get(f"{kind}:{bm['opt']}", 0) + 1
+    if safe_shards:
+        used["packed:safetensors"] = safe_shards
     return used
 
 

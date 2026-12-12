@@ -112,6 +112,21 @@ class Turbo4CUDAEngine:
         mtp_variant: str = "auto",
         max_seq: int = 4096,
     ) -> None:
+        self.model_dir = Path(model_dir)
+        config_path = self.model_dir / "config.json"
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        text_config = config.get("text_config") or {}
+        self.context_limit = int(
+            text_config.get("max_position_embeddings") or config.get("max_position_embeddings") or 262144
+        )
+        self.max_seq = int(max_seq)
+        if not 1 <= self.max_seq <= self.context_limit:
+            raise ValueError(f"max_seq must be between 1 and {self.context_limit}, got {max_seq}")
+        self.device = torch.device(device)
+        self.q_prep_buf = self.split_m = self.split_l = self.split_acc = None
+        self._load_cuda(mtp_variant)
+
+    def _load_cuda(self, mtp_variant: str) -> None:
         _fix_nvrtc()
         try:
             from safetensors.torch import safe_open
@@ -139,13 +154,17 @@ class Turbo4CUDAEngine:
             sm90_broadcast_h_bf16,
             sm90_build_dynamic_tree_32,
             sm90_fullattn_commit_all8,
+            sm90_fullattn_gate_rht128,
             sm90_fullattn_kv_prep,
+            sm90_fullattn_q_prep,
+            sm90_fullattn_split_kv_rht128,
             sm90_fullattn_tree_attn_rht128,
             sm90_fuse_h10_h20_rht128,
             sm90_gather_h_bf16,
             sm90_mtp_embed_norm_cat_rht128,
             sm90_topk4_logp_shortlist_bf16,
             sm90_tree_verify_accept,
+            triton_fullattn_prefill,
         )
 
         self._ops = ops
@@ -162,7 +181,11 @@ class Turbo4CUDAEngine:
             "build_dyn32": sm90_build_dynamic_tree_32,
             "fa_commit": sm90_fullattn_commit_all8,
             "fa_kv_prep": sm90_fullattn_kv_prep,
+            "fa_q_prep": sm90_fullattn_q_prep,
+            "fa_prefill": triton_fullattn_prefill,
+            "fa_gate": sm90_fullattn_gate_rht128,
             "fa_tree": sm90_fullattn_tree_attn_rht128,
+            "fa_split_kv": sm90_fullattn_split_kv_rht128,
             "fuse_h10_h20": sm90_fuse_h10_h20_rht128,
             "gather_h": sm90_gather_h_bf16,
             "mtp_cat": sm90_mtp_embed_norm_cat_rht128,
@@ -170,11 +193,8 @@ class Turbo4CUDAEngine:
             "verify_accept": sm90_tree_verify_accept,
         }
 
-        self.model_dir = Path(model_dir)
         self.manifest = json.loads((self.model_dir / "manifest.json").read_text())
-        self.device = torch.device(device)
         torch.cuda.set_device(self.device)
-        self.max_seq = int(max_seq)
         self.H = 2560
         self.M_max = 32
         self.B_dyn_max = 8
@@ -245,13 +265,9 @@ class Turbo4CUDAEngine:
                     self.use_humming_mtp = False
 
             self.final_norm_w = fw.get_tensor("final_norm_w").to(device=self.device, dtype=torch.bfloat16).contiguous()
-            inv_freq = fw.get_tensor("inv_freq").to(device=self.device, dtype=torch.float32)
-            rope_scale = float(self.manifest.get("rope_scale", 1.0))
-            pos_all = torch.arange(self.max_seq, device=self.device, dtype=torch.float32)
-            freqs = torch.outer(pos_all, inv_freq)
-            emb = torch.cat([freqs, freqs], dim=-1)
-            self.cos_tab = (emb.cos() * rope_scale).contiguous()
-            self.sin_tab = (emb.sin() * rope_scale).contiguous()
+            self._inv_freq = fw.get_tensor("inv_freq").to(device=self.device, dtype=torch.float32)
+            self._rope_scale = float(self.manifest.get("rope_scale", 1.0))
+            self._set_rope_tables(self.max_seq)
             self.rht_lm = fw.get_tensor("rht.lm_head").to(device=self.device, dtype=torch.float32).contiguous()
 
             self.layers: list[dict[str, Any]] = []
@@ -517,6 +533,27 @@ class Turbo4CUDAEngine:
             return self._humming_mm(x, pk, out=out)
         return self._marlin_mm(x, pk, out=out)
 
+    def _mm_wide_prefill(self, x: torch.Tensor, pk: tuple, schedule: str | None = None) -> torch.Tensor:
+        return self._mm_wide(x, pk, schedule=schedule if x.shape[0] <= self.M_max else None)
+
+    def _mm_out_prefill(self, x: torch.Tensor, pk: tuple, out: torch.Tensor | None = None) -> torch.Tensor:
+        if pk[0] != "humming":
+            return self._marlin_mm(x, pk, out=out)
+        if out is None:
+            out = x.new_empty((x.shape[0], pk[-2]))
+        # The target Humming kernel was audited with exactly 32 rows. Pad only the tail.
+        for start in range(0, x.shape[0], self.M_max):
+            block = x[start : start + self.M_max]
+            dest = out[start : start + self.M_max]
+            if block.shape[0] == self.M_max:
+                self._humming_mm(block, pk, out=dest)
+            else:
+                padded = x.new_zeros((self.M_max, x.shape[1]))
+                padded[:len(block)].copy_(block)
+                self._humming_mm(padded, pk, out=self.delta_buf)
+                dest.copy_(self.delta_buf[:len(block)])
+        return out
+
     def _load_mtp_from_sf(self, fm: Any, pref: str, *, has_3layer_fuse: bool) -> None:
         self.has_3layer_fuse = has_3layer_fuse
         if has_3layer_fuse:
@@ -548,6 +585,95 @@ class Turbo4CUDAEngine:
         self.conv_all.zero_()
         self.base_pos_buf.zero_()
         self.mtp_pos_buf.zero_()
+
+    def _set_rope_tables(self, length: int) -> None:
+        positions = torch.arange(length, device=self.device, dtype=torch.float32)
+        freqs = torch.outer(positions, self._inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self.cos_tab = (emb.cos() * self._rope_scale).contiguous()
+        self.sin_tab = (emb.sin() * self._rope_scale).contiguous()
+
+    def _use_split_kv_decode(self, max_seq: int | None = None) -> bool:
+        capacity = self.max_seq if max_seq is None else max_seq
+        override = os.environ.get("LAMQ_TURBO4_SPLIT_KV")
+        return override == "1" or (override != "0" and capacity > 4096)
+
+    def _alloc_split_kv_buffers(self) -> None:
+        if self.split_acc is not None:
+            return
+        from .fullattn import NUM_SPLITS
+
+        shape = (4, NUM_SPLITS, self.M_max, 4)
+        self.q_prep_buf, self.split_m, self.split_l, self.split_acc = (
+            torch.empty((4, 4 * self.M_max, 256), dtype=torch.bfloat16, device=self.device),
+            torch.empty(shape, dtype=torch.float32, device=self.device),
+            torch.empty(shape, dtype=torch.float32, device=self.device),
+            torch.empty((*shape, 256), dtype=torch.float32, device=self.device),
+        )
+
+    def _decode_attention(self, *args, **kwargs) -> None:
+        if self._use_split_kv_decode():
+            # The first graph warmup allocates these. All layers and later graphs reuse them.
+            self._alloc_split_kv_buffers()
+            self._k["fa_split_kv"](
+                *args, **kwargs, workspace=(self.q_prep_buf, self.split_m, self.split_l, self.split_acc),
+            )
+        else:
+            self._k["fa_tree"](*args, **kwargs)
+
+    def _ensure_seq(self, needed: int, *, preserve: int = 0) -> None:
+        if needed <= self.max_seq:
+            return
+        if needed > self.context_limit:
+            raise ValueError(f"Requested sequence length {needed} exceeds Turbo4 context limit {self.context_limit}")
+        new_max = min(self.context_limit, max(((needed + 255) // 256) * 256, self.max_seq * 2))
+
+        # Captured kernels store both the addresses and the sequence stride of the caches.
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.dense_graph = None
+        self.verify_graphs.clear()
+        self.draft_graphs.clear()
+        self.mtp_sync_graphs.clear()
+        self.max_seq = 0  # A subsequent prefill can retry if an allocation fails.
+        self.graph_pool = torch.cuda.graph_pool_handle()
+        self._set_rope_tables(new_max)
+        cache_names = ("K_all", "V_all", "mtp_K", "mtp_V")
+        for name in cache_names:
+            old = getattr(self, name)
+            if old.shape[-2] == new_max:  # Already resized on a previous allocation attempt.
+                continue
+            new = old.new_zeros((*old.shape[:-2], new_max, old.shape[-1]))
+            if preserve:
+                new[..., :preserve, :].copy_(old[..., :preserve, :])
+            setattr(self, name, new)
+            del old
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        saved = []
+        if preserve:
+            # Capture starts every warmup at zero and can commit at most M_max tokens.
+            prefix = min(preserve, self.M_max)
+            live = [
+                self.S_all, self.conv_all, self.base_pos_buf, self.mtp_pos_buf,
+                self.draft_tok_buf, self.step0_tok4_buf, self.step0_lp4_buf, self.mtp_h0_buf,
+                *(getattr(self, name)[..., :prefix, :] for name in cache_names),
+            ]
+            saved = [(buf, buf.clone()) for buf in live]
+
+        self.max_seq = new_max
+        try:
+            self._capture_default_graphs()
+        except Exception:
+            self.max_seq = 0
+            raise
+        finally:
+            if preserve:
+                for buf, snapshot in saved:
+                    buf.copy_(snapshot)
+            else:
+                self.reset_caches()
 
     def _forward_target_body(self, M: int, *, tree_name: str | None, dynamic_32: bool = False, return_logits: bool = False):
         k = self._k
@@ -582,7 +708,7 @@ class Turbo4CUDAEngine:
                         self.K_tmp_all[slot, :M], self.V_tmp_all[slot, :M],
                         max_seq=self.max_seq, write_to_cache=False,
                     )
-                    k["fa_tree"](
+                    self._decode_attention(
                         qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab,
                         self.K_all[slot], self.V_all[slot],
                         self.K_tmp_all[slot, :M], self.V_tmp_all[slot, :M],
@@ -597,7 +723,7 @@ class Turbo4CUDAEngine:
                         self.K_all[slot], self.V_all[slot],
                         max_seq=self.max_seq, write_to_cache=True,
                     )
-                    k["fa_tree"](
+                    self._decode_attention(
                         qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab,
                         self.K_all[slot], self.V_all[slot],
                         None, None, self.base_pos_buf, self.t1_depth, self.t1_mask,
@@ -710,7 +836,7 @@ class Turbo4CUDAEngine:
                 pos_gpu, depths, self.mtp_K, self.mtp_V,
                 max_seq=self.max_seq, write_to_cache=True,
             )
-            k["fa_tree"](
+            self._decode_attention(
                 qkv, self.mtp_q_norm_w, self.cos_tab, self.sin_tab,
                 self.mtp_K, self.mtp_V, None, None,
                 pos_gpu, depths, anc_mask, self.mtp_o_rht, self.core_buf[:B],
@@ -724,28 +850,34 @@ class Turbo4CUDAEngine:
                 self.mtp_V_tmp[slot_start : slot_start + B],
                 max_seq=self.max_seq, write_to_cache=False,
             )
-            k["fa_tree"](
+            self._decode_attention(
                 qkv, self.mtp_q_norm_w, self.cos_tab, self.sin_tab,
                 self.mtp_K, self.mtp_V, self.mtp_K_tmp, self.mtp_V_tmp,
                 pos_gpu, depths, anc_mask, self.mtp_o_rht, self.core_buf[:B],
                 max_seq=self.max_seq, tree_mode=1,
             )
 
+        self._mtp_post_attention(x, head_mode, out_tk, out_h, out_lp)
+
+    def _mtp_post_attention(self, x: torch.Tensor, head_mode: str, out_tk: torch.Tensor,
+                            out_h: torch.Tensor | None, out_lp: torch.Tensor | None) -> None:
+        B = x.shape[0]
+        k = self._k
+        h = self.h_buf[:B]
         self._mm_mtp_out(self.core_buf[:B], self.mtp_W_o, out=self.delta_buf[:B])
         k["add_rmsnorm_rht128"](x, self.delta_buf[:B], self.mtp_post_norm_w, self.mtp_gu_rht, out=h)
         self._marlin_mm(h, self.mtp_W_gu, out=self.mtp_gu_buf[:B])
         k["silu_mul_rht128"](self.mtp_gu_buf[:B], self.mtp_down_rht, out=self.act_buf[:B])
         self._mm_mtp_out(self.act_buf[:B], self.mtp_W_down, out=self.delta_buf[:B])
-        h_fin = self.h_buf[:B]
-        k["add_rmsnorm_rht128"](x, self.delta_buf[:B], self.mtp_norm_w, self.rht_lm, out=h_fin)
+        k["add_rmsnorm_rht128"](x, self.delta_buf[:B], self.mtp_norm_w, self.rht_lm, out=h)
 
         if head_mode == "sync_top4":
-            lg = self._mm_wide(h_fin[B - 1 : B], self.short32k)
+            lg = self._mm_wide(h[-1:], self.short32k)
             k["topk4_sl"](lg, self.sl32_ids_t, out_tk[:1], out_lp[:1])
             if out_h is not None:
                 out_h[:1].copy_(x[B - 1 : B])
         else:
-            lg = self._mm_wide(h_fin, self.short32k)
+            lg = self._mm_wide(h, self.short32k)
             k["topk4_sl"](lg, self.sl32_ids_t, out_tk[:B], out_lp[:B])
             if out_h is not None:
                 out_h[:B].copy_(x)
@@ -819,27 +951,33 @@ class Turbo4CUDAEngine:
         self.draft_tok_buf[0:1].copy_(self.acc_toks_buf[k_cnt - 1 : k_cnt])
         self.mtp_pos_buf.add_(k_cnt)
 
+    def _capture_graph(self, body, *args, **kwargs) -> torch.cuda.CUDAGraph:
+        self.reset_caches()
+        # Start every warmup at zero so it only writes KV entries saved during growth.
+        for _ in range(3):
+            self.base_pos_buf.zero_()
+            self.mtp_pos_buf.zero_()
+            body(*args, **kwargs)
+        torch.cuda.synchronize(self.device)
+        graph = torch.cuda.CUDAGraph()
+        self.reset_caches()
+        with torch.cuda.graph(graph, pool=self.graph_pool):
+            body(*args, **kwargs)
+        return graph
+
     def _capture_default_graphs(self) -> None:
-        verify_names = ["chain_L8", "chain_L15", "chain_L31", "dyn32"] if self.mtp_variant != "none" else []
-        draft_names = ["dyn32_d5", "dyn32_d6", "dyn32_d7", "dyn32_d8"] if self.mtp_variant != "none" else []
+        capture_spec = self.mtp_variant != "none" and self.max_seq >= self.M_max
+        verify_names = ["chain_L8", "chain_L15", "chain_L31", "dyn32"] if capture_spec else []
+        draft_names = ["dyn32_d5", "dyn32_d6", "dyn32_d7", "dyn32_d8"] if capture_spec else []
 
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
-            self.reset_caches()
-            for _ in range(3):
-                self._forward_target_body(1, tree_name=None)
-            torch.cuda.synchronize(self.device)
-            g1 = torch.cuda.CUDAGraph()
-            self.reset_caches()
-            with torch.cuda.graph(g1, pool=self.graph_pool):
-                self._forward_target_body(1, tree_name=None)
-            self.dense_graph = g1
+            self.dense_graph = self._capture_graph(self._forward_target_body, 1, tree_name=None)
 
             for tname in verify_names:
                 is_dyn = tname == "dyn32"
                 M_u = 32 if is_dyn else self.tree_objs[tname].M
-                self.reset_caches()
                 if is_dyn:
                     c31 = self.trees["chain_L31"]
                     self.dyn_path_nodes.fill_(-1)
@@ -851,45 +989,20 @@ class Turbo4CUDAEngine:
                     self.dyn_anc_mask.copy_(c31["anc_mask"])
                     self.dyn_children.fill_(-1)
                     self.dyn_children[:, 0:1].copy_(c31["tree_children"])
-                for _ in range(3):
-                    self._forward_target_body(M_u, tree_name=(None if is_dyn else tname), dynamic_32=is_dyn)
-                torch.cuda.synchronize(self.device)
-                gt = torch.cuda.CUDAGraph()
-                self.reset_caches()
-                with torch.cuda.graph(gt, pool=self.graph_pool):
-                    self._forward_target_body(M_u, tree_name=(None if is_dyn else tname), dynamic_32=is_dyn)
-                self.verify_graphs[tname] = gt
+                self.verify_graphs[tname] = self._capture_graph(
+                    self._forward_target_body, M_u, tree_name=(None if is_dyn else tname), dynamic_32=is_dyn,
+                )
 
             for tname in draft_names:
-                self.reset_caches()
-                self.mtp_pos_buf[0] = 32
                 self.step0_tok4_buf.fill_(10)
                 self.step0_lp4_buf.copy_(torch.tensor([[-0.1, -2.0, -3.0, -4.0]], device=self.device))
-                for _ in range(3):
-                    self._build_draft_graph_body(tname)
-                torch.cuda.synchronize(self.device)
-                gd = torch.cuda.CUDAGraph()
-                self.reset_caches()
-                self.mtp_pos_buf[0] = 32
-                with torch.cuda.graph(gd, pool=self.graph_pool):
-                    self._build_draft_graph_body(tname)
-                self.draft_graphs[tname] = gd
+                self.draft_graphs[tname] = self._capture_graph(self._build_draft_graph_body, tname)
 
-            if self.mtp_variant != "none":
-                for k_cnt in range(1, 33):
-                    self.reset_caches()
-                    self.mtp_pos_buf[0] = 32
+            if capture_spec:
+                for k_cnt in range(1, self.M_max + 1):
                     self.win_nodes_buf[:k_cnt].copy_(torch.arange(k_cnt, dtype=torch.int32, device=self.device))
                     self.acc_toks_buf[:k_cnt].fill_(10)
-                    for _ in range(3):
-                        self._build_mtp_sync_body(k_cnt)
-                    torch.cuda.synchronize(self.device)
-                    gs = torch.cuda.CUDAGraph()
-                    self.reset_caches()
-                    self.mtp_pos_buf[0] = 32
-                    with torch.cuda.graph(gs, pool=self.graph_pool):
-                        self._build_mtp_sync_body(k_cnt)
-                    self.mtp_sync_graphs[k_cnt] = gs
+                    self.mtp_sync_graphs[k_cnt] = self._capture_graph(self._build_mtp_sync_body, k_cnt)
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
 
@@ -899,6 +1012,91 @@ class Turbo4CUDAEngine:
         probs = torch.softmax(logits_1[0].float() / float(temperature), dim=-1)
         return int(torch.multinomial(probs, num_samples=1, generator=gen).item())
 
+    def _prefill_target_chunk(self, tokens, start, depths, anc3, *, final, save_taps):
+        k = self._k
+        x = self.embed_w.index_select(0, tokens.long())
+        count = x.shape[0]
+        h = torch.empty_like(x)
+        delta = torch.empty_like(x)
+        core = x.new_empty((count, self.core_buf.shape[1]))
+        act = x.new_empty((count, self.act_buf.shape[1]))
+        path = depths.unsqueeze(0)
+        h10 = h20 = None
+        first = self.layers[0]
+        k["add_rmsnorm_rht128"](x, None, first["in_norm_w"], first["rht_attn_in"], out=h)
+
+        for li, rec in enumerate(self.layers):
+            if rec["is_fa"]:
+                slot = rec["fa_slot"]
+                keys, values = self.K_all[slot], self.V_all[slot]
+                qkv = self._mm_wide_prefill(h, rec["W_qkv"], schedule=self.sc_qkv)
+                k["fa_kv_prep"](qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab,
+                                self.base_pos_buf, depths, keys, values, max_seq=self.max_seq, write_to_cache=True)
+                q = k["fa_q_prep"](qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab, start)
+                attn = k["fa_prefill"](q, keys, values, start)
+                k["fa_gate"](attn, qkv, rec["rht_attn_out"], core)
+                del q, attn
+                out_weight = rec["W_o"]
+            else:
+                slot = rec["dn_slot"]
+                qkv = self._mm_wide_prefill(h, rec["W_qkvzba"], schedule=self.sc_qkv)
+                k["dn_tree"](qkv, rec["conv1d_w"], self.conv_all[slot], self.S_all[slot],
+                             rec["A_exp_neg"], rec["dt_bias"], rec["dn_norm_w"], rec["rht_attn_out"],
+                             path, anc3, core_out_fp16=core, update_inplace=True, norm_eps=rec["dn_norm_eps"])
+                out_weight = rec["W_out"]
+            del qkv
+            delta = self._mm_out_prefill(core, out_weight, out=delta)
+            k["add_rmsnorm_rht128"](x, delta, rec["post_norm_w"], rec["rht_mlp_in"], out=h)
+            gu = self._mm_wide_prefill(h, rec["W_gate_up"], schedule=self.sc_gu)
+            k["silu_mul_rht128"](gu, rec["rht_mlp_down"], out=act)
+            del gu
+            delta = self._mm_out_prefill(act, rec["W_down"], out=delta)
+
+            if li + 1 < len(self.layers):
+                nxt = self.layers[li + 1]
+                k["add_rmsnorm_rht128"](x, delta, nxt["in_norm_w"], nxt["rht_attn_in"], out=h)
+                if save_taps and li == 10:
+                    h10 = x.clone()
+                elif save_taps and li == 20:
+                    h20 = x.clone()
+
+        logits = None
+        if final:
+            x[:-1].add_(delta[:-1])
+            k["add_rmsnorm_rht128"](x[-1:], delta[-1:], self.final_norm_w, self.rht_lm, out=h[-1:])
+            logits = self._mm_wide(h[-1:], self.lm_head, schedule=self.sc_lm)[:, :self.vocab_size]
+        else:
+            x.add_(delta)
+        return x, h10, h20, logits
+
+    def _prefill_mtp_chunk(self, x_target, h10, h20, shifted, depths, end, *, final):
+        k = self._k
+        cat = x_target.new_empty((len(shifted), 2 * self.H))
+        h_delta = None
+        if self.has_3layer_fuse:
+            k["fuse_h10_h20"](h10, h20, self.mtp_fuse_rht, cat)
+            h_delta = self._mm_out_prefill(cat, self.mtp_W_fuse)
+        k["mtp_cat"](self.embed_w, shifted, x_target, self.mtp_pre_e_w, self.mtp_pre_h_w,
+                     self.mtp_fc_rht, cat, h_delta=h_delta)
+        x = self._mm_out_prefill(cat, self.mtp_fc)
+        h = torch.empty_like(x)
+        k["add_rmsnorm_rht128"](x, None, self.mtp_in_norm_w, self.mtp_qkv_rht, out=h)
+        qkv = self._marlin_mm(h, self.mtp_W_qkv)
+        k["fa_kv_prep"](qkv, self.mtp_k_norm_w, self.cos_tab, self.sin_tab, self.mtp_pos_buf, depths,
+                        self.mtp_K, self.mtp_V, max_seq=self.max_seq, write_to_cache=True)
+
+        # This one-layer drafter reads only its keys and values across positions.
+        # The final row seeds the first speculative tree with its hidden state and top four tokens.
+        if final:
+            self.mtp_pos_buf.fill_(end - 1)
+            self._decode_attention(
+                qkv[-1:], self.mtp_q_norm_w, self.cos_tab, self.sin_tab, self.mtp_K, self.mtp_V,
+                None, None, self.mtp_pos_buf, self.t1_depth, self.t1_mask, self.mtp_o_rht,
+                self.core_buf[:1], max_seq=self.max_seq, tree_mode=0,
+            )
+            self._mtp_post_attention(x[-1:], "sync_top4", self.step0_tok4_buf, self.mtp_h0_buf, self.step0_lp4_buf)
+        self.mtp_pos_buf.fill_(end)
+
     def prefill(
         self,
         prompt_ids: list[int],
@@ -906,56 +1104,106 @@ class Turbo4CUDAEngine:
         sync_mtp: bool = True,
         temperature: float = 0.0,
         gen: torch.Generator | None = None,
+        prefill_chunk: int | None = None,
     ) -> int:
-        self.reset_caches()
         T = len(prompt_ids)
-        h31_l, h10_l, h20_l = ([], [], []) if sync_mtp else (None, None, None)
-        last_lg = None
-        for t in range(T):
-            self.draft_tok_buf[0] = prompt_ids[t]
-            if temperature > 0.0 and t == T - 1:
-                last_lg = self._forward_target_body(1, tree_name=None, return_logits=True)
-            else:
-                assert self.dense_graph is not None
-                self.dense_graph.replay()
-            if sync_mtp:
-                assert h31_l is not None
-                h31_l.append(self.x_buf[0].clone())
-                if self.has_3layer_fuse:
-                    assert h10_l is not None and h20_l is not None
-                    h10_l.append(self.h10_buf[0].clone())
-                    h20_l.append(self.h20_buf[0].clone())
-        if temperature > 0.0 and last_lg is not None:
-            curr_tok = self._sample_token(last_lg, temperature, gen)
-        else:
-            curr_tok = int(self.argmax_buf[0].item())
+        if not T:
+            raise ValueError("Turbo4 prefill requires a nonempty prompt")
+        if T > self.context_limit:
+            raise ValueError(f"Requested sequence length {T} exceeds Turbo4 context limit {self.context_limit}")
+        if prefill_chunk is None:
+            prefill_chunk = int(os.environ.get("LAMQ_TURBO4_PREFILL_CHUNK", "256"))
+        chunk = max(1, prefill_chunk)
+        self._ensure_seq(min(T + 64, self.context_limit), preserve=0)
+        self.reset_caches()
+        sync_mtp = sync_mtp and self.mtp_variant != "none"
+        if T == 1 or chunk == 1:
+            return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen)
 
-        if sync_mtp and self.mtp_variant != "none":
-            assert h31_l is not None
-            h31_all = torch.stack(h31_l, dim=0)
-            h10_all = torch.stack(h10_l, dim=0) if self.has_3layer_fuse else None
-            h20_all = torch.stack(h20_l, dim=0) if self.has_3layer_fuse else None
-            shifted = torch.tensor(prompt_ids[1:] + [curr_tok], dtype=torch.int32, device=self.device)
-            for s0 in range(0, T, 16):
-                s1 = min(T, s0 + 16)
+        depths = torch.arange(min(chunk, T), dtype=torch.int32, device=self.device)
+        # One path owns each head. Each step reads the three live convolution slots
+        # updated by that same thread at the previous step.
+        anc3 = self.t1_anc3.expand(len(depths), 3).contiguous()
+        for start in range(0, T, chunk):
+            end = min(start + chunk, T)
+            count = end - start
+            final = end == T
+            ids = prompt_ids[start:end]
+            if sync_mtp:
+                ids.append(0 if final else prompt_ids[end])
+            tokens = torch.tensor(ids, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+            x, h10, h20, logits = self._prefill_target_chunk(
+                tokens[:count], start, depths[:count], anc3[:count], final=final,
+                save_taps=sync_mtp and self.has_3layer_fuse,
+            )
+            self.base_pos_buf.fill_(end)
+            if final:
+                if temperature > 0.0:
+                    curr_tok = self._sample_token(logits, temperature, gen)
+                else:
+                    self._k["argmax_bf16"](logits, self.argmax_buf[:1])
+                    curr_tok = int(self.argmax_buf[0].item())
+            if sync_mtp:
+                if final:
+                    tokens[-1] = curr_tok
+                self._prefill_mtp_chunk(x, h10, h20, tokens[1:], depths[:count], end, final=final)
+            del x, h10, h20
+        if sync_mtp:
+            self.draft_tok_buf[0] = curr_tok
+        return curr_tok
+
+    def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen) -> int:
+        T = len(prompt_ids)
+        block_size = 16
+        if sync_mtp:
+            h31_blk = self.x_buf.new_empty((block_size, self.H))
+            tok_blk = self.draft_tok_buf.new_empty((block_size,))
+            if self.has_3layer_fuse:
+                h10_blk = torch.empty_like(h31_blk)
+                h20_blk = torch.empty_like(h31_blk)
+
+        last_lg = None
+        for s0 in range(0, T, block_size):
+            s1 = min(s0 + block_size, T)
+            for t in range(s0, s1):
+                self.draft_tok_buf[0] = prompt_ids[t]
+                if temperature > 0.0 and t == T - 1:
+                    last_lg = self._forward_target_body(1, tree_name=None, return_logits=True)
+                else:
+                    assert self.dense_graph is not None
+                    self.dense_graph.replay()
+                if sync_mtp:
+                    b = t - s0
+                    h31_blk[b].copy_(self.x_buf[0])
+                    if self.has_3layer_fuse:
+                        h10_blk[b].copy_(self.h10_buf[0])
+                        h20_blk[b].copy_(self.h20_buf[0])
+
+            if s1 == T:
+                curr_tok = (self._sample_token(last_lg, temperature, gen) if last_lg is not None
+                            else int(self.argmax_buf[0].item()))
+            if sync_mtp:
                 cnt = s1 - s0
+                shifted = prompt_ids[s0 + 1 : s1 + 1]
+                if s1 == T:
+                    shifted.append(curr_tok)
+                tok_blk[:cnt].copy_(torch.tensor(shifted, dtype=torch.int32, device="cpu"), non_blocking=True)
                 self.mtp_pos_buf[0] = s0
                 h_delta = None
                 if self.has_3layer_fuse:
-                    assert h10_all is not None and h20_all is not None
                     self._k["fuse_h10_h20"](
-                        h10_all[s0:s1].contiguous(), h20_all[s0:s1].contiguous(),
-                        self.mtp_fuse_rht, self.mtp_cat_buf[:cnt],
+                        h10_blk[:cnt], h20_blk[:cnt], self.mtp_fuse_rht, self.mtp_cat_buf[:cnt],
                     )
                     self._mm_mtp_out(self.mtp_cat_buf[:cnt], self.mtp_W_fuse, out=self.mtp_fuse_delta[:cnt])
                     h_delta = self.mtp_fuse_delta[:cnt]
                 self._mtp_step_static(
-                    h31_all[s0:s1].contiguous(), shifted[s0:s1].contiguous(), self.mtp_pos_buf,
+                    h31_blk[:cnt], tok_blk[:cnt], self.mtp_pos_buf,
                     self.causal_depths[cnt - 1], self.causal_masks[cnt - 1],
                     write_to_cache=True, slot_start=0, head_mode="sync_top4",
                     out_tk=self.step0_tok4_buf, out_h=self.mtp_h0_buf, out_lp=self.step0_lp4_buf,
                     h_delta=h_delta,
                 )
+        if sync_mtp:
             self.mtp_pos_buf[0] = T
             self.draft_tok_buf[0] = curr_tok
         return curr_tok
@@ -970,9 +1218,16 @@ class Turbo4CUDAEngine:
         temperature: float = 0.0,
         seed: int | None = None,
         stats_out: dict[str, Any] | None = None,
+        prefill_chunk: int | None = None,
     ) -> Iterator[int]:
         """Yield generated token IDs live (including EOS when generated)."""
         ids = [int(x) for x in prompt_ids]
+        cur_pos = len(ids)
+        if not ids or max_tokens < 1:
+            raise ValueError("Turbo4 generation requires a nonempty prompt and a positive token count")
+        requested = cur_pos + max_tokens
+        if requested > self.context_limit:
+            raise ValueError(f"Requested sequence length {requested} exceeds Turbo4 context limit {self.context_limit}")
         eos = set(eos_ids) if eos_ids else set()
         use_spec = (mode != "dense") and (self.mtp_variant != "none") and (temperature == 0.0)
         gen = None
@@ -982,44 +1237,65 @@ class Turbo4CUDAEngine:
 
         torch.cuda.synchronize(self.device)
         t_p0 = time.perf_counter()
-        curr_tok = self.prefill(ids, sync_mtp=use_spec, temperature=temperature, gen=gen)
+        curr_tok = self.prefill(ids, sync_mtp=use_spec, temperature=temperature, gen=gen, prefill_chunk=prefill_chunk)
         torch.cuda.synchronize(self.device)
         prefill_s = time.perf_counter() - t_p0
+        if stats_out is not None:
+            stats_out.update(prefill_seconds=prefill_s, mtp_variant=self.mtp_variant,
+                             mode=("autospec32" if use_spec else "dense"))
 
         yield curr_tok
         emitted = 1
         if curr_tok in eos or emitted >= max_tokens:
-            if stats_out is not None:
-                stats_out.update(prefill_seconds=prefill_s, mtp_variant=self.mtp_variant, mode=("autospec32" if use_spec else "dense"))
             return
 
-        if not use_spec:
-            while emitted < max_tokens:
-                self.draft_tok_buf[0] = curr_tok
-                if temperature > 0.0:
-                    lg = self._forward_target_body(1, tree_name=None, return_logits=True)
-                    curr_tok = self._sample_token(lg, temperature, gen)
-                else:
-                    assert self.dense_graph is not None
-                    self.dense_graph.replay()
-                    curr_tok = int(self.argmax_buf[0].item())
-                yield curr_tok
-                emitted += 1
-                if curr_tok in eos:
-                    break
-            if stats_out is not None:
-                stats_out.update(prefill_seconds=prefill_s, mtp_variant=self.mtp_variant, mode="dense")
-            return
-
-        lookup = _SuffixLookup()
-        lookup.reset(ids + [curr_tok])
+        lookup = _SuffixLookup() if use_spec else None
+        if lookup is not None:
+            lookup.reset(ids + [curr_tok])
         ema_k = 3.5
         cycles = 0
         fast_hits = 0
         spec_emitted = 0
 
+        growth_headroom = self.M_max + 8
+        first_growth_pos = self.max_seq - growth_headroom + 1
+        # Only guard bursts when this request will reach a change of attention kernel.
+        # The final output token needs no decode step of its own.
+        split_at = None
+        if (use_spec and first_growth_pos < requested - 1 and not self._use_split_kv_decode()
+                and self._use_split_kv_decode(self.context_limit)):
+            split_at = first_growth_pos
+
         try:
             while emitted < max_tokens:
+                if cur_pos + growth_headroom > self.max_seq:
+                    self._ensure_seq(min(self.context_limit, cur_pos + 4096), preserve=cur_pos)
+                    split_at = None
+                before_switch = split_at is not None and cur_pos + self.M_max > split_at
+                # A full tree can touch 32 slots even when only one more token was requested.
+                if lookup is None or cur_pos + self.M_max > self.max_seq or before_switch:
+                    self.draft_tok_buf[0] = curr_tok
+                    if temperature > 0.0:
+                        lg = self._forward_target_body(1, tree_name=None, return_logits=True)
+                        curr_tok = self._sample_token(lg, temperature, gen)
+                    else:
+                        assert self.dense_graph is not None
+                        self.dense_graph.replay()
+                        curr_tok = int(self.argmax_buf[0].item())
+                    cur_pos += 1
+                    emitted += 1
+                    yield curr_tok
+                    if curr_tok in eos:
+                        break
+                    if before_switch:
+                        # The dense graph produced target row 0. Sync it as a one-node win
+                        # so the draft can resume with the committed prefix after growth.
+                        self.win_nodes_buf[:1].zero_()
+                        self.acc_toks_buf[:1].copy_(self.argmax_buf[:1])
+                        self.mtp_sync_graphs[1].replay()
+                        lookup.extend([curr_tok])
+                    continue
+
                 cycles += 1
                 lk_long = lookup.query_long(min_len=6, max_len=31)
                 if lk_long is not None:
@@ -1048,6 +1324,8 @@ class Turbo4CUDAEngine:
                 pack = self.sync_pack_buf[:33].tolist()
                 k_acc = int(pack[0])
                 acc_list = [int(x) for x in pack[1 : 1 + k_acc]]
+                cur_pos += k_acc
+                curr_tok = acc_list[-1]
                 hit_stop = False
                 for tok_v in acc_list:
                     yield tok_v
@@ -1064,13 +1342,10 @@ class Turbo4CUDAEngine:
                     break
                 self.mtp_sync_graphs[k_acc].replay()
         finally:
-            if stats_out is not None:
+            if stats_out is not None and use_spec:
                 stats_out.update(
-                    prefill_seconds=prefill_s,
                     draft_checks=cycles,
                     accepted_tokens=max(0, spec_emitted - cycles),
                     tokens_per_check=round(spec_emitted / max(1, cycles), 3) if cycles else 1.0,
                     lookup_hit_pct=round(100.0 * fast_hits / max(1, cycles), 1) if cycles else 0.0,
-                    mtp_variant=self.mtp_variant,
-                    mode="autospec32",
                 )

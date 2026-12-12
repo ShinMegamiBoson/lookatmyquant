@@ -2,17 +2,18 @@
 
 A port of the format as `runtime_mlx/inkling/kernels.py` and `model.py` define it:
 
-- Trellis codes (`ht1..ht3`, `rtr1..rtr4`): each row is a little-endian stream of uint32 words. For the group of `g`
-  columns starting at column `j` (last column `j + g - 1`), the 12-bit state is the window starting at bit
-  `(n - 1 - last) * k`. Bits past the last word read as zero. The table index is the state itself (`rtr*`) or
-  `(state * 0x9E3779B1 mod 2^32) >> (32 - log2 K)` (`ht*`). The group's `g` values are `lut[idx]`, times the row scale.
-- Lloyd-Max codes (`lm6`, `lm8`): one index per weight, row-major; `lm6` packs 4 indices into 3 bytes. The value is
+- Each trellis row is a little-endian stream of uint32 words, zero-extended at the high end. The 12-bit state for a
+  scalar `rtr*` weight starts above all the bits assigned to later columns by its repeating step widths. It indexes
+  the 4,096-entry table directly. For a fixed-width hashed group ending at column `last`, the state starts at
+  `(n - 1 - last) * k` and indexes the table via `(state * 0x9E3779B1 mod 2^32) >> (32 - log2 K)`.
+  Both decoders multiply the table values by the row scale in float32.
+- Lloyd-Max codes (`lm4`, `lm5`, `lm6`, `lm8`): one index per weight in a little-endian bit stream. The value is
   `levels[idx]` times the row scale.
 - NVFP4 experts (format id 7, upstream 5106923): row-major E2M1 nibbles, low nibble first (`[E, m, n/2]` uint8), one
   E4M3 scale byte per 16 weights (`[E, m, n/16]`) and one float32 outer scale per expert. They read the activation
   WITHOUT the Hadamard rotation that trellis experts get.
 - Randomized Hadamard transforms: a linear computes `y = rht_out(rht_in(x, signs_in) @ Q.T, signs_out)`, with the
-  output rotation only when the meta says `out_rot`. Experts and the LM head use only the input rotation.
+  output rotation when requested. Trellis experts optionally rotate their outputs before activation or combination.
 
 Everything here is plain PyTorch and meant to be exact, not fast.
 """
@@ -24,7 +25,10 @@ from functools import lru_cache
 import numpy as np
 import torch
 
-from ..format_metadata import E2M1, EXPERT_FIDS, FMT_PARAMS, HASH_MULT_U32, ID_TO_FMT, NVFP4_FID, e4m3_table_np
+from ..format_metadata import (
+    E2M1, EXPERT_FIDS, FMT_PARAMS, HASH_MULT_U32, ID_TO_FMT, NVFP4_FID, PERIODIC_RTR_KSEQ,
+    e4m3_table_np, is_rtr_fmt, rtr_period_offsets, rtr_wpr,
+)
 
 _MASK32 = 0xFFFFFFFF
 
@@ -145,14 +149,21 @@ def rht_out(y: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 # ----------------------------------------------------------------------------- Code decoders
 
-def trellis_states(codes: torch.Tensor, n: int, k: int, g: int) -> torch.Tensor:
-    """12-bit states `[..., m, n // g]` (int64) from codes `[..., m, n*k/32]` (int32 or uint32 bit patterns)."""
+def trellis_states(codes: torch.Tensor, n: int, k: int | str, g: int) -> torch.Tensor:
+    """Extract 12-bit states from the reversed stream, zero-extending each row independently."""
+    if isinstance(k, str):
+        steps = PERIODIC_RTR_KSEQ[k]
+        wpr = rtr_wpr(n, k)
+        base = torch.arange(n // len(steps) - 1, -1, -1, device=codes.device) * sum(steps)
+        bp = base if len(steps) == 1 else torch.stack([base + off for off in rtr_period_offsets(steps)], dim=1).reshape(n)
+    else:
+        wpr = (n * k) // 32
+        last = torch.arange(g - 1, n, g, device=codes.device, dtype=torch.int64)
+        bp = (n - 1 - last) * k
     w = codes.to(torch.int64) & _MASK32
-    wpr = w.shape[-1]
-    assert wpr == (n * k) // 32, (wpr, n, k)
+    if w.shape[-1] != wpr:
+        raise ValueError(f"Expected {wpr} words per row, got {w.shape[-1]}")
     w = torch.cat([w, torch.zeros_like(w[..., :1])], dim=-1)  # bits past the end read as zero
-    last = torch.arange(g - 1, n, g, device=codes.device, dtype=torch.int64)
-    bp = (n - 1 - last) * k
     wi, off = bp >> 5, bp & 31
     pair = w[..., wi] | (w[..., wi + 1] << 32)
     return (pair >> off) & 4095
@@ -168,17 +179,27 @@ def trellis_indices(states: torch.Tensor, K: int, hash_mult: int) -> torch.Tenso
 def decode_trellis(codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, n: int, fmt: str) -> torch.Tensor:
     """Dense `Q * scale` `[..., m, n]` in float32 (still in the rotated basis)."""
     k, g, K, hmult = FMT_PARAMS[fmt]
-    idx = trellis_indices(trellis_states(codes, n, k, g), K, hmult)
+    idx = trellis_indices(trellis_states(codes, n, fmt if is_rtr_fmt(fmt) else k, g), K, hmult)
     vals = lut.float().reshape(K, g)[idx]  # [..., m, n/g, g]
     W = vals.reshape(*idx.shape[:-1], n)
     return W * scales.float()[..., None]
 
 
 def lm_indices(codes: torch.Tensor, m: int, n: int, k: int) -> torch.Tensor:
-    """Lloyd-Max indices `[m, n]` (int64) from the flat uint8 code bytes."""
-    c = codes.reshape(-1).to(torch.int64) & 0xFF
+    """Lloyd-Max indices `[m, n]` (int64) from packed code bytes/words (`k` in 4, 5, 6, 8)."""
+    if k == 5:
+        u = (codes.view(torch.int32).reshape(m, -1).to(torch.int64) & _MASK32)
+        u = torch.cat([u, torch.zeros_like(u[:, :1])], dim=-1)
+        bp = torch.arange(n, device=codes.device, dtype=torch.int64) * 5
+        wi, off = bp >> 5, bp & 31
+        pair = u[:, wi] | (u[:, wi + 1] << 32)
+        return (pair >> off) & 31
+    c = codes.reshape(-1).view(torch.uint8).to(torch.int64)
     if k == 8:
         return c.reshape(m, n)
+    if k == 4:
+        idx = torch.stack([c & 15, (c >> 4) & 15], dim=-1)
+        return idx.reshape(m, n)
     assert k == 6, k
     t = c.reshape(-1, 3)
     v = t[:, 0] | (t[:, 1] << 8) | (t[:, 2] << 16)
@@ -203,9 +224,20 @@ def effective_weight(Q: torch.Tensor, signs_in: torch.Tensor, signs_out: torch.T
 
 # ----------------------------------------------------------------------------- NVFP4 (experts)
 
+_NVFP4_TABLES_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def nvfp4_tables(device) -> tuple[torch.Tensor, torch.Tensor]:
-    """(e2m1 float32[16], e4m3 float32[256]) on `device`."""
-    return torch.tensor(E2M1, dtype=torch.float32, device=device), torch.from_numpy(e4m3_table_np()).to(device)
+    """(e2m1 float32[16], e4m3 float32[256]) cached on `device` (CUDA-graph safe)."""
+    key = str(torch.device(device))
+    hit = _NVFP4_TABLES_CACHE.get(key)
+    if hit is None:
+        hit = (
+            torch.tensor(E2M1, dtype=torch.float32, device=device),
+            torch.from_numpy(e4m3_table_np()).to(device),
+        )
+        _NVFP4_TABLES_CACHE[key] = hit
+    return hit
 
 
 def decode_nvfp4(codes: torch.Tensor, scales: torch.Tensor, outer: torch.Tensor) -> torch.Tensor:

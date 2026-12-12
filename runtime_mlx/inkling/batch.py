@@ -53,7 +53,6 @@ from .fast_kernels import (
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
-    swiglu_rht_1152_fast,
 )
 from .generate import (
     FORCED_THINK_EXIT as THINK_CLOSE_IDS,
@@ -1496,17 +1495,15 @@ def forward_batched(
             gu_plan = dn_plan = None
             sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
 
-        need_dn_raw = moe.dn_unified.has_nvfp4
-        y_gu = moe.gu_unified(x_rot_gu, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=dyn, x_raw_f16=h_mlp_f16)
-        if need_dn_raw:
-            act_rot, act_raw = swiglu_rht_1152_fast(y_gu, moe.dn_signs_in, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat if dyn else None, also_raw=True)
-        else:
-            act_rot = swiglu_rht_1152_fast(y_gu, moe.dn_signs_in, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat if dyn else None)
-            act_raw = None
-        y_dn = moe.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=dyn, x_raw_f16=act_raw)
-
+        y_dn = moe._project_fast(h_mlp_f16, x_rot_gu, eids_flat, sc, gu_plan, dn_plan, dyn)
         pm_prev = _gather_conv(c_slot, 3)
-        if single_pf:
+        if moe.dn_signs_out is not None:
+            raw_sum = moe._sum_fast(y_dn, eids_flat, w_norm, dyn).reshape(B, K, 2304)
+            if single_pf:
+                out, new_pm = short_conv4_res_fused(pm_prev, raw_sum, L.post_mlp_conv_w, K, 2304, residual=residual)
+            else:
+                out, new_pm = short_conv4_res_batched(pm_prev, raw_sum, L.post_mlp_conv_w, B, K, 2304, residual=residual)
+        elif single_pf:
             out, new_pm, raw_sum_1 = moe_wsum_sconv4_res_fused(y_dn, w_norm, pm_prev, L.post_mlp_conv_w, residual, K)
             raw_sum = raw_sum_1.reshape(1, K, 2304) if record_spec else None
         else:

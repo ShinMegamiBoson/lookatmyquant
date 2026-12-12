@@ -1,16 +1,28 @@
 """Mega-Fused SM90 CUDA C++ Kernels for FullAttn (8 layers + MTP layer), Tree Verify & Argmax:
-1. `sm90_fullattn_kv_prep`: Qwen3.5 zero-centered K-RMSNorm + 64-dim partial RoPE + V copy to K_tmp/V_tmp (or K_cache/V_cache for M=1).
+1. `sm90_fullattn_kv_prep`: Qwen3.5 zero-centered K-RMSNorm + 64-dim partial RoPE + V copy to temporary or persistent KV storage.
 2. `sm90_fullattn_tree_attn_rht128`: Fused Q-RMSNorm + 64-dim partial RoPE + tree-masked GQA decode (past KV cache + tree ancestors)
    + sigmoid gate + optional Block-128 RHT -> fp16!
 3. `sm90_fullattn_commit_all8`: Single-launch 8-layer KV commit along winning accepted tree path (~3 us!).
 4. `sm90_tree_verify_accept`: Single-warp GPU greedy tree verifier (0 CPU loops!).
 5. `sm90_argmax_bf16`: Fast GPU argmax over `[M, V]` bf16 logits (~5 us!).
+
+Chunked prefill uses the same query preparation and output gate around tiled causal attention.
+Long-context decode groups queries sharing a KV head and splits the prefix by absolute tile number.
 """
 from __future__ import annotations
 
 from typing import Any
 
 import torch
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+NUM_SPLITS = 32
+_DECODE_TILE = 64
 
 _TURBO_FULLATTN_SRC = r"""
 typedef unsigned int uint32_t;
@@ -56,7 +68,7 @@ __device__ __forceinline__ void warp_hadamard_128(float& v0, float& v1, float& v
 
 // ---------------------------------------------------------------------------
 // 1. KV Prep: K zero-centered RMSNorm + 64-dim partial RoPE + V copy
-//    Grid: (4, M), Block: (64,) -> 4 elements per thread across head_dim=256!
+//    Grid: (M, 4), Block: (64,) -> 4 elements per thread across head_dim=256!
 //    If write_to_cache == 1: writes straight to K_cache[kv_h, base_pos + node_depth[m]]!
 //    Else: writes to K_tmp[m, kv_h, :] and V_tmp[m, kv_h, :]!
 // ---------------------------------------------------------------------------
@@ -73,8 +85,8 @@ extern "C" __global__ void sm90_fullattn_kv_prep(
 ) {
     __shared__ float s_k[256];
     __shared__ float s_sum[4];
-    const int kv_h = blockIdx.x;   // 0..3
-    const int m = blockIdx.y;      // 0..M-1
+    const int m = blockIdx.x;      // the sequence dimension can exceed 65,535
+    const int kv_h = blockIdx.y;   // 0..3
     const int tid = threadIdx.x;   // 0..63
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -162,6 +174,160 @@ __device__ __forceinline__ uint2 pack_h16x4(float f0, float f1, float f2, float 
     return u;
 }
 
+// One warp prepares one query head. The original decode keeps FP32 registers;
+// the tensor-core paths round once when writing BF16 queries.
+__device__ __forceinline__ void prepare_q_head(
+    const uint16_t* q_src, const uint16_t* QW_bf16, const float* COS_TAB,
+    const float* SIN_TAB, int pos, float eps,
+    float& q0, float& q1, float& q2, float& q3, float& q4, float& q5, float& q6, float& q7
+) {
+    const int lane = threadIdx.x & 31;
+    const int d0 = lane * 4, d1 = 128 + d0;
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(q_src + d0), q0, q1, q2, q3);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(q_src + d1), q4, q5, q6, q7);
+
+    float sq = q0*q0 + q1*q1 + q2*q2 + q3*q3 + q4*q4 + q5*q5 + q6*q6 + q7*q7;
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+    const float rstd = rsqrtf(sq * 0.00390625f + eps);
+
+    float w0, w1, w2, w3, w4, w5, w6, w7;
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(QW_bf16 + d0), w0, w1, w2, w3);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(QW_bf16 + d1), w4, w5, w6, w7);
+    q0 *= rstd * (1.0f + w0); q1 *= rstd * (1.0f + w1);
+    q2 *= rstd * (1.0f + w2); q3 *= rstd * (1.0f + w3);
+    q4 *= rstd * (1.0f + w4); q5 *= rstd * (1.0f + w5);
+    q6 *= rstd * (1.0f + w6); q7 *= rstd * (1.0f + w7);
+
+    {
+        float p0 = __shfl_xor_sync(0xFFFFFFFFu, q0, 8);
+        float p1 = __shfl_xor_sync(0xFFFFFFFFu, q1, 8);
+        float p2 = __shfl_xor_sync(0xFFFFFFFFu, q2, 8);
+        float p3 = __shfl_xor_sync(0xFFFFFFFFu, q3, 8);
+        if (lane < 16) {
+            const int r_off = (lane & 7) * 4;
+            const float c0 = COS_TAB[(uint64_t)pos * 64 + r_off + 0];
+            const float c1 = COS_TAB[(uint64_t)pos * 64 + r_off + 1];
+            const float c2 = COS_TAB[(uint64_t)pos * 64 + r_off + 2];
+            const float c3 = COS_TAB[(uint64_t)pos * 64 + r_off + 3];
+            const float s0 = SIN_TAB[(uint64_t)pos * 64 + r_off + 0];
+            const float s1 = SIN_TAB[(uint64_t)pos * 64 + r_off + 1];
+            const float s2 = SIN_TAB[(uint64_t)pos * 64 + r_off + 2];
+            const float s3 = SIN_TAB[(uint64_t)pos * 64 + r_off + 3];
+            if (lane < 8) {
+                q0 = q0 * c0 - p0 * s0; q1 = q1 * c1 - p1 * s1;
+                q2 = q2 * c2 - p2 * s2; q3 = q3 * c3 - p3 * s3;
+            } else {
+                q0 = q0 * c0 + p0 * s0; q1 = q1 * c1 + p1 * s1;
+                q2 = q2 * c2 + p2 * s2; q3 = q3 * c3 + p3 * s3;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void store_q_head(
+    uint16_t* dst, float q0, float q1, float q2, float q3,
+    float q4, float q5, float q6, float q7
+) {
+    *reinterpret_cast<uint2*>(dst)       = pack_bf16x4(q0, q1, q2, q3);
+    *reinterpret_cast<uint2*>(dst + 128) = pack_bf16x4(q4, q5, q6, q7);
+}
+
+extern "C" __global__ void sm90_fullattn_q_prep(
+    const uint16_t* QKV, const uint16_t* QW, const float* COS_TAB, const float* SIN_TAB,
+    uint16_t* Q, int C, int start_pos, float eps
+) {
+    const int m = blockIdx.x, hq = blockIdx.y;
+    const int d0 = threadIdx.x * 4;
+    const uint16_t* q_src = QKV + (uint64_t)m * 10240 + hq * 512;
+    float q0, q1, q2, q3, q4, q5, q6, q7;
+    prepare_q_head(q_src, QW, COS_TAB, SIN_TAB, start_pos + m, eps,
+                   q0, q1, q2, q3, q4, q5, q6, q7);
+    uint16_t* dst = Q + ((uint64_t)hq * C + m) * 256 + d0;
+    store_q_head(dst, q0, q1, q2, q3, q4, q5, q6, q7);
+}
+
+extern "C" __global__ void sm90_fullattn_q_prep_dynamic(
+    const uint16_t* QKV, const uint16_t* QW, const float* COS_TAB, const float* SIN_TAB,
+    const int* BASE_POS, const int* DEPTH, uint16_t* Q, int rows_per_head, float eps
+) {
+    const int m = blockIdx.x, hq = blockIdx.y;
+    const int row = (hq >> 2) * rows_per_head + m * 4 + (hq & 3);
+    float q0, q1, q2, q3, q4, q5, q6, q7;
+    prepare_q_head(QKV + (uint64_t)m * 10240 + hq * 512, QW, COS_TAB, SIN_TAB,
+                   BASE_POS[0] + DEPTH[m], eps, q0, q1, q2, q3, q4, q5, q6, q7);
+    store_q_head(Q + row * 256 + threadIdx.x * 4, q0, q1, q2, q3, q4, q5, q6, q7);
+}
+
+// Each warp applies the gate and optional signed Hadamard transform to 128 channels.
+__device__ __forceinline__ void store_gated_half(
+    float o0, float o1, float o2, float o3, const uint16_t* g_src, const float* SIGNS_O,
+    uint16_t* OUT_16, int m, int hq, int d, int do_rht, int out_bf16
+) {
+    float g0, g1, g2, g3;
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(g_src + d), g0, g1, g2, g3);
+    o0 /= (1.0f + expf(-g0)); o1 /= (1.0f + expf(-g1));
+    o2 /= (1.0f + expf(-g2)); o3 /= (1.0f + expf(-g3));
+
+    const int off = hq * 256 + d;
+    if (do_rht) {
+        float4 s = *reinterpret_cast<const float4*>(SIGNS_O + off);
+        o0 *= s.x; o1 *= s.y; o2 *= s.z; o3 *= s.w;
+        warp_hadamard_128(o0, o1, o2, o3);
+    }
+    uint16_t* dst = OUT_16 + (uint64_t)m * 4096 + off;
+    *reinterpret_cast<uint2*>(dst) = out_bf16 ? pack_bf16x4(o0, o1, o2, o3) : pack_h16x4(o0, o1, o2, o3);
+}
+
+extern "C" __global__ void sm90_fullattn_gate_rht128(
+    const uint16_t* ATTN, const uint16_t* QKV, const float* SIGNS_O, uint16_t* OUT
+) {
+    const int m = blockIdx.x, hq = blockIdx.y;
+    const int d = threadIdx.x * 4;  // two warps, one per half head
+    const uint16_t* attn_src = ATTN + ((uint64_t)m * 16 + hq) * 256 + d;
+    const uint16_t* g_src = QKV + (uint64_t)m * 10240 + hq * 512 + 256;
+    float o0, o1, o2, o3;
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(attn_src), o0, o1, o2, o3);
+    store_gated_half(o0, o1, o2, o3, g_src, SIGNS_O, OUT, m, hq, d, SIGNS_O != nullptr, 1);
+}
+
+extern "C" __global__ void sm90_fullattn_split_reduce_rht128(
+    const float* MAXIMA, const float* SUMS, const float* ACC, const uint16_t* QKV,
+    const float* SIGNS_O, uint16_t* OUT, int splits, int rows_per_head, int out_bf16
+) {
+    const int m = blockIdx.x, hq = blockIdx.y, d = threadIdx.x * 4;
+    const int row = (hq >> 2) * splits * rows_per_head + m * 4 + (hq & 3);
+    float gm = __int_as_float(0xff800000);  // Empty split slots have maximum -infinity.
+    for (int s = 0; s < splits; ++s) gm = fmaxf(gm, MAXIMA[row + s * rows_per_head]);
+
+    float denom = 0.0f;
+    float4 lo = make_float4(0, 0, 0, 0), hi = make_float4(0, 0, 0, 0);
+    for (int s = 0; s < splits; ++s) {
+        const int i = row + s * rows_per_head;
+        const float l = SUMS[i];
+        if (l > 0.0f) {
+            const float w = expf(MAXIMA[i] - gm);
+            denom = fmaf(l, w, denom);
+            const float* a = ACC + i * 256 + d;
+            const float4 x = *reinterpret_cast<const float4*>(a);
+            const float4 y = *reinterpret_cast<const float4*>(a + 128);
+            lo.x = fmaf(x.x, w, lo.x); lo.y = fmaf(x.y, w, lo.y);
+            lo.z = fmaf(x.z, w, lo.z); lo.w = fmaf(x.w, w, lo.w);
+            hi.x = fmaf(y.x, w, hi.x); hi.y = fmaf(y.y, w, hi.y);
+            hi.z = fmaf(y.z, w, hi.z); hi.w = fmaf(y.w, w, hi.w);
+        }
+    }
+    const float inv = 1.0f / fmaxf(denom, 1e-12f);
+    const uint16_t* gate = QKV + (uint64_t)m * 10240 + hq * 512 + 256;
+    store_gated_half(lo.x * inv, lo.y * inv, lo.z * inv, lo.w * inv,
+                     gate, SIGNS_O, OUT, m, hq, d, SIGNS_O != nullptr, out_bf16);
+    store_gated_half(hi.x * inv, hi.y * inv, hi.z * inv, hi.w * inv,
+                     gate, SIGNS_O, OUT, m, hq, d + 128, SIGNS_O != nullptr, out_bf16);
+}
+
 // ---------------------------------------------------------------------------
 // 2. 8-WARP SPLIT-KV Fused Q-RMSNorm + Partial RoPE + Tree-Masked Online-Softmax GQA
 //    + Sigmoid Gate + Block-128 RHT -> bf16 (or fp16)!
@@ -202,53 +368,11 @@ extern "C" __global__ void sm90_fullattn_tree_attn_rht128(
     const uint16_t* q_src = QKV_bf16 + (uint64_t)m * 10240 + hq * 512;
     const uint16_t* g_src = q_src + 256;
 
-    float q0, q1, q2, q3, q4, q5, q6, q7;
-    unpack_bf16x4(*reinterpret_cast<const uint2*>(q_src + d0), q0, q1, q2, q3);
-    unpack_bf16x4(*reinterpret_cast<const uint2*>(q_src + d1), q4, q5, q6, q7);
-
-    float sq = q0*q0 + q1*q1 + q2*q2 + q3*q3 + q4*q4 + q5*q5 + q6*q6 + q7*q7;
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
-    const float rstd = rsqrtf(sq * 0.00390625f + eps);
-
-    float w0, w1, w2, w3, w4, w5, w6, w7;
-    unpack_bf16x4(*reinterpret_cast<const uint2*>(QW_bf16 + d0), w0, w1, w2, w3);
-    unpack_bf16x4(*reinterpret_cast<const uint2*>(QW_bf16 + d1), w4, w5, w6, w7);
-    q0 *= rstd * (1.0f + w0); q1 *= rstd * (1.0f + w1);
-    q2 *= rstd * (1.0f + w2); q3 *= rstd * (1.0f + w3);
-    q4 *= rstd * (1.0f + w4); q5 *= rstd * (1.0f + w5);
-    q6 *= rstd * (1.0f + w6); q7 *= rstd * (1.0f + w7);
-
     const int base_pos = BASE_POS_PTR[0];
     const int ndepth = NODE_DEPTH[m];
     const int pos = base_pos + ndepth;
-    {
-        float p0 = __shfl_xor_sync(0xFFFFFFFFu, q0, 8);
-        float p1 = __shfl_xor_sync(0xFFFFFFFFu, q1, 8);
-        float p2 = __shfl_xor_sync(0xFFFFFFFFu, q2, 8);
-        float p3 = __shfl_xor_sync(0xFFFFFFFFu, q3, 8);
-        if (lane < 16) {
-            const int r_off = (lane & 7) * 4;
-            const float c0 = COS_TAB[(uint64_t)pos * 64 + r_off + 0];
-            const float c1 = COS_TAB[(uint64_t)pos * 64 + r_off + 1];
-            const float c2 = COS_TAB[(uint64_t)pos * 64 + r_off + 2];
-            const float c3 = COS_TAB[(uint64_t)pos * 64 + r_off + 3];
-            const float s0 = SIN_TAB[(uint64_t)pos * 64 + r_off + 0];
-            const float s1 = SIN_TAB[(uint64_t)pos * 64 + r_off + 1];
-            const float s2 = SIN_TAB[(uint64_t)pos * 64 + r_off + 2];
-            const float s3 = SIN_TAB[(uint64_t)pos * 64 + r_off + 3];
-            if (lane < 8) {
-                q0 = q0 * c0 - p0 * s0; q1 = q1 * c1 - p1 * s1;
-                q2 = q2 * c2 - p2 * s2; q3 = q3 * c3 - p3 * s3;
-            } else {
-                q0 = q0 * c0 + p0 * s0; q1 = q1 * c1 + p1 * s1;
-                q2 = q2 * c2 + p2 * s2; q3 = q3 * c3 + p3 * s3;
-            }
-        }
-    }
+    float q0, q1, q2, q3, q4, q5, q6, q7;
+    prepare_q_head(q_src, QW_bf16, COS_TAB, SIN_TAB, pos, eps, q0, q1, q2, q3, q4, q5, q6, q7);
 
     q0 *= 0.0625f; q1 *= 0.0625f; q2 *= 0.0625f; q3 *= 0.0625f;
     q4 *= 0.0625f; q5 *= 0.0625f; q6 *= 0.0625f; q7 *= 0.0625f;
@@ -345,30 +469,8 @@ extern "C" __global__ void sm90_fullattn_tree_attn_rht128(
         float o0 = comb(d0 + 0), o1 = comb(d0 + 1), o2 = comb(d0 + 2), o3 = comb(d0 + 3);
         float o4 = comb(d1 + 0), o5 = comb(d1 + 1), o6 = comb(d1 + 2), o7 = comb(d1 + 3);
 
-        float g0, g1, g2, g3, g4, g5, g6, g7;
-        unpack_bf16x4(*reinterpret_cast<const uint2*>(g_src + d0), g0, g1, g2, g3);
-        unpack_bf16x4(*reinterpret_cast<const uint2*>(g_src + d1), g4, g5, g6, g7);
-        o0 /= (1.0f + expf(-g0)); o1 /= (1.0f + expf(-g1));
-        o2 /= (1.0f + expf(-g2)); o3 /= (1.0f + expf(-g3));
-        o4 /= (1.0f + expf(-g4)); o5 /= (1.0f + expf(-g5));
-        o6 /= (1.0f + expf(-g6)); o7 /= (1.0f + expf(-g7));
-
-        const int out_off0 = hq * 256 + d0;
-        const int out_off1 = hq * 256 + d1;
-        if (do_rht) {
-            float4 s0 = *reinterpret_cast<const float4*>(SIGNS_O + out_off0);
-            o0 *= s0.x; o1 *= s0.y; o2 *= s0.z; o3 *= s0.w;
-            warp_hadamard_128(o0, o1, o2, o3);
-
-            float4 s1 = *reinterpret_cast<const float4*>(SIGNS_O + out_off1);
-            o4 *= s1.x; o5 *= s1.y; o6 *= s1.z; o7 *= s1.w;
-            warp_hadamard_128(o4, o5, o6, o7);
-        }
-
-        uint16_t* dst0 = OUT_16 + (uint64_t)m * 4096 + out_off0;
-        uint16_t* dst1 = OUT_16 + (uint64_t)m * 4096 + out_off1;
-        *reinterpret_cast<uint2*>(dst0) = out_bf16 ? pack_bf16x4(o0, o1, o2, o3) : pack_h16x4(o0, o1, o2, o3);
-        *reinterpret_cast<uint2*>(dst1) = out_bf16 ? pack_bf16x4(o4, o5, o6, o7) : pack_h16x4(o4, o5, o6, o7);
+        store_gated_half(o0, o1, o2, o3, g_src, SIGNS_O, OUT_16, m, hq, d0, do_rht, out_bf16);
+        store_gated_half(o4, o5, o6, o7, g_src, SIGNS_O, OUT_16, m, hq, d1, do_rht, out_bf16);
     }
 }
 
@@ -1302,7 +1404,7 @@ def sm90_fullattn_kv_prep(
     stream = cp.cuda.ExternalStream(torch.cuda.current_stream(qkv_bf16.device).cuda_stream)
     with stream:
         fn(
-            (4, M, 1),
+            (M, 4, 1),
             (64, 1, 1),
             (
                 qkv_bf16.data_ptr(), kw_bf16.data_ptr(), cos_tab.data_ptr(), sin_tab.data_ptr(),
@@ -1310,6 +1412,301 @@ def sm90_fullattn_kv_prep(
                 np.int32(max_seq), np.int32(1 if write_to_cache else 0), np.float32(eps),
             ),
         )
+
+
+def sm90_fullattn_q_prep(
+    qkv: torch.Tensor,
+    qw: torch.Tensor,
+    cos_tab: torch.Tensor,
+    sin_tab: torch.Tensor,
+    start_pos: int,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Normalize and rotate the 16 query heads into contiguous [16, C, 256] BF16."""
+    import cupy as cp
+    import numpy as np
+
+    chunk = qkv.shape[0]
+    if start_pos < 0 or start_pos + chunk > min(cos_tab.shape[0], sin_tab.shape[0]):
+        raise ValueError("query positions exceed the rotary tables")
+    out = qkv.new_empty((16, chunk, 256), dtype=torch.bfloat16)
+    if chunk:
+        fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_q_prep")
+        stream = torch.cuda.current_stream(qkv.device).cuda_stream
+        with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+            fn(
+                (chunk, 16), (32,),
+                (qkv.data_ptr(), qw.data_ptr(), cos_tab.data_ptr(), sin_tab.data_ptr(),
+                 out.data_ptr(), np.int32(chunk), np.int32(start_pos), np.float32(eps)),
+            )
+    return out
+
+
+def sm90_fullattn_q_prep_dynamic(
+    qkv: torch.Tensor, qw: torch.Tensor, cos_tab: torch.Tensor, sin_tab: torch.Tensor,
+    base_pos: torch.Tensor, depths: torch.Tensor, out: torch.Tensor, eps: float = 1e-6,
+) -> None:
+    """Prepare [KV head, node * 4 + group, channel] in the shared decode workspace."""
+    import cupy as cp
+    import numpy as np
+
+    fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_q_prep_dynamic")
+    stream = torch.cuda.current_stream(qkv.device).cuda_stream
+    with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+        fn((qkv.shape[0], 16), (32,),
+           (qkv.data_ptr(), qw.data_ptr(), cos_tab.data_ptr(), sin_tab.data_ptr(),
+            base_pos.data_ptr(), depths.data_ptr(), out.data_ptr(), np.int32(out.shape[1]), np.float32(eps)))
+
+
+@torch.no_grad()
+def _torch_fullattn_prefill(q, k_cache, v_cache, start_pos, scale):
+    """Online softmax over fixed-size tiles, with the four query heads grouped per KV head."""
+    heads, chunk, dim = q.shape
+    kv_heads = k_cache.shape[0]
+    out = q.new_empty((chunk, heads, dim))
+    for m in range(0, chunk, 64):
+        rows = min(64, chunk - m)
+        query = q[:, m:m + rows].float().reshape(kv_heads, -1, dim)
+        q_pos = torch.arange(start_pos + m, start_pos + m + rows, device=q.device)
+        prefix_end = start_pos + m + rows
+        row_max = query.new_full((*query.shape[:2], 1), -torch.inf)
+        row_sum = torch.zeros_like(row_max)
+        acc = torch.zeros_like(query)
+        for n in range(0, prefix_end, 256):
+            end = min(n + 256, prefix_end)
+            keys = k_cache[:, n:end].float()
+            scores = torch.bmm(query, keys.transpose(1, 2)).mul_(scale)
+            if end > start_pos + m + 1:
+                k_pos = torch.arange(n, end, device=q.device)
+                scores.view(heads, rows, -1).masked_fill_(k_pos > q_pos[:, None], -torch.inf)
+            new_max = torch.maximum(row_max, scores.amax(dim=-1, keepdim=True))
+            rescale = (row_max - new_max).exp()
+            weights = scores.sub_(new_max).exp_()
+            row_sum.mul_(rescale).add_(weights.sum(dim=-1, keepdim=True))
+            acc.mul_(rescale).baddbmm_(weights, v_cache[:, n:end].float())
+            row_max = new_max
+        out[m:m + rows].copy_(acc.div_(row_sum).reshape(heads, rows, dim).transpose(0, 1))
+    return out
+
+
+if triton is not None:
+
+    @triton.jit
+    def _write_split(MAXIMA, SUMS, ACC, addr, d, active, m, l, acc):
+        tl.store(MAXIMA + addr, m, mask=active)
+        tl.store(SUMS + addr, l, mask=active)
+        tl.store(ACC + addr[:, None] * 256 + d[None, :], acc, mask=active[:, None])
+
+    @triton.jit(do_not_specialize=["max_seq", "nodes", "boundary_mode"])
+    def _fullattn_split_kv_kernel(
+        Q, K, V, K_TMP, V_TMP, BASE_POS, DEPTH, ANC, MAXIMA, SUMS, ACC,
+        max_seq, nodes, boundary_mode, ROWS: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr,
+    ):
+        # One binary fixes the MMA layout and row reductions across both passes
+        # and all batch sizes. Only the source rows and the work per CTA differ.
+        head = tl.program_id(0)
+        # Schedule both query tiles for a split together so they can reuse KV in L2.
+        # The boundary launch has a single tile in z and maps directly to nodes.
+        program = tl.program_id(1) + tl.program_id(2) * tl.num_programs(1)
+        query_tiles = tl.num_programs(2)
+        group = program // query_tiles  # prefix: split number; boundary: node number
+        query_tile = program % query_tiles
+        base = tl.load(BASE_POS)
+        n_full = base // TILE
+        boundary = boundary_mode != 0
+        depth = tl.load(DEPTH + group, mask=boundary, other=0)
+        bits = tl.load(ANC + group, mask=boundary_mode == 1, other=0)
+        last = base + depth
+        begin = tl.where(boundary, n_full, group)
+        end = tl.where(boundary, last // TILE + 1, n_full)
+        step = tl.where(boundary, 1, SPLITS)
+
+        i = tl.arange(0, TILE)
+        d = tl.arange(0, 256)
+        row = tl.where(boundary, group * 4, query_tile * TILE) + i
+        active = tl.where(boundary, i < 4, row < nodes * 4)
+        q = tl.load(Q + (head * ROWS + row[:, None]) * 256 + d[None, :],
+                    mask=active[:, None], other=0.0)
+        row_max = tl.full((TILE,), -float("inf"), tl.float32)
+        row_sum = tl.full((TILE,), 0.0, tl.float32)
+        acc = tl.full((TILE, 256), 0.0, tl.float32)
+        # Hoisting boundary addresses across this loop causes register spills on Hopper.
+        for blk in tl.range(begin, end, step, disable_licm=True):
+            slot_row = (head * SPLITS + blk % SPLITS) * ROWS + row
+            if boundary:
+                row_max = tl.load(MAXIMA + slot_row, mask=active, other=-float("inf"))
+                row_sum = tl.load(SUMS + slot_row, mask=active, other=0.0)
+                acc = tl.load(ACC + slot_row[:, None] * 256 + d[None, :], mask=active[:, None], other=0.0)
+            t = blk * TILE + i
+            cache_offset = (head.to(tl.int64) * max_seq + t) * 256
+            k_row = K + cache_offset
+            v_row = V + cache_offset
+            if boundary_mode == 1:
+                # In topological order the (t - base + 1)-th set bit is the
+                # temporary slot, including slots from earlier MTP draft levels.
+                ancestor = tl.inline_asm_elementwise(
+                    asm="fns.b32 $0, $1, 0, $2;", constraints="=r,r,r",
+                    args=[bits, t - base + 1], dtype=tl.int32, is_pure=True, pack=1,
+                )
+                tmp_offset = (ancestor * 4 + head) * 256
+                k_row = tl.where(t >= base, K_TMP + tmp_offset, k_row)
+                v_row = tl.where(t >= base, V_TMP + tmp_offset, v_row)
+            # Both layouts have aligned 512-byte rows. Keep the loads vectorized
+            # after the boundary pass selects a different source for each row.
+            k_ptr = tl.max_contiguous(tl.multiple_of(k_row[:, None] + d[None, :], (1, 16)), (1, 8))
+            v_ptr = tl.max_contiguous(tl.multiple_of(v_row[:, None] + d[None, :], (1, 16)), (1, 8))
+            visible = t <= last
+            keys = tl.load(k_ptr, mask=visible[:, None], other=0.0)
+            scores = tl.dot(q, tl.trans(keys), out_dtype=tl.float32) * 0.0625
+            scores = tl.where(visible[None, :], scores, -float("inf"))
+            new_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            alpha = tl.where(row_sum > 0.0, tl.exp(row_max - new_max), 0.0)
+            p = tl.exp(scores - new_max[:, None])
+            row_sum = tl.fma(row_sum, alpha, tl.sum(p, axis=1))
+            values = tl.load(v_ptr, mask=visible[:, None], other=0.0)
+            acc = tl.dot(p.to(tl.bfloat16), values, acc * alpha[:, None], out_dtype=tl.float32)
+            row_max = new_max
+            if boundary:
+                _write_split(MAXIMA, SUMS, ACC, slot_row, d, active, row_max, row_sum, acc)
+
+        if not boundary:
+            slot_row = (head * SPLITS + group) * ROWS + row
+            _write_split(MAXIMA, SUMS, ACC, slot_row, d, active, row_max, row_sum, acc)
+
+    @triton.jit(do_not_specialize=["start_pos", "chunk"])
+    def _fullattn_prefill_kernel(
+        Q, K, V, O, start_pos, chunk, scale,
+        q_head_stride, k_head_stride, v_head_stride,
+        Q_ROW: tl.constexpr, Q_DIM: tl.constexpr,
+        K_ROW: tl.constexpr, K_DIM: tl.constexpr,
+        V_ROW: tl.constexpr, V_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
+    ):
+        block = tl.program_id(0)
+        hq = tl.program_id(1).to(tl.int64)
+        kv_head = hq // 4
+        m = block * BLOCK_M + tl.arange(0, BLOCK_M)
+        d = tl.arange(0, D)
+        q_ptr = Q + hq * q_head_stride + m.to(tl.int64)[:, None] * Q_ROW + d[None, :] * Q_DIM
+        query = tl.load(q_ptr, mask=m[:, None] < chunk, other=0.0)
+        k_head = K + kv_head * k_head_stride
+        v_head = V + kv_head * v_head_stride
+        row_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+        row_sum = tl.full((BLOCK_M,), 0.0, tl.float32)
+        acc = tl.full((BLOCK_M, D), 0.0, tl.float32)
+
+        end = start_pos + tl.minimum((block + 1) * BLOCK_M, chunk)
+        for n in range(0, end, BLOCK_N):
+            k_pos = n + tl.arange(0, BLOCK_N)
+            row = k_pos.to(tl.int64)[:, None]
+            keys = tl.load(k_head + row * K_ROW + d[None, :] * K_DIM, k_pos[:, None] < end, other=0.0)
+            scores = tl.dot(query, tl.trans(keys), out_dtype=tl.float32) * scale
+            visible = (k_pos[None, :] <= start_pos + m[:, None]) & (k_pos[None, :] < end)
+            scores = tl.where(visible, scores, -float("inf"))
+            new_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            rescale = tl.exp(row_max - new_max)
+            weights = tl.exp(scores - new_max[:, None])
+            row_sum = row_sum * rescale + tl.sum(weights, axis=1)
+            values = tl.load(v_head + row * V_ROW + d[None, :] * V_DIM, k_pos[:, None] < end, other=0.0)
+            acc = tl.dot(weights.to(tl.bfloat16), values, acc * rescale[:, None])
+            row_max = new_max
+
+        out_ptr = O + (m.to(tl.int64)[:, None] * 16 + hq) * D + d[None, :]
+        tl.store(out_ptr, acc / row_sum[:, None], mask=m[:, None] < chunk)
+
+
+def triton_fullattn_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    start_pos: int,
+    scale: float = 0.0625,
+) -> torch.Tensor:
+    """Attend to the causal cache prefix and return contiguous [C, 16, 256]."""
+    chunk = q.shape[1]
+    if start_pos < 0 or start_pos + chunk > min(k_cache.shape[1], v_cache.shape[1]):
+        raise ValueError("query positions exceed the KV cache")
+    if not q.is_cuda or triton is None:
+        return _torch_fullattn_prefill(q, k_cache, v_cache, start_pos, scale)
+    out = q.new_empty((chunk, 16, 256))
+    if chunk:
+        block_m = 64
+        with torch.cuda.device(q.device):
+            _fullattn_prefill_kernel[(triton.cdiv(chunk, block_m), 16)](
+                q, k_cache, v_cache, out, start_pos, chunk, scale,
+                q.stride(0), k_cache.stride(0), v_cache.stride(0),
+                *q.stride()[1:], *k_cache.stride()[1:], *v_cache.stride()[1:],
+                BLOCK_M=block_m, BLOCK_N=64, D=256, num_warps=8, num_stages=1,
+            )
+    return out
+
+
+def sm90_fullattn_gate_rht128(
+    attn: torch.Tensor, qkv: torch.Tensor, signs_o: torch.Tensor | None, out: torch.Tensor,
+) -> None:
+    """Apply the QKV sigmoid gate and optional signed 128-channel transform into BF16 out."""
+    import cupy as cp
+
+    chunk = qkv.shape[0]
+    if chunk:
+        fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_gate_rht128")
+        stream = torch.cuda.current_stream(qkv.device).cuda_stream
+        with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+            fn(
+                (chunk, 16), (64,),
+                (attn.data_ptr(), qkv.data_ptr(), signs_o.data_ptr() if signs_o is not None else 0,
+                 out.data_ptr()),
+            )
+
+
+def sm90_fullattn_split_reduce_rht128(
+    split_m: torch.Tensor, split_l: torch.Tensor, split_acc: torch.Tensor,
+    qkv: torch.Tensor, signs_o: torch.Tensor | None, out: torch.Tensor,
+) -> None:
+    """Merge split slots in ascending order and apply the existing gate and output transform."""
+    import cupy as cp
+    import numpy as np
+
+    fn = _get_fa_module(qkv.device).get_function("sm90_fullattn_split_reduce_rht128")
+    stream = torch.cuda.current_stream(qkv.device).cuda_stream
+    with cp.cuda.Device(qkv.device.index), cp.cuda.ExternalStream(stream):
+        fn((qkv.shape[0], 16), (32,),
+           (split_m.data_ptr(), split_l.data_ptr(), split_acc.data_ptr(), qkv.data_ptr(),
+            signs_o.data_ptr() if signs_o is not None else 0, out.data_ptr(), np.int32(split_m.shape[1]),
+            np.int32(split_m.stride(1)), np.int32(out.dtype == torch.bfloat16)))
+
+
+def sm90_fullattn_split_kv_rht128(
+    qkv_bf16: torch.Tensor, qw_bf16: torch.Tensor, cos_tab: torch.Tensor, sin_tab: torch.Tensor,
+    k_cache: torch.Tensor, v_cache: torch.Tensor, k_tmp: torch.Tensor | None, v_tmp: torch.Tensor | None,
+    base_pos_gpu: torch.Tensor, node_depth: torch.Tensor, anc_mask: torch.Tensor,
+    signs_o: torch.Tensor | None, out_fp16: torch.Tensor, *,
+    max_seq: int, tree_mode: bool | int, workspace: tuple[torch.Tensor, ...], eps: float = 1e-6,
+) -> None:
+    """Grouped decode over a persistent prefix and up to two node-specific boundary tiles."""
+    if triton is None:
+        raise ImportError("Turbo4 split-KV decode requires Triton")
+    q, split_m, split_l, split_acc = workspace
+    nodes = qkv_bf16.shape[0]
+    rows = q.shape[1]
+    if not 1 <= nodes <= rows // 4:
+        raise ValueError("decode batch exceeds the split-KV workspace")
+    if tree_mode == 1 and (k_tmp is None or v_tmp is None):
+        raise ValueError("tree attention requires temporary keys and values")
+    sm90_fullattn_q_prep_dynamic(qkv_bf16, qw_bf16, cos_tab, sin_tab, base_pos_gpu, node_depth, q, eps)
+    args = (q, k_cache, v_cache, k_tmp if k_tmp is not None else k_cache,
+            v_tmp if v_tmp is not None else v_cache, base_pos_gpu, node_depth, anc_mask,
+            split_m, split_l, split_acc, max_seq, nodes)
+    with torch.cuda.device(q.device):
+        for grid, boundary_mode in (
+            ((4, NUM_SPLITS, triton.cdiv(nodes * 4, _DECODE_TILE)), 0),
+            ((4, nodes), 1 if tree_mode == 1 else 2),
+        ):
+            _fullattn_split_kv_kernel[grid](
+                *args, boundary_mode, rows, NUM_SPLITS, _DECODE_TILE, num_warps=8, num_stages=1,
+            )
+    sm90_fullattn_split_reduce_rht128(split_m, split_l, split_acc, qkv_bf16, signs_o, out_fp16)
 
 
 def sm90_fullattn_tree_attn_rht128(

@@ -6,36 +6,69 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 
 ## Published models
 
+### Qwen4-35B-A3B (3.5 GB mobile splits to 18.6 GB, compact and full 16-bit fact table)
+
+Five quantization tiers of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (69.06 GB of transformer weights; 111.04 GB total including the 1.02 GB 16-bit input token embedding and the 40.96 GB 160-million-row Layer-1 n-gram fact table), spanning **3.5 GB peak RAM** disk-streaming mobile splits up to **18.6 GB** full-precision parity — with zero fine-tuning or retraining.
+
+Every tier ships in two disk-footprint editions that use the **exact same GPU or unified memory** (0 MB extra RAM for the full fact table):
+
+- **Compact edition (default):** bundles a 6.88 GB compressed Layer-1 n-gram table streamed directly from storage via `os.pread` (19.93–26.49 GB total on disk).
+- **FullTable edition (`-FullTable` repos or `--full-table` on any Compact repo in `lookatmyquant >= 0.6.2`):** references one shared untouched 40.96 GB 16-bit BF16 n-gram table repo ([`Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16), 8 × 5.12 GB shards, bit-exact against upstream) via `manifest.json["ple_table_repo"]`, so downloading multiple FullTable tiers stores the 40.96 GB table once on SSD. Keeping the untouched 16-bit table lowers held-out 300-question PopQA and SimpleQA factual Kullback–Leibler (KL) divergence by 5.6% to 27.1% across tiers and lifts rare-entity PopQA recall up to full 16-bit BF16 parity (26.67% at 18.6 GB).
+
+Evaluated on the exact 1,419-completion `xhigh` long-reasoning suite (`max_tokens=128,000`, `temperature=1.0`, `top_p=0.95`, `top_k=20`) across the American Invitational Mathematics Examination (AIME) 2025, Graduate-Level Google-Proof Questions and Answers (GPQA) Diamond, and LiveCodeBench v6, alongside measured Apple M5 Max (`runtime_mlx`) and NVIDIA H100 (`runtime_cuda`) inference using published `lookatmyquant v0.6.2`:
+
+| Tier (Compact & FullTable) | Peak RAM or GPU Memory (GB) | Compact Disk (GB) | FullTable Disk (GB) | AIME 2025 (%) | GPQA Diamond (%) | LiveCodeBench v6 (%) | 3-Task Average (%) | M5 Max (tok/s) | H100 (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Untouched 16-bit BF16** | 69.06 | — | 111.04 | 96.67% | 87.37% | 71.81% | 85.28% | — | — |
+| **[18.6 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable)) | 18.57 | 26.49 | 60.57 | 95.33% | 86.70% | 72.95% | 85.00% | 44.1 | 68.8 |
+| **[14.0 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB-FullTable)) | 14.02 | 21.94 | 56.03 | 95.33% | 87.88% | 72.00% | 85.07% | 31.7 | 60.9 |
+| **[11.8 GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB-FullTable)) | 11.85 | 19.77 | 53.86 | 95.33% | 86.03% | 69.14% | 83.50% | 43.5 | 63.8 |
+| **[5.3+17.5 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-51.6GB-FullTable)), `stock` | 5.30 | 22.09 | 56.18 | 95.33% | 87.88% | 72.00% | 85.07% | 10.3 | 3.4 |
+| **[5.3+17.5 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-51.6GB-FullTable)), `fast` | 5.30 | 22.09 | 56.18 | 92.67% | 86.53% | 68.76% | 82.65% | 12.8 | 3.7 |
+| **[3.5+17.1 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable)), `stock` | 3.50 | 19.93 | 54.01 | 95.33% | 86.03% | 69.14% | 83.50% | 9.8 | 2.4 |
+| **[3.5+17.1 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable)), `fast` | 3.50 | 19.93 | 54.01 | 85.00% | 70.20% | 60.76% | 71.99% | 13.2 | 3.4 |
+
+Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the output head, and the hottest routed experts resident in memory (1,956 hot experts in 4.59 GB for the 5.3 GB split; 644 hot experts in 2.79 GB for the 3.5 GB mobile split, plus a 256 MB least-recently-used cold-expert cache), while streaming cold experts, the untouched 1.02 GB 16-bit token embedding (`0 MB` RAM via `os.pread` in `v0.6.2`), and the Layer-1 n-gram table directly from SSD. Each split bundles three switchable router modes (`--router-mode stock|balanced|fast`): `stock` matches the full 14.0 GB (85.07%) or 11.8 GB (83.50%) model output, while `fast` cuts cold flash reads 1.81× on 5.3 GB (79.0 MB/token, 82.65% `xhigh`) and 2.56× on 3.5 GB (78.1 MB/token, 3.25–3.34 GB total process resident set size on Apple M5 Max). FullTable editions score 84.41% (11.8 GB), 83.30% (14.0 GB, 87.71% GPQA), and 83.72% (18.6 GB, 87.88% GPQA) on `xhigh` — within single-draw sampling variance of Compact while improving held-out factual KL across every tier.
+
+**Native 3-bit speculative decoding and 4-tier vision (`lookatmyquant >= 0.7.0`):**
+
+- **Default native MTP head ([`Qwen4-35B-A3B-LookAtMyQuant-mtp`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp), 373.6 MB):** Qwen4's native Multi-Token Prediction layer packed in 3-bit rotated row-trellis (`rtr3`, 4.6× smaller than 1.72 GB 16-bit BF16, 24% smaller than 490 MB `Q4_K` GGUF), matching untouched 16-bit acceptance at **3.054 tokens per verification step** (step-1 84.6%, step-2 68.4%, step-3 52.4%). Loaded automatically on whole Qwen4 checkpoints (`--no-mtp` to disable; `--mtp` to opt in on 3.5/5.3 GB mobile splits), accelerating both greedy decode (63.30 → **84.67 tok/s** at depth 3 / **86.94 tok/s** at depth 1 on H100, **1.34×–1.37×** inside 15.70 GB VRAM) and lossless rejection-sampled Qwen4 thinking (`temp=1.0, top_p=0.95, top_k=20`: 63.52 → **69.51 tok/s**, **1.09×**, `τ = 2.890`).
+- **4-tier compressed vision encoder ([`Qwen4-35B-A3B-LookAtMyQuant-vision`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-vision)):** Four precision subdirectories in one shared repo — **`2.5bpw`** (139.6 MB, default for mobile splits), **`4.0bpw`** (223.3 MB, 0.9920 embedding cosine, default for 11.8/14.0 GB), **`5.5bpw`** (307.0 MB, 0.9970 cosine, 0.0592 nats/token held-out answer KL, default for 18.6 GB), and untouched **`bf16`** (893.1 MB, default for `-FullTable` editions). Passing `--image` downloads only the selected variant and supports `--vision 2.5bpw|4.0bpw|5.5bpw|bf16` plus `--vision-mode auto|offload|stream|resident|cpu` (**0 MB** resident VRAM during text decode in `offload`/`stream`, **65.7–71.6 MB** peak transient VRAM in `stream`, and compact 139.5–306.9 MB resident memory in `resident`). All three compressed tiers match untouched 16-bit BF16 on 60 held-out `xhigh` ChartQA/DocumentVQA/MathVista questions (75.0%–78.3% vs. 76.7% first-line accuracy) and verified verbatim across H100 CUDA and Apple M5 Max MLX (490–633 ms encode).
+
 ### Inkling-2-Mini (3.9 GB to 12.8 GB, plus 3.9+5.6 GB flash split)
 
-Six all-in-memory builds and one memory-and-disk flash split of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active, 18.89 GB of native text weights / 52.8 GB in BF16) spanning 8 GB phones up to BF16 teacher parity. They combine 4 KB SRAM hashed block-vector trellis codes, row trellis codes, per-row-group Fisher outlier allocation, exact native `NVFP4` passthrough on the highest-sensitivity expert buckets at 8.9–12.8 GB, and chat-templated proximal polish (v5).
+Six all-in-memory versions (`3.9 GB` to `12.8 GB`) and one mobile memory-and-disk split (`3.9+5.6 GB`) of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active across 48 logical layer visits, 18.89 GB native text weights) compiled with LookAtMyQuant v4 (`lookatmyquant >= 0.8.0`). All six all-in-memory tiers pack cleanly into `.safetensors` with zero steering-adapter overhead, retain the untouched 636.6 MB BF16 vision tower, and run natively on Apple Silicon (MLX) and NVIDIA CUDA with optional lossless speculative decoding via the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter).
 
-All six all-in-memory builds were evaluated directly on the shipped packed artifacts against the BF16 teacher (`max_new_tokens = 1,536`, greedy, `reasoning_effort="none"`) on `openai/gsm8k` (`test[:200]`), all 164 `openai/openai_humaneval` problems (strict `<|content_text|>` execution), and 13-language / 6-class chat-templated KL divergence windows. At low bit rates, most remaining HumanEval misses happen when long `<|content_thinking|>` traces exhaust the 1,536-token limit before answering; passing `--max-thinking-tokens 960` closes thinking cleanly at a sentence or newline boundary so the model finishes its answer. Below, unmodified → cap 960 shows scores without and with that cap:
+All six builds share one 24-layer, 48-visit candidate library with 4 KB SRAM hashed block-vector and row-trellis codes, loop-aware Hessians across all three recurrent passes of layers 6–17, and exact native `NVFP4` passthrough on high-sensitivity expert buckets at `8.9–12.8 GB`, allocated under exact byte budgets by multi-visit Rate-Constrained Optimization (RCO). Because three recurrent loop passes magnify quantization error below two bits per weight, the `5.4 GB`, `4.7 GB`, and `3.9 GB` builds add a 160-step zero-byte distillation pass (`qad_spine`) over continuous spine parameters, bounded MoE routers, and existing FP16 row scales while freezing all quantized codes.
 
-| Build | Text size (GB) | Bits per parameter | Raw KL (English / 13-lang, nats) | 6-class KL (nats) | GSM8K (200) | HumanEval (164) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Original BF16 teacher** | 18.89 | 5.80 | 0.0000 / 0.0000 | 0.0000 | 94.0% → 94.5% | 89.6% → 97.0% |
-| **[12.8 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB)** | 12.74 | 3.92 | 0.0084 / 0.0209 | 0.0465 | 94.5% → 96.0% | 90.9% → 95.7% |
-| **[11.2 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB)** | 11.16 | 3.43 | 0.0131 / 0.0315 | 0.0461 | 95.0% → 97.5% | 88.4% → 95.1% |
-| **[8.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB)** | 8.85 | 2.72 | 0.0278 / 0.0628 | 0.0530 | 95.0% → 96.5% | 84.8% → 94.5% |
-| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.0859 / 0.2659 | 0.1440 | 92.5% → 93.5% | 76.8% → 85.4% |
-| **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1179 / 0.3731 | 0.1668 | 90.5% → 94.5% | 67.1% → 78.0% |
-| **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2189 / 0.6058 | 0.2329 | 86.5% → 88.5% | 59.2% → 70.7% |
+That single compiler refresh cuts 13-language KL divergence by 21% to 38% across every tier relative to the earlier v5 releases while dropping their 121.8 MB steering adapters:
 
-All six keep the untouched 637 MB BF16 vision tower (4/4 visual question answering) and run through `lamq` with unified Metal kernels (including SpecEvolve-optimized Metal 4 kernels on Apple M5) and optional lossless speculative decoding using the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter). The updated default drafter is jointly distilled across 12.8 GB and 5.4 GB with an embedded 32,768-token empirical frequency shortlist (+22.9% offline 8-token block acceptance on 12.8 GB and +20.0% on 5.4 GB over stock), and `lamq` defaults to lossless Bayes-optimal EAGLE-2 adaptive trees up to `T=16` with 32-token suffix copy (+5.7% to +6.2% faster paired 7-domain decoding on Apple M5 Max with identical greedy output). Baseline card timings measured on an Apple M5 Max with the drafter loaded:
+| Build | Text size (GB) | Bits per parameter | General English KL (nats) | 13-Language KL (nats) | 6-Class Templated KL (nats) | Held-Out Thinking KL (nats) | Method |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Original BF16 teacher** | 18.89 | 5.80 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | Untouched teacher |
+| **[12.8 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB)** | 12.74 | 3.91 | 0.0106 | **0.0159** | 0.0597 | **0.0101** | One-shot v4 RCO + NVFP4 |
+| **[11.2 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB)** | 11.16 | 3.42 | 0.0166 | **0.0243** | 0.0741 | **0.0151** | One-shot v4 RCO + NVFP4 |
+| **[8.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB)** | 8.85 | 2.72 | 0.0348 | **0.0497** | 0.0930 | **0.0296** | One-shot v4 RCO + NVFP4 |
+| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.1169 | **0.1657** | 0.1591 | **0.1107** | v4 RCO + 160-step zero-byte QAD |
+| **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1735 | **0.2518** | 0.1987 | **0.1506** | v4 RCO + 160-step zero-byte QAD |
+| **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2590 | **0.3935** | 0.2467 | **0.2469** | v4 RCO + 160-step zero-byte QAD |
 
-| Build | Active / peak RAM (GB) | Prefill (T=512) | Serial | Drafted (math / code) | Notes |
-|---|---:|---:|---:|---:|---|
-| **12.8 GB** | 12.73 / 13.51 | 1,556 tok/s | 53.8 tok/s | 125.9 / 75.5 tok/s | Teacher parity (16/16 16k recall) |
-| **11.2 GB** | 11.14 / 11.97 | 1,540 tok/s | 53.1 tok/s | 116.9 / 87.7 tok/s | Highest cap-960 mean (96.3%) |
-| **8.9 GB** | 8.84 / 9.68 | 1,784 tok/s | 56.0 tok/s | 139.7 / 96.2 tok/s | 15/16 16k recall |
-| **5.4 GB** | 5.34 / 6.41 | 1,552 tok/s | 66.3 tok/s | 115.5 / 105.0 tok/s | Best sub-2 bpp quality |
-| **4.7 GB** | 4.67 / 5.75 | 1,497 tok/s | 68.3 tok/s | 126.3 / 100.3 tok/s | Fits 12 GB iPhones with drafter |
-| **3.9 GB** | 3.81 / 4.91 | 1,353 tok/s | 75.2 tok/s | 118.3 / 96.3 tok/s | Fits 8 GB devices with drafter |
+On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-token budget, `temp = 1.0`), non-thinking tasks, 16K multi-needle recall, and vision, the `5.4 GB` v4 build solves **938 / 1,206 items (77.8%)** versus **766 / 1,206 (63.5%)** for v5 (`+211` wins / `-39` losses, paired sign test `p = 9.6e-30`), lifting AIME from `10.0%` to `48.3%`, GPQA from `18.7%` to `46.0%`, MMLU-Pro from `58.0%` to `74.5%`, MATH-500 from `62.0%` to `77.5%`, and restoring `16 / 16` 16K recall. Compared with Majorana-1 (`5.59 GB`, full end-to-end QAT), `5.4 GB` v4 is `214 MB` smaller, cuts 13-language KL divergence in half (`0.1657` vs `0.3310` nats), ties AIME (`48.3%`), and edges ahead on MMLU-Pro (`74.5%` vs `73.0%`):
 
-Each model's Hugging Face card has per-class KL divergence and 16k recall breakdowns.
+| Suite (Items) | Untouched BF16 (18.89 GB) | LookAtMyQuant v4 5.4 GB (5.38 GB) | Previous v5 5.4 GB (5.38 GB) | Majorana-1 (5.59 GB) |
+|---|---:|---:|---:|---:|
+| **AIME (60, high effort)** | 53.3% (32/60) | **48.3% (29/60)** | 10.0% (6/60) | 48.3% (29/60) |
+| **MATH-500 (200, high effort)** | 77.0% (154/200) | **77.5% (155/200)** | 62.0% (124/200) | 78.0% (156/200) |
+| **GPQA (198, high effort)** | 57.6% (114/198) | **46.0% (91/198)** | 18.7% (37/198) | 54.0% (107/198) |
+| **HumanEval (164, high effort)** | 97.6% (160/164) | **92.1% (151/164)** | 83.5% (137/164) | 96.3% (158/164) |
+| **MMLU-Pro (200, high effort)** | 75.5% (151/200) | **74.5% (149/200)** | 58.0% (116/200) | 73.0% (146/200) |
+| **GSM8K (200, high effort)** | 96.0% (192/200) | **96.0% (192/200)** | 93.5% (187/200) | 97.0% (194/200) |
+| **HumanEval (164, no thinking)** | 97.0% (159/164) | **92.1% (151/164)** | 86.0% (141/164) | 93.9% (154/164) |
+| **16K Multi-Needle Recall (16)** | 100.0% (16/16) | **100.0% (16/16)** | 87.5% (14/16) | 100.0% (16/16) |
+| **Vision VQA (4)** | 100.0% (4/4) | **100.0% (4/4)** | 100.0% (4/4) | 100.0% (4/4) |
+| **Total Solved (1,206)** | **81.4% (982/1,206)** | **77.8% (938/1,206)** | 63.5% (766/1,206) | 79.9% (964/1,206) |
 
-**Memory-and-disk flash split ([3.9+5.6 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB)):** Packs 1,059 hot experts and all dense layers into **3.9 GB of RAM** (3.88 GB total including a 256 MB cold-expert LRU cache and 16K key–value cache) and streams the remaining **5.6 GB** (5.37 GB cold experts and 0.23 GB layer-18 flash memory, plus 0.46 GB memory-mapped int8 embeddings and 14.2 MB dual mode-switched `effort = 0` routers; 9.46 GB total download) on demand from flash storage. Trained flash-aware routers and layer-18 flash memory cut cold reads 3× (100.7 → 33.8 MB/token) while keeping **78.78%** high-effort macro-4 accuracy (**96.5%** of 52.8 GB BF16, vs. 46.68% for all-in-RAM 3.9 GB) and **100% (16/16)** 16K multi-needle recall. Runs natively in both `runtime_mlx` (macOS) and [`runtime_swift`](runtime_swift/README.md) (**8.5–11.0 tok/s**, **1.59–3.56 s** time to first token, **3.84 GB** peak RAM on iPhone Air, matching macOS MLX 304/304 tokens exact).
+The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
 ### Sovereign (Inkling-2-Mini, 12.8 GB)
 
@@ -90,6 +123,18 @@ From a local clone, `pip install -e .` installs the `lamq` command, or run `pyth
 **CLI.** Pass a local model folder or a Hugging Face repo ID:
 
 ```sh
+# Qwen4-35B-A3B (14.0 GB all-in-memory; auto-loads native 373.6 MB MTP, add --image for vision or --full-table for 40.96 GB BF16 fact table)
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
+    -p "What is 17 times 23? Show the steps." --stats
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
+    --image chart.png --vision-mode auto -p "What is the peak value in this chart?" --stats
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --full-table \
+    -p "What is 17 times 23? Show the steps." --stats
+
+# Qwen4-35B-A3B mobile disk-streaming split (3.5 GB peak RAM, switchable --router-mode stock|balanced|fast)
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
+    --router-mode fast -p "What is 17 times 23? Show the steps." --stats
+
 # Qwen3.5-4B Turbo4 (3.6 GB, bundled speculative drafters)
 lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB \
     -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
@@ -123,7 +168,11 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB \
     -p "What is 17 times 23? Show the steps." --stats
 ```
 
-`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--codec full|latin`, `--global-kv`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N` (`-1` auto, `0` single pass), and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--codec full|latin`, `--global-kv`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N`, and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+
+Qwen4-35B-A3B reads long prompts in 512-token chunks and computes vocabulary scores only for the final prompt token. Set `--prefill-chunk N` to change the chunk size. Each query scores compressed groups, then attends to at most 2,048 selected tokens plus the unfinished four-token group. For multi-turn requests, `lamq serve --prompt-cache N` keeps up to `N` prompt prefixes for reuse on the local single-user server.
+
+CUDA's default `--global-kv auto` tries `bf16` → `q8_0` → `q4_0` → `host_q8` as available GPU memory decreases for the requested context. You can also select a mode explicitly. With unified virtual addressing (UVA), `host_q8` uses zero-copy access to pinned host memory and a 4,096-token GPU ring for recent keys and values. Decode and speculative verification support CUDA graphs on this path. Devices without mapped host memory use staged copies. MLX accepts `bf16` (default), `q8_0`, or `q4_0`.
 
 For English, code, math, and structured-data workloads on Inkling-2-Mini (MLX and CUDA), pass `--codec latin` (default `full`) across `lamq generate`, `lamq chat`, `lamq serve`, and `Runtime.load(..., codec="latin")` to slice out 81,562 non-Latin output-head rows (-40.8%, leaving 118,496 Latin/ASCII/math/symbol/special rows bit-exact with zero retraining) for 48–79 MB less memory and +3–4% faster decoding.
 
@@ -170,8 +219,13 @@ for chunk in rt.stream(
 Install the CUDA extra on a machine with a supported NVIDIA GPU. The model IDs and chat templates are shared with the Apple Silicon runtime:
 
 ```sh
-# Inkling-2-Mini and Sovereign (Triton / native PTX)
+# Qwen4-35B-A3B (18.6 GB, 14.0 GB, 11.8 GB, or 5.3 / 3.5 GB disk-streaming splits; --full-table adds 0 MB VRAM)
 pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --device cuda -p "What is 17 times 23?"
+lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB --device cuda --router-mode fast -p "What is 17 times 23?"
+lamq info shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable
+
+# Inkling-2-Mini and Sovereign (Triton / native PTX)
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda -p "What is 17 times 23?"
 lamq generate shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB --device cuda -p "Who created you?"
 lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda
@@ -183,7 +237,7 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cud
     --stats
 ```
 
-For Inkling-2-Mini, Triton handles ordinary generation, `NVFP4` experts, `--codec latin`, and compressed/offloaded global KV caches; the native CUDA engine adds DSpark speculative decoding on trellis packs. Pass `--global-kv k2v1` (or `LAMQ_CUDA_GLOBAL_KV=k2v1`) for two-tier long-context serving up to 500K tokens on 16 GB GPUs: keeps compressed `K2V1` (~1.55 GiB at 500K) and a 4,096-slot `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores full exact `Q8_0` (8.1 GiB at 500K) in pinned host RAM, streams exact `Q8_0` slabs overlapped with compute during prefill (temporarily offloading `K2V1` when VRAM is tight), and prefetches misses two layers ahead on a dedicated copy stream. Also supports `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, `lm2_1`, and `LAMQ_CUDA_KV_VRAM_CELLS`. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
+For Inkling-2-Mini, Triton handles ordinary generation, `NVFP4` experts, `--codec latin`, and compressed/offloaded global KV caches; the native CUDA engine adds DSpark speculative decoding on trellis packs. On Triton, `lamq` defaults to `--global-kv auto`. Each request keeps FP16 when its cache leaves at least 1.5 GiB of GPU memory for execution. Long contexts on 16 GB GPUs can trigger two-tier `k2v1` automatically. To choose a format explicitly, pass `--global-kv fp16`, `--global-kv k2v1`, or `--global-kv q8_0`. For contexts up to 500K tokens, the two-tier cache keeps compressed `K2V1` (~1.55 GiB at 500K) and a 4,096-slot `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores full exact `Q8_0` (8.1 GiB at 500K) in pinned host RAM, streams exact `Q8_0` slabs overlapped with compute during prefill (temporarily offloading `K2V1` when VRAM is tight), and prefetches misses two layers ahead on a dedicated copy stream. Also supports `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, `lm2_1`, and `LAMQ_CUDA_KV_VRAM_CELLS`. For `turbo4-packed-1` packs, `runtime_cuda/turbo4/` loads the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`) automatically with CUDA graphs. See [`runtime_cuda/README.md`](runtime_cuda/README.md) for model support, short size aliases, revision selection, and tuning commands.
 
 ### iOS and macOS Swift (`runtime_swift`)
 
@@ -200,7 +254,7 @@ See [`runtime_swift/README.md`](runtime_swift/README.md) for Xcode/SwiftPM integ
 
 ### HTTP server and browser chat (`lamq serve`)
 
-`lamq serve` serves a packed Inkling-2-Mini model over HTTP on Apple Silicon or CUDA (`--device cuda`):
+`lamq serve` serves packed Inkling-2-Mini and Qwen4 models over HTTP on Apple Silicon or CUDA (`--device cuda`).
 
 ```sh
 lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB \
@@ -212,7 +266,7 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 - **Endpoints:** OpenAI `/v1/chat/completions` and `/v1/responses` (Codex CLI), Anthropic `/v1/messages` (Claude Code; `developer` messages map to `system`), `/v1/models`, `/health`, plus `POST /apply-template` and `POST /tokenize`. Supports streaming, `reasoning_effort` (`reasoning_content`), and `tools` (`"tool_choice": "auto"` or `"none"`; forced tool calls return HTTP 400).
 - **Browser chat (`--ui`):** Serves a streaming chat UI at `http://127.0.0.1:8080/` that keeps the conversation and draft in session storage, with settings for reasoning and output length and expandable timing/token usage. Browser-origin API calls are disabled by default; for remote access behind an HTTPS proxy, preserve the browser's `Host` header (including any non-default port) and disable response buffering. The page itself is public and prompts for the API key when auth is enabled.
-- **Batching and prompt caching:** On Apple Silicon MLX, `lamq serve` runs continuous batching by default (`--max-batch 32`) with paged KV pools, automatic zero-copy shared-prefix reuse on loopback (`--no-prefix-cache` disables it), interleaved chunked prefill (`--prefill-step 512`), and load-adaptive DSpark (`--dspark-max-batch 4`). Pass `--max-batch 1` for single-stream serving, where `--prompt-cache N` keeps up to `N` in-memory KV snapshots and `--prompt-cache-dir PATH` persists incremental deltas to disk across restarts (capped by `--prompt-cache-gb`, default `20`; passing `--prompt-cache-dir` selects single-stream mode automatically). Prefix and prompt caching are disabled when auth or non-loopback binding is active. In Python, pass `prompt_cache=PromptCache()` from `runtime_mlx.inkling` to `stream_dspark` or `stream_serial`.
+- **Batching and prompt caching:** For Inkling on Apple Silicon MLX, `lamq serve` runs continuous batching by default (`--max-batch 32`) with paged KV pools, automatic zero-copy shared-prefix reuse on loopback (`--no-prefix-cache` disables it), interleaved chunked prefill (`--prefill-step 512`), and load-adaptive DSpark (`--dspark-max-batch 4`). Pass `--max-batch 1` for single-stream serving, where `--prompt-cache N` keeps up to `N` in-memory KV snapshots and `--prompt-cache-dir PATH` persists incremental deltas to disk across restarts (capped by `--prompt-cache-gb`, default `20`; passing `--prompt-cache-dir` selects single-stream mode automatically). Prefix and prompt caching are disabled when auth or non-loopback binding is active. In Python, pass `prompt_cache=PromptCache()` from `runtime_mlx.inkling` to `stream_dspark` or `stream_serial`.
 - **Limits, guard, and auth:** `--context` (default `32768`) caps prompt plus completion with llama.cpp's context-overflow error for agent compaction; requests cap at 1 MiB JSON and return HTTP 503 when all admission slots are full. A stateless tool-loop repetition guard is enabled by default (`--no-repeat-guard` or `LAMQ_REPEAT_GUARD=0` disables it). The server binds to `127.0.0.1` by default; set `LAMQ_API_KEY` to require bearer / `x-api-key` auth (required for network listeners; put a TLS-terminating proxy in front on untrusted networks).
 
 ### Sentinel monitoring (`lamq audit`)

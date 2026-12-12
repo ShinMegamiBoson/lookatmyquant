@@ -23,7 +23,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
-from .kernels import hadamard_factors_mx
+from .format_metadata import FMT_ID
+from .kernels import _LM_BITS, _lm_index, hadamard_factors_mx
 
 # =============================================================================
 # 1. Evolved DenseStage (Campaign 1 Winner: g04_02_neon, crossing g03_00_astra)
@@ -38,7 +39,7 @@ _DS_LUT = {
     5: "rtr3_g2",
     6: "rtr4",
 }
-_DS_SIZE = {0: 2048, 1: 2048, 2: 2048, 6: 4096, 10: 64, 11: 256}
+_DS_SIZE = {0: 2048, 1: 2048, 2: 2048, 6: 4096, **{fid: 1 << bits for fid, bits in _LM_BITS.items()}}
 
 
 @lru_cache(maxsize=128)
@@ -55,13 +56,19 @@ def _ds_decode(f: int, n: int) -> str:
         Chunk v;
     """
     ]
-    if f == 11:
+    if f in (FMT_ID["lm4"], FMT_ID["lm5"]):
+        bits = _LM_BITS[f]
+        src.append(f"device const uchar* b = (device const uchar*)p + {2 * bits}u * c;")
+        for q in range(4):
+            terms = [f"tab[{_lm_index(bits, i, 'b')}]" for i in range(4 * q, 4 * q + 4)]
+            src.append(f"v.q[{q}]=half4({','.join(terms)});")
+    elif f == FMT_ID["lm8"]:
         src.append("uint4 a=uint4(*(device const packed_uint4*)(p+4*c));")
         for q in range(4):
             terms = [f"tab[(a[{q}]>>{8 * i})&255u]" for i in range(4)]
             src.append(f"v.q[{q}]=half4({','.join(terms)});")
     else:
-        if f == 10:
+        if f == FMT_ID["lm6"]:
             src.append("uint a0=p[3*c],a1=p[3*c+1],a2=p[3*c+2];")
         else:
             k = f + 1 if f < 3 else f - 2
@@ -118,7 +125,7 @@ def _ds_decode(f: int, n: int) -> str:
                     value = "half4(" + ",".join(values) + ")"
                 else:
                     fields = [
-                        field(j * 6, 6) if f == 10 else field((15 - j) * 4, 12)
+                        field(j * 6, 6) if f == FMT_ID["lm6"] else field((15 - j) * 4, 12)
                         for j in range(i, i + 4)
                     ]
                     value = "half4(" + ",".join(f"tab[{a}]" for a in fields) + ")"

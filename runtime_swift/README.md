@@ -9,6 +9,12 @@ Standalone Swift Package (`LookAtMyQuantInkling`) built on [`mlx-swift`](https:/
 - `InklingSplit.swift` — RAM+flash split store (`inkling2-split-v1` / `inkling2-split-v2`): page-aligned `pread` with `F_NOCACHE` and double-buffered async I/O overlapped with GPU compute, grouped prefill streaming, cold-expert LRU cache, memory-mapped `int8 + fp16` token embeddings (`embed_int8.bin`), dual mode-switched routers (`routers_effort0.safetensors` auto-selected for `reasoning_effort = 0` prompts with zero extra resident RAM), and the Stage-2 layer-18 `mmap` Product-Key Memory + Empirical-Bayes oblique tree (`l18_memory_flash.bin` / `l18_memory_ram.safetensors`).
 - `lamq-inkling-swift` — minimal macOS CLI runner for token-ID parity checks and speed benchmarks.
 
+## Checkpoint compatibility
+
+The Swift package runs the published 3.9 + 5.6 GB mobile split. On Apple Silicon, use the Python MLX runtime for checkpoints with trellis format IDs 8 through 13, four- or five-bit Lloyd-Max weights, or expert output rotations.
+
+A Swift port needs the per-column bit schedule in the embedding reader and all four Metal trellis kernels, including grouped prefill and row-group dispatch. The Lloyd-Max readers also need to unpack four- and five-bit indices. Both expert loaders must distinguish trellis from native NVFP4 on each projection. Rotate the trellis gate/up output before activation. On the down projection, rotate the weighted trellis sum once per token, then add the native output.
+
 ## Measured performance on iPhone Air (`3.9+5.6 GB`)
 
 Measured on an iPhone Air (A19 Pro, Release build, thermal state nominal) running `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB` with default routing (`bias = 0.0`, `256 MB` LRU cache):

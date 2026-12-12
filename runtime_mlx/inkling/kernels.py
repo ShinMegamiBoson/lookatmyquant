@@ -2,7 +2,7 @@
 
 Supports ALL formats in our 9.5 GB Inkling-2-Mini build at full M5 Max memory bandwidth:
   - Row-wise 4 KB SRAM Hash Trellis: `ht2` (K=512 g=4), `ht3` (K=1024 g=2)
-  - Row-wise 8 KB SRAM Scalar Trellis: `rtr1..rtr4` (K=4096 g=1)
+  - Row-wise 8 KB SRAM scalar trellises, including periodic rates (K=4096 g=1)
   - Packed Scalar Lloyd-Max (256B-1KB SRAM LUT): `lm6` (6-bit packed), `lm8` (8-bit)
   - Pure-MLX Sylvester/Paley Randomized Hadamard Transform (zero PyTorch dependency)
 """
@@ -14,8 +14,9 @@ from functools import lru_cache
 import mlx.core as mx
 import numpy as np
 
-HASH_MULT_U32 = 0x9E3779B1
-HASH_MULT_HEX = "0x9e3779b1u"
+from .format_metadata import FMT_ID, HASH_MULT_U32, PERIODIC_RTR_KSEQ, rtr_wpr
+
+HASH_MULT_HEX = f"0x{HASH_MULT_U32:x}u"
 
 # Simdgroups per threadgroup, small enough for older chips such as the M1 Pro.
 _SG = 8
@@ -108,11 +109,75 @@ def rht_apply_out(y: mx.array, signs_out_f32: mx.array) -> mx.array:
     return _rht_out_compiled(y, signs_out_f32, At, B, inv_s)
 
 
+def rotate_trellis_output(y, signs, nv_mask=None):
+    """Apply the shared inverse rotation to the trellis contribution before SwiGLU."""
+    if signs is None:
+        return y
+    if nv_mask is None:
+        return rht_apply_out(y, signs)
+    trellis = mx.where(nv_mask, 0, y)
+    return rht_apply_out(trellis, signs) + mx.where(nv_mask, y, 0)
+
+
+def sum_expert_outputs(y, weights, signs=None, nv_mask=None):
+    """Sum [tokens, experts, width] contributions, rotating the trellis sum once per token."""
+    weighted = y * weights[..., None]
+    if signs is None:
+        return mx.sum(weighted, axis=1)
+    if nv_mask is None:
+        return rht_apply_out(mx.sum(weighted, axis=1), signs)
+    trellis = mx.sum(mx.where(nv_mask, 0, weighted), axis=1)
+    native = mx.sum(mx.where(nv_mask, weighted, 0), axis=1)
+    return rht_apply_out(trellis, signs) + native
+
+
 # ----------------------------------------------------------------------------- Half-Warp Row-Trellis Metal Kernel
+
+class _TrellisWindow:
+    """Generate word loads and constant 12-bit extracts for one reversed-stream chunk."""
+
+    def __init__(self, k: int | str, n: int, ch: int, g: int = 1):
+        seq = PERIODIC_RTR_KSEQ[k] if isinstance(k, str) else (k,)
+        self.wpr = rtr_wpr(n, k) if isinstance(k, str) else n * k // 32
+        assert n % ch == 0 and ch % len(seq) == 0 and ch % g == 0
+        self.chunks = n // ch
+        self.bits = (ch // len(seq)) * sum(seq)
+        steps = seq * (ch // len(seq))
+        self.offsets = [sum(steps[i + g:]) for i in range(0, ch, g)]
+
+    def emit_base(self, a, chunk: str):
+        a(f"const uint bit_base = ({self.chunks - 1}u - ({chunk})) * {self.bits}u;")
+        a("const uint word_base = bit_base >> 5;")
+
+    def emit_states(self, a, row_ptr: str) -> list[str]:
+        # Align the little-endian window once. Each state then uses constant register
+        # indices and shifts. A 16-column chunk needs at most four loads, even at 5 bpw.
+        span = self.offsets[0] + 12
+        max_off = 32 - math.gcd(32, self.bits)
+        loads = (span + max_off + 31) // 32
+        a(f"const auto stream = ({row_ptr}) + word_base;")
+        for i in range(loads):
+            a(f"const uint raw{i} = word_base + {i}u < {self.wpr}u ? stream[{i}] : 0u;")
+        for i in range((span + 31) // 32):
+            val = f"raw{i}"
+            if max_off:
+                val += " >> (bit_base & 31u)"
+                if i + 1 < loads:
+                    val += f" | ((bit_base & 31u) ? raw{i + 1} << (32u - (bit_base & 31u)) : 0u)"
+            a(f"const uint w{i} = {val};")
+        states = []
+        for bit in self.offsets:
+            wi, off = divmod(bit, 32)
+            val = f"w{wi} >> {off}u"
+            if off + 12 > 32:
+                val += f" | w{wi + 1} << {32 - off}u"
+            states.append(f"(({val}) & 4095u)")
+        return states
+
 
 @lru_cache(maxsize=64)
 def make_halfwarp_trellis_kernel(
-    k: int,
+    k: int | str,
     n: int,
     g: int,
     lut_entries: int,
@@ -120,21 +185,16 @@ def make_halfwarp_trellis_kernel(
     sg: int = _SG,
     rps: int = 4,
 ):
-    """Unified 16-lane-per-row Metal kernel for `ht1..ht3` (4 KB SRAM) and `rtr1..rtr4` (8 KB SRAM).
+    """Unified 16-lane-per-row Metal kernel for hashed and scalar (including periodic) trellises.
 
     Supports both:
       - Fused top-K MoE experts (`n_slots = 1..8`, `expert_ids[slot]` selects expert slab)
       - Dense matrix matvec / batched prefill (`n_slots = T`, `expert_ids = zeros(T)`, `shared_x = 0`)
     """
-    ch = 16 if (n % 256 == 0 and 16 % g == 0) else 8
-    assert n % (16 * ch) == 0, f"n={n} not divisible by 16*ch={16*ch}"
-    assert ch % g == 0, f"ch={ch} not divisible by g={g}"
-    iters = n // (16 * ch)
-    wpr = (n * k) // 32
-    mod32 = (ch * k) % 32
-    need_off = mod32 != 0
-    span = (ch - g) * k + 12 + (16 if mod32 == 16 else (31 if need_off else 0))
-    nw = (span + 31) // 32
+    ch = 16 if (n % 256 == 0 or isinstance(k, str) and n % 16 == 0) else 8
+    window = _TrellisWindow(k, n, ch, g)
+    iters = (window.chunks + 15) // 16
+    wpr = window.wpr
     slots = 1 if g == 1 else (2 if g == 2 else 4)
     vec = "half" if slots == 1 else f"half{slots}"
     log2_K = int(round(math.log2(lut_entries)))
@@ -194,48 +254,26 @@ def make_halfwarp_trellis_kernel(
     a("        continue;")
     a("    }")
     a("    const uint x_row = (x_div == 1u) ? slot : (slot / x_div);")
-    a(f"    const device float* xs = x + (ulong)x_row * {n}u;")
-    a("    const device uint* ecodes = codes + (ulong)eid * expert_code_stride;")
-    a("    const device half* escales = scales + (ulong)eid * m_rows;")
+    a(f"    const auto xs = x + (ulong)x_row * {n}u;")
+    a("    const auto ecodes = codes + (ulong)eid * expert_code_stride;")
+    a("    const auto escales = scales + (ulong)eid * m_rows;")
     a("    float acc[RPS];")
     a("    for (uint r = 0; r < RPS; r++) acc[r] = 0.0f;")
     a("    for (uint it = 0; it < iters; it++) {")
     a("        const uint c = hl + 16u * it;")
+    if window.chunks % 16:
+        a(f"        if (c >= {window.chunks}u) continue;")
     a(f"        float xr[{ch}];")
     for i in range(ch):
         a(f"        xr[{i}] = xs[c * {ch}u + {i}u];")
-    a(f"        const uint B = ({n}u - {ch}u * (c + 1u)) * {k}u, w0 = B >> 5;")
-    if need_off:
-        a("        const uint o = B & 31u;")
+    window.emit_base(a, "c")
     a("        #pragma unroll")
     a("        for (uint r = 0; r < RPS; r++) {")
     a("            const uint row = min(r0 + r, m_rows - 1u);")
-    a("            const device uint* p = ecodes + (ulong)row * wpr + w0;")
-    a(f"            uint w[{nw + 1}];")
-    for i in range(nw):
-        a(f"            w[{i}] = (w0 + {i}u < wpr) ? p[{i}] : 0u;")
-    a(f"            w[{nw}] = 0u;")
-    const_off = not need_off
-    if mod32 == 16:
-        a("            if (o != 0u) {")
-        for i in range(nw):
-            a(f"                w[{i}] = (w[{i}] >> 16u) | (w[{i + 1}] << 16u);")
-        a("            }")
-        const_off = True
+    states = window.emit_states(a, "ecodes + (ulong)row * wpr")
     a("            float a_val = 0.0f;")
-    for i in range(0, ch, g):
-        last = i + g - 1
-        bit = (ch - 1 - last) * k
-        if not const_off:
-            a(f"            {{ const uint bit = o + {bit}u, wi = bit >> 5, off = bit & 31u;")
-            a(f"              const uint s = ((w[wi] >> off) | (off == 0u ? 0u : (w[wi + 1] << (32u - off)))) & 4095u;")
-        else:
-            wi, off = bit >> 5, bit & 31
-            if off + 12 <= 32:
-                a(f"            {{ const uint s = extract_bits(w[{wi}], {off}u, 12u);")
-            else:
-                lo = 32 - off
-                a(f"            {{ const uint s = insert_bits(extract_bits(w[{wi}], {off}u, {lo}u), w[{wi + 1}], {lo}u, {12 - lo}u);")
+    for i, state in zip(range(0, ch, g), states):
+        a(f"            {{ const uint s = {state};")
         if use_hash:
             a(f"              const uint idx = (s * {HASH_MULT_HEX}) >> {shift}u;")
         else:
@@ -276,7 +314,7 @@ def trellis_matvec(
     expert_ids: mx.array,
     m: int,
     n: int,
-    k: int,
+    k: int | str,
     g: int,
     lut_entries: int,
     hash_mult: int,
@@ -284,7 +322,7 @@ def trellis_matvec(
     tg_count: int = _TG_COUNT,
     x_div: int | None = None,
 ) -> mx.array:
-    """Execute half-warp trellis matvec; returns float32[n_slots, m]."""
+    """Return float32[n_slots, m]. Pass a fixed bit width or a scalar trellis format name as k."""
     n_slots = int(expert_ids.shape[0])
     x_div_val = int(x_div) if x_div is not None else (n_slots if shared_x else 1)
     blocks_per_slot = (m + 3) // 4
@@ -293,7 +331,7 @@ def trellis_matvec(
     kern = make_halfwarp_trellis_kernel(k, n, g, lut_entries, hash_mult)
     meta = _meta_u32(m, n_slots, x_div_val, ntg)
     out = kern(
-        inputs=[x_rot.reshape(-1), codes.reshape(-1), scales_f16.reshape(-1), lut_f16.reshape(-1), expert_ids, meta],
+        inputs=[x_rot.astype(mx.float32).reshape(-1), codes.view(mx.uint32).reshape(-1), scales_f16.reshape(-1), lut_f16.reshape(-1), expert_ids, meta],
         grid=(ntg * _SG * 32, 1, 1),
         threadgroup=(_SG * 32, 1, 1),
         output_shapes=[(n_slots * m,)],
@@ -304,7 +342,7 @@ def trellis_matvec(
 
 @lru_cache(maxsize=128)
 def make_halfwarp_trellis_dense_bt_kernel(
-    k: int,
+    k: int | str,
     n: int,
     g: int,
     lut_entries: int,
@@ -317,14 +355,10 @@ def make_halfwarp_trellis_dense_bt_kernel(
     Eliminates 8x redundant weight DRAM traffic and 8x redundant bit-unpacking/LUT lookups on
     dense attention linears & `lm_head` during DSpark block-8 verify and prefill.
     """
-    ch = 16 if (n % 256 == 0 and 16 % g == 0) else 8
-    assert n % (16 * ch) == 0 and ch % g == 0
-    iters = n // (16 * ch)
-    wpr = (n * k) // 32
-    mod32 = (ch * k) % 32
-    need_off = mod32 != 0
-    span = (ch - g) * k + 12 + (16 if mod32 == 16 else (31 if need_off else 0))
-    nw = (span + 31) // 32
+    ch = 16 if (n % 256 == 0 or isinstance(k, str) and n % 16 == 0) else 8
+    window = _TrellisWindow(k, n, ch, g)
+    iters = (window.chunks + 15) // 16
+    wpr = window.wpr
     slots = 1 if g == 1 else (2 if g == 2 else 4)
     vec = "half" if slots == 1 else f"half{slots}"
     log2_K = int(round(math.log2(lut_entries)))
@@ -359,38 +393,16 @@ def make_halfwarp_trellis_dense_bt_kernel(
     a("    float acc[TBLK];")
     a("    #pragma unroll")
     a("    for (uint t = 0; t < TBLK; t++) acc[t] = 0.0f;")
-    a("    const device uint* row_codes = codes + (ulong)row * wpr;")
+    a("    const auto row_codes = codes + (ulong)row * wpr;")
     a("    for (uint it = 0; it < iters; it++) {")
     a("        const uint c = hl + 16u * it;")
+    if window.chunks % 16:
+        a(f"        if (c >= {window.chunks}u) continue;")
     a(f"        const uint col0 = c * {ch}u;")
-    a(f"        const uint B = ({n}u - {ch}u * (c + 1u)) * {k}u, w0 = B >> 5;")
-    if need_off:
-        a("        const uint o = B & 31u;")
-    a("        const device uint* p = row_codes + w0;")
-    a(f"        uint w[{nw + 1}];")
-    for i in range(nw):
-        a(f"        w[{i}] = (w0 + {i}u < wpr) ? p[{i}] : 0u;")
-    a(f"        w[{nw}] = 0u;")
-    const_off = not need_off
-    if mod32 == 16:
-        a("        if (o != 0u) {")
-        for i in range(nw):
-            a(f"            w[{i}] = (w[{i}] >> 16u) | (w[{i + 1}] << 16u);")
-        a("        }")
-        const_off = True
-    for i in range(0, ch, g):
-        last = i + g - 1
-        bit = (ch - 1 - last) * k
-        if not const_off:
-            a(f"        {{ const uint bit = o + {bit}u, wi = bit >> 5, off = bit & 31u;")
-            a(f"          const uint s = ((w[wi] >> off) | (off == 0u ? 0u : (w[wi + 1] << (32u - off)))) & 4095u;")
-        else:
-            wi, off = bit >> 5, bit & 31
-            if off + 12 <= 32:
-                a(f"        {{ const uint s = extract_bits(w[{wi}], {off}u, 12u);")
-            else:
-                lo = 32 - off
-                a(f"        {{ const uint s = insert_bits(extract_bits(w[{wi}], {off}u, {lo}u), w[{wi + 1}], {lo}u, {12 - lo}u);")
+    window.emit_base(a, "c")
+    states = window.emit_states(a, "row_codes")
+    for i, state in zip(range(0, ch, g), states):
+        a(f"            {{ const uint s = {state};")
         if use_hash:
             a(f"          const uint idx = (s * {HASH_MULT_HEX}) >> {shift}u;")
         else:
@@ -434,14 +446,14 @@ def trellis_dense_matmul(
     lut_f16: mx.array,
     m: int,
     n: int,
-    k: int,
+    k: int | str,
     g: int,
     lut_entries: int,
     hash_mult: int,
     tg_count: int = _TG_COUNT,
 ) -> mx.array:
     """Dense matrix multiply x_rot[T, n] @ W.T -> [T, m] reading packed weights 1x per 8-token block."""
-    x2 = x_rot.reshape(-1, n)
+    x2 = x_rot.astype(mx.float32).reshape(-1, n)
     T = int(x2.shape[0])
     if T == 1:
         return trellis_matvec(
@@ -449,7 +461,7 @@ def trellis_dense_matmul(
             m, n, k, g, lut_entries, hash_mult, x_div=1, tg_count=tg_count,
         )
     parts = []
-    c_flat = codes.reshape(-1)
+    c_flat = codes.view(mx.uint32).reshape(-1)
     s_flat = scales_f16.reshape(-1)
     l_flat = lut_f16.reshape(-1)
     ntg = max(1, min(tg_count, (m + 2 * _SG - 1) // (2 * _SG)))
@@ -476,7 +488,7 @@ def trellis_dense_matmul(
 
 @lru_cache(maxsize=64)
 def make_halfwarp_trellis_moe_grouped_kernel(
-    k: int,
+    k: int | str,
     n: int,
     g: int,
     lut_entries: int,
@@ -489,13 +501,9 @@ def make_halfwarp_trellis_moe_grouped_kernel(
     active expert's packed codes are read & decoded ONCE and multiplied against all `1..8` tokens hitting it.
     """
     ch = 16 if (n % 256 == 0 and 16 % g == 0) else 8
-    assert n % (16 * ch) == 0 and ch % g == 0
-    iters = n // (16 * ch)
-    wpr = (n * k) // 32
-    mod32 = (ch * k) % 32
-    need_off = mod32 != 0
-    span = (ch - g) * k + 12 + (16 if mod32 == 16 else (31 if need_off else 0))
-    nw = (span + 31) // 32
+    window = _TrellisWindow(k, n, ch, g)
+    iters = (window.chunks + 15) // 16
+    wpr = window.wpr
     slots = 1 if g == 1 else (2 if g == 2 else 4)
     vec = "half" if slots == 1 else f"half{slots}"
     log2_K = int(round(math.log2(lut_entries)))
@@ -598,35 +606,12 @@ def make_halfwarp_trellis_moe_grouped_kernel(
             a(f"        float a{b} = 0.0f;")
         a("        for (uint it = 0; it < iters; it++) {")
         a("            const uint c = hl + 16u * it;")
+        if window.chunks % 16:
+            a(f"            if (c >= {window.chunks}u) continue;")
         a(f"            const uint col0 = c * {ch}u;")
-        a(f"            const uint B = ({n}u - {ch}u * (c + 1u)) * {k}u, w0 = B >> 5;")
-        if need_off:
-            a("            const uint o = B & 31u;")
-        a("            const device uint* p = row_codes + w0;")
-        a(f"            uint w[{nw + 1}];")
-        for i in range(nw):
-            a(f"            w[{i}] = (w0 + {i}u < wpr) ? p[{i}] : 0u;")
-        a(f"            w[{nw}] = 0u;")
-        const_off = not need_off
-        if mod32 == 16:
-            a("            if (o != 0u) {")
-            for i in range(nw):
-                a(f"                w[{i}] = (w[{i}] >> 16u) | (w[{i + 1}] << 16u);")
-            a("            }")
-            const_off = True
-        for i in range(0, ch, g):
-            last = i + g - 1
-            bit = (ch - 1 - last) * k
-            if not const_off:
-                a(f"            {{ const uint bit = o + {bit}u, wi = bit >> 5, off = bit & 31u;")
-                a(f"              const uint s = ((w[wi] >> off) | (off == 0u ? 0u : (w[wi + 1] << (32u - off)))) & 4095u;")
-            else:
-                wi, off = bit >> 5, bit & 31
-                if off + 12 <= 32:
-                    a(f"            {{ const uint s = extract_bits(w[{wi}], {off}u, 12u);")
-                else:
-                    lo = 32 - off
-                    a(f"            {{ const uint s = insert_bits(extract_bits(w[{wi}], {off}u, {lo}u), w[{wi + 1}], {lo}u, {12 - lo}u);")
+        window.emit_base(a, "c")
+        for i, state in zip(range(0, ch, g), window.emit_states(a, "row_codes")):
+            a(f"            {{ const uint s = {state};")
             if use_hash:
                 a(f"              const uint idx = (s * {HASH_MULT_HEX}) >> {shift}u;")
             else:
@@ -676,7 +661,7 @@ def trellis_moe_grouped(
     expert_ids: mx.array,
     m: int,
     n: int,
-    k: int,
+    k: int | str,
     g: int,
     lut_entries: int,
     hash_mult: int,
@@ -705,14 +690,27 @@ def trellis_moe_grouped(
 
 # ----------------------------------------------------------------------------- Half-Warp Lloyd-Max (lm6 / lm8) Metal Kernel
 
+# Dense-only Metal dispatch IDs come from the same table as expert IDs.
+_LM_BITS = {FMT_ID[f"lm{k}"]: k for k in (4, 5, 6, 8)}
+
+
+def _lm_index(bits: int, column: int, pointer: str = "p") -> str:
+    """Metal expression for one little-endian Lloyd-Max index in a byte-aligned chunk."""
+    byte, shift = divmod(bits * column, 8)
+    value = f"(uint){pointer}[{byte}]"
+    if shift + bits > 8:
+        value = f"({value} | ((uint){pointer}[{byte + 1}] << 8u))"
+    return f"(({value} >> {shift}u) & {(1 << bits) - 1}u)"
+
+
 @lru_cache(maxsize=32)
 def make_halfwarp_lm_kernel(k: int, n: int, sg: int = _SG, rps: int = 4):
-    """Half-warp Metal kernel for bit-packed scalar Lloyd-Max (`lm6` or `lm8`) with 256B-1KB SRAM LUT."""
-    assert k in (6, 8), f"Only lm6/lm8 supported, got k={k}"
+    """Half-warp Metal kernel for bit-packed scalar Lloyd-Max (`lm4`, `lm5`, `lm6`, or `lm8`) with 256B-1KB SRAM LUT."""
+    assert k in (4, 5, 6, 8)
     assert n % 64 == 0, f"n={n} must be divisible by 64"
     # Each of 16 lanes processes ch=8 (or 16) columns per iter; 4 cols = 3 bytes (lm6) or 4 bytes (lm8)
     ch = 16 if n % 256 == 0 else 8
-    iters = n // (16 * ch)
+    iters = (n // ch + 15) // 16
     bpr = (n * k) // 8  # bytes per row (divisible by 4 because ch*k/8 is integer and n%64==0)
     n_levels = 1 << k
 
@@ -745,6 +743,8 @@ def make_halfwarp_lm_kernel(k: int, n: int, sg: int = _SG, rps: int = 4):
     a("    for (uint r = 0; r < RPS; r++) acc[r] = 0.0f;")
     a("    for (uint it = 0; it < iters; it++) {")
     a("        const uint c = hl + 16u * it;")
+    if n % (16 * ch):
+        a(f"        if (c >= {n // ch}u) continue;")
     a(f"        float xr[{ch}];")
     for i in range(ch):
         a(f"        xr[{i}] = xs[c * {ch}u + {i}u];")
@@ -754,7 +754,10 @@ def make_halfwarp_lm_kernel(k: int, n: int, sg: int = _SG, rps: int = 4):
     a("            const uint row = min(r0 + r, m_rows - 1u);")
     a("            const device uchar* p = codes + (ulong)row * bpr + byte_off;")
     a("            float a_val = 0.0f;")
-    if k == 8:
+    if k in (4, 5):
+        for i in range(ch):
+            a(f"            a_val += tg_lut[{_lm_index(k, i)}] * xr[{i}];")
+    elif k == 8:
         for i in range(0, ch, 4):
             a(f"            a_val += tg_lut[p[{i}]] * xr[{i}] + tg_lut[p[{i+1}]] * xr[{i+1}] + tg_lut[p[{i+2}]] * xr[{i+2}] + tg_lut[p[{i+3}]] * xr[{i+3}];")
     else:  # k == 6: 4 indices packed in 3 bytes
@@ -794,7 +797,7 @@ def lm_matvec(
     k: int,
     tg_count: int = _TG_COUNT,
 ) -> mx.array:
-    """Execute half-warp packed lm6/lm8 matvec on x_rot[T, n]; returns float32[T, m]."""
+    """Execute half-warp packed Lloyd-Max matvec on x_rot[T, n]; returns float32[T, m]."""
     x2 = x_rot.reshape(-1, n)
     n_slots = int(x2.shape[0])
     blocks_per_slot = (m + 3) // 4
@@ -803,7 +806,7 @@ def lm_matvec(
     kern = make_halfwarp_lm_kernel(k, n)
     meta = _meta_u32(m, n_slots, ntg)
     out = kern(
-        inputs=[x2.reshape(-1), codes_u8.reshape(-1), scales_f16.reshape(-1), levels_f32.reshape(-1), meta],
+        inputs=[x2.reshape(-1), codes_u8.view(mx.uint8).reshape(-1), scales_f16.reshape(-1), levels_f32.reshape(-1), meta],
         grid=(ntg * _SG * 32, 1, 1),
         threadgroup=(_SG * 32, 1, 1),
         output_shapes=[(n_slots * m,)],
@@ -814,10 +817,10 @@ def lm_matvec(
 
 @lru_cache(maxsize=64)
 def make_halfwarp_lm_dense_bt_kernel(k: int, n: int, t_blk: int, sg: int = _SG):
-    """Multi-token batched half-warp lm6/lm8 kernel: reads each packed row ONCE across `t_blk` tokens!"""
-    assert k in (6, 8) and n % 64 == 0
+    """Multi-token batched half-warp Lloyd-Max kernel: reads each packed row ONCE across `t_blk` tokens!"""
+    assert k in (4, 5, 6, 8) and n % 64 == 0
     ch = 16 if n % 256 == 0 else 8
-    iters = n // (16 * ch)
+    iters = (n // ch + 15) // 16
     bpr = (n * k) // 8
     n_levels = 1 << k
 
@@ -846,9 +849,16 @@ def make_halfwarp_lm_dense_bt_kernel(k: int, n: int, t_blk: int, sg: int = _SG):
     a("    const device uchar* row_codes = codes + (ulong)row * bpr;")
     a("    for (uint it = 0; it < iters; it++) {")
     a("        const uint c = hl + 16u * it;")
+    if n % (16 * ch):
+        a(f"        if (c >= {n // ch}u) continue;")
     a(f"        const uint col0 = c * {ch}u;")
     a(f"        const device uchar* p = row_codes + ((c * {ch}u * {k}u) >> 3);")
-    if k == 8:
+    if k in (4, 5):
+        for i in range(ch):
+            a(f"        {{ const float w = tg_lut[{_lm_index(k, i)}];")
+            a("          #pragma unroll")
+            a(f"          for (uint t = 0; t < TBLK; t++) acc[t] += w * x[(ulong)t * {n}u + col0 + {i}u]; }}")
+    elif k == 8:
         for i in range(0, ch, 4):
             a(f"        {{ const float w0 = tg_lut[p[{i}]], w1 = tg_lut[p[{i+1}]], w2 = tg_lut[p[{i+2}]], w3 = tg_lut[p[{i+3}]];")
             a("          #pragma unroll")
@@ -891,13 +901,13 @@ def lm_dense_matmul(
     k: int,
     tg_count: int = _TG_COUNT,
 ) -> mx.array:
-    """Dense lm6/lm8 matmul reading packed weights 1x per 8-token block."""
+    """Dense Lloyd-Max matmul reading packed weights 1x per 8-token block."""
     x2 = x_rot.reshape(-1, n)
     T = int(x2.shape[0])
     if T == 1:
         return lm_matvec(x2, codes_u8, scales_f16, levels_f32, m, n, k, tg_count=tg_count)
     parts = []
-    c_flat = codes_u8.reshape(-1)
+    c_flat = codes_u8.view(mx.uint8).reshape(-1)
     s_flat = scales_f16.reshape(-1)
     l_flat = levels_f32.reshape(-1)
     ntg = max(1, min(tg_count, (m + 2 * _SG - 1) // (2 * _SG)))

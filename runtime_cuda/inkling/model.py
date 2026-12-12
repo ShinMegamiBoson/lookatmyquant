@@ -26,8 +26,9 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from safetensors.torch import load_file
-from triton.runtime.errors import OutOfResources
 
+from ..format_metadata import FMT_ID, FMT_PARAMS, NVFP4_FID
+from .artifacts import layer_lut_overrides, load_arrays, open_packed, packed_path
 from .attention import (
     decode_attention,
     decode_attention_k2v1_twotier,
@@ -47,16 +48,20 @@ from .conv import (
     kv_conv_write_,
     kv_conv_write_lm_,
     lm_bytes_per_head,
-    parse_kv_mode,
 )
 from .k2v1_cache import CudaK2V1Slot, SharedPrefillSlabs
+from .kv_policy import (
+    _default_global_kv_mode, _normalize_kv_mode, _slot_is_sliding, _slot_phys_layer,
+    parse_kv_mode, resolve_inkling_cuda_kv_mode, sliding_cache_capacity,
+)
 from .fused import block_attn_res_fused, message_gates_fused
-from .packed_modules import FMT_ID, FastPackedLinear, FastPackedLMHead, _Mat, _signs, _t
-from .formats import FMT_PARAMS, NVFP4_FID, rht_in, rht_in_stack, rht_out, rht_out_stack
+from .packed_modules import FastPackedLinear, FastPackedLMHead, _Mat, _signs, _t
+from .formats import decode_lm, decode_trellis, rht_in, rht_in_stack, rht_out, rht_out_stack
 from .gemv import DenseStageGEMV, MoESideGEMV
+from .rht import rht
 from .schema import validate_packed_dir
 from .tuning import tuning_for
-from .triton_kernels import group_by_expert, mark_small_block_only, packed_matmul, prefill_block_t
+from .triton_kernels import SMALL_BLOCK_T, group_by_expert, packed_matmul, prefill_block_t
 
 
 @dataclass
@@ -144,15 +149,6 @@ _COMPILE = os.environ.get("LAMQ_CUDA_COMPILE", "1") != "0"
 torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
 
 
-@functools.lru_cache(maxsize=None)
-def _inductor_handles_bf16(device_index: int | None = None) -> bool:
-    """Inductor refuses graphs with bf16 inputs or outputs below SM 80 (Turing and older)."""
-    if not torch.cuda.is_available():
-        return True
-    idx = torch.cuda.current_device() if device_index is None else device_index
-    return torch.cuda.get_device_capability(idx)[0] >= 8
-
-
 def _cuda_device_index(args, kwargs) -> int | None:
     for v in (*args, *kwargs.values()):
         if isinstance(v, torch.Tensor) and v.is_cuda:
@@ -164,21 +160,22 @@ def _fused(fn):
     if not _COMPILE:
         return fn
     compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-    eager = False
+    eager_devices: set[int] = set()
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        # Below SM 80 most helpers still compile; the few with bf16 inputs or outputs are skipped by Inductor, which
-        # fullgraph=True raises before anything runs. Those few then run eagerly from their first call on.
-        nonlocal eager
-        if eager:
+        # Inductor skips some bf16 graphs below SM 80. Keep the fallback local to this helper and GPU.
+        if eager_devices and _cuda_device_index(args, kwargs) in eager_devices:
             return fn(*args, **kwargs)
         try:
             return compiled(*args, **kwargs)
         except RuntimeError as error:
-            if _inductor_handles_bf16(_cuda_device_index(args, kwargs)) or "found no compiled frames" not in str(error):
+            if "found no compiled frames" not in str(error):
                 raise
-            eager = True
+            index = _cuda_device_index(args, kwargs)
+            if index is None or torch.cuda.get_device_capability(index)[0] >= 8:
+                raise
+            eager_devices.add(index)
             return fn(*args, **kwargs)
 
     return run
@@ -324,35 +321,6 @@ def moe_combine(dn, w):
 
 # ----------------------------------------------------------------------------- 48-visit static cache
 
-def _slot_phys_layer(cfg: Inkling2Config, slot: int) -> int:
-    if slot < cfg.num_hidden_layers:
-        return slot
-    if slot < cfg.total_visits:
-        n_loop = cfg.loop_end - cfg.loop_start
-        return cfg.loop_start + ((slot - cfg.num_hidden_layers) % n_loop)
-    return cfg.loop_end + (slot - cfg.total_visits)
-
-
-def _slot_is_sliding(cfg: Inkling2Config, slot: int) -> bool:
-    return _slot_phys_layer(cfg, slot) in cfg.local_layer_ids
-
-
-def _normalize_kv_mode(mode: str) -> str:
-    m = mode.strip().lower()
-    if m == "q4":
-        m = "q4_0"
-    elif m == "q8":
-        m = "q8_0"
-    fam, kb, vb = parse_kv_mode(m)
-    if fam == "lm":
-        return f"lm{kb}" if kb == vb else f"lm{kb}_{vb}"
-    return fam
-
-
-def _default_global_kv_mode() -> str:
-    return _normalize_kv_mode(os.environ.get("LAMQ_CUDA_GLOBAL_KV", "fp16"))
-
-
 def _default_global_kv_plan() -> str | None:
     raw = os.environ.get("LAMQ_CUDA_GLOBAL_KV_PLAN", "").strip()
     return raw or None
@@ -441,8 +409,9 @@ def _resolve_slot_modes(
         else:
             phys = _slot_phys_layer(cfg, s)
             slot_modes.append(entries[phys] if phys in entries else fallback)
-    plan_repr = ";".join(f"{k}:{entries[k]}" for k in sorted(entries)) if entries else None
-    return slot_modes, plan_repr
+    plan_parts = [f"*:{fallback}"] if fallback != default_mode else []
+    plan_parts.extend(f"{k}:{entries[k]}" for k in sorted(entries))
+    return slot_modes, ";".join(plan_parts) or None
 
 
 def _snapshot_pair(vram: torch.Tensor, host: torch.Tensor | None, n_save: int, vc: int | None, dim: int) -> torch.Tensor:
@@ -490,16 +459,23 @@ class Inkling2Cache:
     ):
         self.cfg, self.capacity, self.device = cfg, int(capacity), device
         self.prefill_chunk = int(prefill_chunk)
-        self.global_kv_mode = _default_global_kv_mode() if global_kv_mode is None else _normalize_kv_mode(global_kv_mode)
         if kv_vram_cells is None:
             kv_vram_cells = _default_kv_vram_cells()
         self.kv_vram_cells = kv_vram_cells
         self.shared_loop_kv = _default_shared_loop_kv() if shared_loop_kv is None else bool(shared_loop_kv)
         if global_kv_plan is None:
             global_kv_plan = _default_global_kv_plan()
+        if global_kv_plan is None:
+            self.global_kv_mode = resolve_inkling_cuda_kv_mode(
+                cfg, self.capacity, device, self.prefill_chunk, requested=global_kv_mode,
+            )
+        else:
+            # Unspecified layers in an explicit plan keep their historical FP16 fallback.
+            mode = _default_global_kv_mode(global_kv_mode)
+            self.global_kv_mode = "fp16" if mode == "auto" else mode
 
         n, kvh, d = cfg.total_visits, cfg.num_key_value_heads, cfg.head_dim
-        sw_cap = min(self.capacity, cfg.sliding_window_size + max(self.prefill_chunk, 1))
+        sw_cap = sliding_cache_capacity(cfg, self.capacity, self.prefill_chunk)
         self.is_sliding = [_slot_is_sliding(cfg, s) for s in range(n)]
         self.slot_mode, self.global_kv_plan_str = _resolve_slot_modes(
             cfg, n, self.is_sliding, self.global_kv_mode, global_kv_plan,
@@ -817,7 +793,7 @@ class PackedMoE:
     """Sigmoid top-8 router + packed experts. Small batches use one block per (token, expert) pair, built on the
     device without a host sync (capturable); large batches group pairs by expert first."""
 
-    BLOCK_T = 16
+    BLOCK_T = SMALL_BLOCK_T
 
     def __init__(self, arrays, luts, router_w, router_bias, cfg: Inkling2Config, device):
         self.cfg = cfg
@@ -825,6 +801,8 @@ class PackedMoE:
         self.router_bias = router_bias.float()
         self.gu_signs = _signs(arrays["gu_signs_in"], device)
         self.dn_signs = _signs(arrays["dn_signs_in"], device)
+        self.gu_signs_out = _signs(arrays["gu_signs_out"], device) if "gu_signs_out" in arrays else None
+        self.dn_signs_out = _signs(arrays["dn_signs_out"], device) if "dn_signs_out" in arrays else None
         E = cfg.n_routed_experts
         self.sides = {}
         self.row_groups = {}
@@ -856,12 +834,12 @@ class PackedMoE:
                                     _t(arrays[f"{side}_nvfp4_outer"], device).float(),
                                     torch.from_numpy(local).to(device=device, dtype=torch.int32))
             self.sides[side] = (m, n, mats)
-        # decode: all experts of a side in one launch (trellis slabs 0-3, NVFP4 slab 4)
+        # Disk format IDs are independent of the kernel's eight trellis slots and native NVFP4 slot.
         self.unified = {}
         for side, (m, n, mats) in self.sides.items():
             groups = self.row_groups[side]
-            if len(mats) > 4:
-                raise ValueError(f"Triton supports up to four trellis formats per {side} projection")
+            if len(mats) > MoESideGEMV.MAX_SLABS:
+                raise ValueError(f"Triton supports up to {MoESideGEMV.MAX_SLABS} trellis formats per {side} projection")
             slab_of = torch.zeros(E * groups, dtype=torch.int32, device=device)
             loc_of = torch.zeros_like(slab_of)
             for j, (mat, local, _) in enumerate(mats):
@@ -905,21 +883,14 @@ class PackedMoE:
                 continue
             fmt = "nvfp4" if mat is None else mat.fmt
             # Only step up to 64-token blocks once experts average >32 pairs; sparse short prompts are 2.5x slower at 64.
-            want_bt = prefill_block_t(fmt, x_raw.device) if pairs.numel() > n_local * 32 else self.BLOCK_T
-            for bt in dict.fromkeys((want_bt, self.BLOCK_T)):  # 64-token blocks, 16 if sparse or the tile won't fit
-                be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
-                bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
-                try:
-                    if mat is None:
-                        packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
-                                      n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
-                    else:
-                        mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
-                    break
-                except OutOfResources:  # raised compiling, before anything is written to y
-                    if bt == self.BLOCK_T:
-                        raise
-                    mark_small_block_only(fmt, x_raw.device)
+            bt = prefill_block_t(fmt, x_raw.device) if pairs.numel() > n_local * 32 else self.BLOCK_T
+            be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
+            bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
+            if mat is None:
+                packed_matmul(xin, nv[0], nv[1], fmt, m, n, levels=nv[2], block_expert=be, block_pairs=bp,
+                              n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+            else:
+                mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:
@@ -930,8 +901,23 @@ class PackedMoE:
         grouped = T * K > 64
         rot = lambda side, a, s: rht_in(a, s) if self.sides[side][2] else None  # noqa: E731  trellis experts only
         gu = self._side("gu", rot("gu", h, self.gu_signs), h, eids, K, grouped)
+        if self.gu_signs_out is not None and self.sides["gu"][2]:
+            if "gu" in self.nvfp4:
+                # Keep the fixed pair shape so greedy decode can replay this in a CUDA graph.
+                trellis = self.nvfp4["gu"][3][eids] < 0
+                signs = self.gu_signs_out.expand(gu.shape[0], -1)
+                gu = rht(gu[:, None], signs, out=True, mask=trellis)[:, 0]
+            else:
+                gu = rht_out(gu, self.gu_signs_out)
         act = swiglu_f(gu, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
         dn = self._side("dn", rot("dn", act, self.dn_signs), act, eids, 1, grouped)
+        if self.dn_signs_out is not None and self.sides["dn"][2]:
+            if "dn" in self.nvfp4:
+                is_nv = (self.nvfp4["dn"][3][eids] >= 0).reshape_as(w)
+                trellis = moe_combine(dn, w.masked_fill(is_nv, 0))
+                native = moe_combine(dn, w.masked_fill(~is_nv, 0))
+                return rht_out(trellis, self.dn_signs_out) + native
+            return rht_out(moe_combine(dn, w), self.dn_signs_out)
         return moe_combine(dn, w)
 
 
@@ -945,8 +931,11 @@ class PackedDecoderLayer:
         self.is_block_boundary = i % cfg.n_layers_per_attn_res_block == 0
         p = f"model.layers.{i}."
         meta = json.loads((packed_dir / f"layer_{i:02d}_meta.json").read_text())
-        npz = np.load(packed_dir / f"layer_{i:02d}_packed.npz")
-        arrays = {k: npz[k] for k in npz.files}
+        stem = f"layer_{i:02d}"
+        arrays = load_arrays(packed_dir, f"{stem}_packed")
+        overrides = layer_lut_overrides(packed_dir, stem, arrays)
+        if overrides:
+            luts = luts | {fmt: _t(table, device) for fmt, table in overrides.items()}
         lin = lambda name: FastPackedLinear(meta["linears"][name], arrays, luts, device)  # noqa: E731
         self.q_lin = lin("self_attn.q_proj.linear")
         self.k_lin = lin("self_attn.k_proj.linear")
@@ -1241,18 +1230,20 @@ class Inkling2LoopPacked:
         *,
         codec: str = "full",
         tokenizer: Any | None = None,
+        global_kv_mode: str | None = None,
     ):
         from runtime_mlx.inkling_codec import build_latin_codec_mask, resolve_codec
 
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
+        self.global_kv_mode = global_kv_mode
         self.codec = resolve_codec(codec)
         validate_packed_dir(self.packed_dir)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         dev = self.device
         self.cfg = cfg = Inkling2Config.from_json(self.packed_dir / "config.json")
-        luts = {k: torch.from_numpy(v).to(dev) for k, v in np.load(self.packed_dir / "luts.npz").items()}
+        luts = {k: _t(v, dev) for k, v in load_arrays(self.packed_dir, "luts").items()}
         st = load_file(str(self.packed_dir / "steering.safetensors"), device=str(dev))
 
         keep_mask: np.ndarray | None = None
@@ -1262,7 +1253,8 @@ class Inkling2LoopPacked:
                 from transformers import AutoTokenizer
 
                 tok = AutoTokenizer.from_pretrained(str(self.packed_dir), local_files_only=True)
-            order_full = np.asarray(np.load(self.packed_dir / "head_packed.npz")["order"], dtype=np.int64)
+            with open_packed(packed_path(self.packed_dir, "head_packed")) as arrays:
+                order_full = np.asarray(arrays["order"], dtype=np.int64)
             keep_mask = np.asarray(build_latin_codec_mask(tok, order_full.tolist()), dtype=np.bool_)
 
         self.embed_norm_w = st["model.embed_tokens.embed_norm.weight"].float()
@@ -1276,34 +1268,34 @@ class Inkling2LoopPacked:
         self.order = self.lm_head.order
         self._head_keep_mask_np = keep_mask
         self.head_signs = torch.stack(self.lm_head.signs)
-        self.head_dense = DenseStageGEMV([_mat_spec(mat) for mat in self.lm_head.mats], cfg.hidden_size,
-                                         x_rows=list(range(len(self.lm_head.mats))))
+        self.head_dense = None
+        if len(self.lm_head.mats) <= 8:
+            self.head_dense = DenseStageGEMV([_mat_spec(mat) for mat in self.lm_head.mats], cfg.hidden_size,
+                                             x_rows=list(range(len(self.lm_head.mats))))
 
     def _build_embedding(self, luts) -> torch.Tensor:
         """Dense bf16 `[V, H]` table in the original basis, decoded once (0.9 GB)."""
-        from .formats import decode_lm, decode_trellis, rht_out
-
         meta = json.loads((self.packed_dir / "embed_meta.json").read_text())
-        npz = np.load(self.packed_dir / "embed_packed.npz")
-        H = self.cfg.hidden_size
-        rows = []
-        for bm in meta:
-            kb, n_rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
-            scales = _t(npz[f"b{kb}_scales"], self.device)
-            for s in range(0, n_rows, 16384):  # in slices, to bound the float32 temporaries
-                e = min(n_rows, s + 16384)
-                if fmt.startswith("lm"):
-                    bpr = H * bm["k"] // 8
-                    codes = _t(npz[f"b{kb}_codes"].reshape(n_rows, bpr)[s:e], self.device)
-                    Q = decode_lm(codes, scales[s:e], _t(npz[f"b{kb}_levels"], self.device), e - s, H, bm["k"])
-                else:
-                    codes = _t(npz[f"b{kb}_codes"].reshape(n_rows, -1)[s:e], self.device)
-                    Q = decode_trellis(codes, scales[s:e], luts[fmt], H, fmt)
-                rows.append(rht_out(Q, _signs(npz[f"b{kb}_signs_in"], self.device)).to(torch.bfloat16))
-        table = torch.cat(rows, 0)
-        order = torch.from_numpy(np.asarray(npz["order"], dtype=np.int64)).to(self.device)
-        out = torch.empty_like(table)
-        out[order] = table  # row p holds token order[p]
+        hidden = self.cfg.hidden_size
+        with open_packed(packed_path(self.packed_dir, "embed_packed")) as arrays:
+            order = _t(arrays["order"].astype(np.int64), self.device)
+            out = torch.empty((len(order), hidden), dtype=torch.bfloat16, device=self.device)
+            offset = 0
+            for bm in meta:
+                kb, n_rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
+                raw_codes = arrays[f"b{kb}_codes"].reshape(n_rows, -1)
+                scales = _t(arrays[f"b{kb}_scales"], self.device)
+                signs = _signs(arrays[f"b{kb}_signs_in"], self.device)
+                levels = _t(arrays[f"b{kb}_levels"], self.device) if fmt.startswith("lm") else None
+                for s in range(0, n_rows, 16384):
+                    e = min(n_rows, s + 16384)
+                    codes = _t(raw_codes[s:e], self.device)
+                    if levels is not None:
+                        Q = decode_lm(codes, scales[s:e], levels, e - s, hidden, int(fmt[2:]))
+                    else:
+                        Q = decode_trellis(codes, scales[s:e], luts[fmt], hidden, fmt)
+                    out[order[offset + s : offset + e]] = rht_out(Q, signs).to(torch.bfloat16)
+                offset += n_rows
         return out
 
     def make_cache(
@@ -1318,7 +1310,8 @@ class Inkling2LoopPacked:
     ) -> Inkling2Cache:
         return Inkling2Cache(
             self.cfg, capacity, self.device,
-            global_kv_mode=global_kv_mode, kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
+            global_kv_mode=self.global_kv_mode if global_kv_mode is None else global_kv_mode,
+            kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
             shared_loop_kv=shared_loop_kv, global_kv_plan=global_kv_plan,
         )
 
@@ -1392,20 +1385,23 @@ class Inkling2LoopPacked:
     def ordered_logits(self, h: torch.Tensor) -> torch.Tensor:
         """Pre-softcap logits in bucket order (column o is token `order[o]`)."""
         x = h.reshape(-1, h.shape[-1])
-        if x.shape[0] == 1:  # decode: the 8 buckets in one launch (their outputs are already in bucket order)
+        if x.shape[0] == 1 and self.head_dense is not None:
             x_rot = rht_in_stack(x[None].expand(len(self.lm_head.mats), -1, -1), self.head_signs)[:, 0]
             return self.head_dense(x_rot)[None]
         return torch.cat([mat(rht_in(x, s)) for mat, s in zip(self.lm_head.mats, self.lm_head.signs)], dim=-1)
 
     def logits(self, h: torch.Tensor) -> torch.Tensor:
-        return softcap(self.ordered_logits(h)[:, self.lm_head.inv_order], self.cfg.final_logit_softcapping)
+        return self.lm_head.token_order(softcap(self.ordered_logits(h), self.cfg.final_logit_softcapping))
 
     def blocked_columns(self, token_ids) -> torch.Tensor | None:
         """Bucket-order columns of tokens `argmax` must never pick (None if there are none)."""
         ids = sorted({int(t) for t in token_ids or ()})
         if not ids:
             return None
-        return self.lm_head.inv_order[torch.tensor(ids, device=self.device)]
+        cols = self.lm_head.inv_order[torch.tensor(ids, device=self.device)]
+        if self.lm_head.active_vocab_size < self.lm_head.vocab_size:
+            cols = cols[cols < self.lm_head.active_vocab_size]
+        return cols
 
     def argmax(self, h: torch.Tensor, blocked: torch.Tensor | None = None) -> torch.Tensor:
         """Greedy next tokens without the 200K gather (softcap is monotonic). `blocked` comes from `blocked_columns`."""

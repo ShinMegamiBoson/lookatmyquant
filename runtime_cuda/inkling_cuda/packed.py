@@ -7,12 +7,12 @@ import math
 import numpy as np
 
 
-from ..format_metadata import FMT_PARAMS, ID_TO_FMT
+from ..format_metadata import FMT_PARAMS, ID_TO_FMT, NVFP4_FID, PERIODIC_RTR_KSEQ
 
-EXPERT_FORMATS = tuple(ID_TO_FMT.values())
-FORMATS = {**FMT_PARAMS, "lm6": (6, 1, 64, 0), "lm8": (8, 1, 256, 0)}
-
-
+EXPERT_FORMATS = tuple(ID_TO_FMT[fid] for fid in range(NVFP4_FID))
+# This driver passes a single integer bit width to its PTX decoder.
+FORMATS = {name: spec for name, spec in FMT_PARAMS.items() if len(PERIODIC_RTR_KSEQ.get(name, ())) <= 1}
+FORMATS.update(lm6=(6, 1, 64, 0), lm8=(8, 1, 256, 0))
 
 @lru_cache(maxsize=16)
 def hadamard_factors(n):

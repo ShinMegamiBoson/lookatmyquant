@@ -17,9 +17,10 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from .inkling.formats import FMT_PARAMS, ID_TO_FMT, NVFP4_FID, decode_lm, decode_nvfp4, decode_trellis, effective_weight
+from .format_metadata import E2M1
+from .inkling.artifacts import layer_lut_overrides, load_arrays, open_packed, packed_path
+from .inkling.formats import ID_TO_FMT, NVFP4_FID, decode_lm, decode_nvfp4, decode_trellis, effective_weight
 
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 TEACHER_LIN = {
     "self_attn.q_proj.linear": "attn.wq_du.weight",
     "self_attn.k_proj.linear": "attn.wk_dv.weight",
@@ -92,7 +93,7 @@ def main():
     args = ap.parse_args()
     dev = torch.device(args.device)
     P, Tdir = Path(args.packed), Path(args.teacher)
-    luts = dict(np.load(P / "luts.npz"))
+    luts = load_arrays(P, "luts")
     tfiles = sorted(Tdir.glob("model-*.safetensors"))
     assert len(tfiles) == 1, tfiles
     f = safe_open(str(tfiles[0]), "pt")
@@ -103,66 +104,68 @@ def main():
 
     for L in args.layers:
         meta = json.loads((P / f"layer_{L:02d}_meta.json").read_text())
-        arr = np.load(P / f"layer_{L:02d}_packed.npz")
-        for name, lm in meta["linears"].items():
-            s = lm["safe"]
-            Q = packed_linear_Q(lm, arr, luts, dev)
-            si = t(arr[f"lin_{s}_signs_in"].astype(np.float32), dev)
-            so = t(arr[f"lin_{s}_signs_out"].astype(np.float32), dev) if lm.get("out_rot") else None
-            W = effective_weight(Q, si, so)
-            W_ctrl = effective_weight(Q, torch.ones_like(si), so)
-            Wt = f.get_tensor(f"model.llm.layers.{L}.{TEACHER_LIN[name]}").to(dev).float()
-            report(f"L{L} {name}", lm["fmt"], W, Wt, W_ctrl)
-        for side, n in (("gu", 2304), ("dn", 1152)):
-            key = f"{side}_rg_map" if f"{side}_rg_map" in arr else f"{side}_map"
-            emap = arr[key]
-            emap = emap.reshape(emap.shape[0], -1, 2)
-            si = t(arr[f"{side}_signs_in"].astype(np.float32), dev)
-            Wt_all = teacher_experts(f, L, side, args.experts, dev)
-            for j, e in enumerate(args.experts):
-                if len(emap[e]) == 1 and emap[e, 0, 0] == NVFP4_FID:
-                    loc = emap[e, 0, 1]
-                    W = decode_nvfp4(*(t(arr[f"{side}_nvfp4_{p}"][loc], dev) for p in ("codes", "scales", "outer")))
-                    report(f"L{L} expert {e} {side}", "nvfp4", W, Wt_all[j], torch.zeros_like(W))
-                    continue
-                parts, fmts = [], set()
-                for fid, loc in emap[e]:
-                    fmt = ID_TO_FMT[int(fid)]
-                    fmts.add(fmt)
-                    codes = t(arr[f"{side}_{fmt}_codes"][loc], dev)
-                    scales = t(arr[f"{side}_{fmt}_scales"][loc], dev)
-                    parts.append(decode_trellis(codes, scales, t(luts[fmt], dev), n, fmt))
-                Q = parts[0] if len(parts) == 1 else torch.cat(parts)
-                W = effective_weight(Q, si)
-                label = ",".join(sorted(fmts))
-                report(f"L{L} expert {e} {side}", label, W, Wt_all[j], effective_weight(Q, torch.ones_like(si)))
+        with open_packed(packed_path(P, f"layer_{L:02d}_packed")) as arr:
+            layer_luts = luts | layer_lut_overrides(P, f"layer_{L:02d}", arr)
+            for name, lm in meta["linears"].items():
+                s = lm["safe"]
+                Q = packed_linear_Q(lm, arr, layer_luts, dev)
+                si = t(arr[f"lin_{s}_signs_in"].astype(np.float32), dev)
+                so = t(arr[f"lin_{s}_signs_out"].astype(np.float32), dev) if lm.get("out_rot", f"lin_{s}_signs_out" in arr) else None
+                W = effective_weight(Q, si, so)
+                W_ctrl = effective_weight(Q, torch.ones_like(si), so)
+                Wt = f.get_tensor(f"model.llm.layers.{L}.{TEACHER_LIN[name]}").to(dev).float()
+                report(f"L{L} {name}", lm["fmt"], W, Wt, W_ctrl)
+            for side, n in (("gu", 2304), ("dn", 1152)):
+                key = f"{side}_rg_map" if f"{side}_rg_map" in arr else f"{side}_map"
+                emap = arr[key]
+                emap = emap.reshape(emap.shape[0], -1, 2)
+                si = t(arr[f"{side}_signs_in"].astype(np.float32), dev)
+                so = t(arr[f"{side}_signs_out"], dev) if f"{side}_signs_out" in arr else None
+                Wt_all = teacher_experts(f, L, side, args.experts, dev)
+                for j, e in enumerate(args.experts):
+                    if len(emap[e]) == 1 and emap[e, 0, 0] == NVFP4_FID:
+                        loc = emap[e, 0, 1]
+                        W = decode_nvfp4(*(t(arr[f"{side}_nvfp4_{p}"][loc], dev) for p in ("codes", "scales", "outer")))
+                        report(f"L{L} expert {e} {side}", "nvfp4", W, Wt_all[j], torch.zeros_like(W))
+                        continue
+                    parts, fmts = [], set()
+                    for fid, loc in emap[e]:
+                        fmt = ID_TO_FMT[int(fid)]
+                        fmts.add(fmt)
+                        codes = t(arr[f"{side}_{fmt}_codes"][loc], dev)
+                        scales = t(arr[f"{side}_{fmt}_scales"][loc], dev)
+                        parts.append(decode_trellis(codes, scales, t(layer_luts[fmt], dev), n, fmt))
+                    Q = parts[0] if len(parts) == 1 else torch.cat(parts)
+                    W = effective_weight(Q, si, so)
+                    label = ",".join(sorted(fmts))
+                    report(f"L{L} expert {e} {side}", label, W, Wt_all[j], effective_weight(Q, torch.ones_like(si), so))
 
     # Embedding and LM head: packed rows are in bucket order; row p holds token order[p].
     for kind, tkey in (("embed", "model.llm.embed.weight"), ("head", "model.llm.unembed.weight")):
         meta = json.loads((P / f"{kind}_meta.json").read_text())
-        npz = np.load(P / f"{kind}_packed.npz")
-        order = npz["order"]
-        teach = f.get_slice(tkey)
-        lo = 0
-        for bm in meta:
-            kb, rows, fmt = bm["kb"], bm["rows"], bm["opt"]
-            take = min(rows, args.rows)
-            sel = np.linspace(0, rows - 1, take).astype(np.int64)
-            scales = t(npz[f"b{kb}_scales"], dev)
-            if fmt.startswith("lm"):
-                k = bm["k"]
-                bpr = (2304 * k) // 8
-                codes = npz[f"b{kb}_codes"].reshape(rows, bpr)[sel]
-                Q = decode_lm(t(codes, dev), scales[sel], t(npz[f"b{kb}_levels"], dev), take, 2304, k)
-            else:
-                codes = npz[f"b{kb}_codes"].reshape(rows, -1)[sel]
-                Q = decode_trellis(t(codes, dev), scales[sel], t(luts[fmt], dev), 2304, fmt)
-            si = t(npz[f"b{kb}_signs_in"].astype(np.float32), dev)
-            W = effective_weight(Q, si)
-            tok = order[lo + sel]
-            Wt = torch.stack([teach[int(i) : int(i) + 1][0] for i in tok]).to(dev).float()
-            report(f"{kind} bucket {kb} rows {lo}..{lo + rows}", fmt, W, Wt, effective_weight(Q, torch.ones_like(si)))
-            lo += rows
+        with open_packed(packed_path(P, f"{kind}_packed")) as arrays:
+            order = arrays["order"]
+            teach = f.get_slice(tkey)
+            lo = 0
+            for bm in meta:
+                kb, rows, fmt = bm["kb"], bm["rows"], bm["opt"]
+                take = min(rows, args.rows)
+                sel = np.linspace(0, rows - 1, take).astype(np.int64)
+                scales = t(arrays[f"b{kb}_scales"], dev)
+                if fmt.startswith("lm"):
+                    k = int(fmt[2:])
+                    bpr = (2304 * k) // 8
+                    codes = arrays[f"b{kb}_codes"].view(np.uint8).reshape(rows, bpr)[sel]
+                    Q = decode_lm(t(codes, dev), scales[sel], t(arrays[f"b{kb}_levels"], dev), take, 2304, k)
+                else:
+                    codes = arrays[f"b{kb}_codes"].reshape(rows, -1)[sel]
+                    Q = decode_trellis(t(codes, dev), scales[sel], t(luts[fmt], dev), 2304, fmt)
+                si = t(arrays[f"b{kb}_signs_in"].astype(np.float32), dev)
+                W = effective_weight(Q, si)
+                tok = order[lo + sel]
+                Wt = torch.stack([teach[int(i) : int(i) + 1][0] for i in tok]).to(dev).float()
+                report(f"{kind} bucket {kb} rows {lo}..{lo + rows}", fmt, W, Wt, effective_weight(Q, torch.ones_like(si)))
+                lo += rows
 
 
 if __name__ == "__main__":

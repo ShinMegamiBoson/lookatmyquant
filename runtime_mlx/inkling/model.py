@@ -30,7 +30,6 @@ import numpy as np
 from ..inkling_codec import build_latin_codec_mask, resolve_codec
 
 from .fast_kernels import (
-    FMT_ID,
     DenseStage,
     UnifiedMoESide,
     _has_mpp,
@@ -66,6 +65,10 @@ from .fast_kernels import (
     sigmoid_top8_norm_fast,
     swiglu_rht_1152_fast,
 )
+from .format_metadata import (
+    CUSTOM_RTR_FORMATS, FMT_ID as FMT_ID, FMT_PARAMS, HASH_MULT_U32,
+    ID_TO_FMT, NVFP4_FID, PERIODIC_RTR_KSEQ, rtr_bit_offsets,
+)
 from .k2v1_disk import DiskQ8LRUSlot
 from .k2v1_kernels import (
     gqa_flash_sdpa_q8_slab,
@@ -77,11 +80,12 @@ from .k2v1_kernels import (
     merge_q8_prefill_slabs,
 )
 from .kernels import (
-    HASH_MULT_U32,
     lm_dense_matmul,
     nvfp4_matvec,
     rht_apply_in,
     rht_apply_out,
+    rotate_trellis_output,
+    sum_expert_outputs,
     trellis_dense_matmul,
     trellis_matvec,
     trellis_moe_grouped,
@@ -92,21 +96,10 @@ from .split import (
     SplitInt8Embed,
     SplitPackedMoE,
     SplitStore,
+    load_layer_luts,
     load_luts,
     load_packed_arrays,
 )
-
-NVFP4_FID = 7
-ID_TO_FMT = {0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4"}
-FMT_PARAMS = {
-    "ht1": (1, 4, 512, HASH_MULT_U32),
-    "ht2": (2, 4, 512, HASH_MULT_U32),
-    "ht3": (3, 2, 1024, HASH_MULT_U32),
-    "rtr1": (1, 1, 4096, 0),
-    "rtr2": (2, 1, 4096, 0),
-    "rtr3": (3, 1, 4096, 0),
-    "rtr4": (4, 1, 4096, 0),
-}
 
 
 GLOBAL_KV_MODES = (
@@ -932,30 +925,29 @@ class Inkling2Cache:
 # ----------------------------------------------------------------------------- Packed Linear & MoE Modules
 
 class PackedLinear:
-    """Executes one bit-packed attention linear (`ht*`, `rtr*`, `lm6`, or `lm8`) directly from packed bytes."""
+    """Executes one bit-packed attention linear (`ht*`, `rtr*`, or Lloyd-Max) directly from packed bytes."""
 
     def __init__(self, meta: dict[str, Any], arrays: dict[str, Any], luts: dict[str, mx.array]):
         self.fmt = meta["fmt"]
         self.m = int(meta["m"])
         self.n = int(meta["n"])
-        self.k = int(meta["k"])
         safe = meta["safe"]
         self.codes = mx.array(arrays[f"lin_{safe}_codes"])
         self.scales = mx.array(arrays[f"lin_{safe}_scales"])  # float16
         self.signs_in = mx.array(arrays[f"lin_{safe}_signs_in"].astype(np.float32))
-        self.out_rot = bool(meta.get("out_rot", False))
+        self.out_rot = bool(meta.get("out_rot", f"lin_{safe}_signs_out" in arrays))
         if self.out_rot:
             self.signs_out = mx.array(arrays[f"lin_{safe}_signs_out"].astype(np.float32))
         else:
             self.signs_out = None
         if self.fmt.startswith("lm"):
+            self.k = int(self.fmt[2:])
             self.levels = mx.array(arrays[f"lin_{safe}_levels"].astype(np.float32))
             self.kind = "lm"
         else:
             self.kind = "trellis"
-            self.g = int(meta["g"])
-            self.K = int(meta["K"])
-            self.hash_mult = int(meta["hash_mult"])
+            width, self.g, self.K, self.hash_mult = FMT_PARAMS[self.fmt]
+            self.k = self.fmt if self.fmt in CUSTOM_RTR_FORMATS else width
             self.lut = luts[self.fmt]
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -1010,33 +1002,42 @@ class PackedMoE:
             dn_map_fid = mx.array(dn_map[:, 0].astype(np.int32))
             dn_map_loc = mx.array(dn_map[:, 1].astype(np.uint32))
 
+        # UnifiedMoESide builds one flat resident buffer. Feed it the existing host
+        # views directly; only the unfused kernels need one MLX buffer per slab.
+        as_slab = np.asarray if self._fast else mx.array
         gu_slabs = []
         dn_slabs = []
         for fid, fmt in ID_TO_FMT.items():
+            k, g, K, hmult = FMT_PARAMS[fmt]
+            params = (fmt if fmt in CUSTOM_RTR_FORMATS else k, g, K, hmult)
             gk = f"gu_{fmt}_codes"
             if gk in arrays:
-                gu_slabs.append((fid, mx.array(arrays[gk]), mx.array(arrays[f"gu_{fmt}_scales"]), luts[fmt], FMT_PARAMS[fmt]))
+                gu_slabs.append((fid, as_slab(arrays[gk]), as_slab(arrays[f"gu_{fmt}_scales"]), luts[fmt], params))
             dk = f"dn_{fmt}_codes"
             if dk in arrays:
-                dn_slabs.append((fid, mx.array(arrays[dk]), mx.array(arrays[f"dn_{fmt}_scales"]), luts[fmt], FMT_PARAMS[fmt]))
+                dn_slabs.append((fid, as_slab(arrays[dk]), as_slab(arrays[f"dn_{fmt}_scales"]), luts[fmt], params))
 
         gu_nvfp4 = None
         dn_nvfp4 = None
         if "gu_nvfp4_codes" in arrays:
-            c_u32 = np.ascontiguousarray(arrays["gu_nvfp4_codes"], dtype=np.uint8).view(np.uint32)
+            c_u32 = np.ascontiguousarray(arrays["gu_nvfp4_codes"]).view(np.uint32)
             gu_nvfp4 = (
-                mx.array(c_u32),
-                mx.array(np.ascontiguousarray(arrays["gu_nvfp4_scales"], dtype=np.uint8)),
-                mx.array(np.ascontiguousarray(arrays["gu_nvfp4_outer"], dtype=np.float32)),
+                as_slab(c_u32),
+                as_slab(np.ascontiguousarray(arrays["gu_nvfp4_scales"], dtype=np.uint8)),
+                as_slab(np.ascontiguousarray(arrays["gu_nvfp4_outer"], dtype=np.float32)),
             )
         if "dn_nvfp4_codes" in arrays:
-            c_u32 = np.ascontiguousarray(arrays["dn_nvfp4_codes"], dtype=np.uint8).view(np.uint32)
+            c_u32 = np.ascontiguousarray(arrays["dn_nvfp4_codes"]).view(np.uint32)
             dn_nvfp4 = (
-                mx.array(c_u32),
-                mx.array(np.ascontiguousarray(arrays["dn_nvfp4_scales"], dtype=np.uint8)),
-                mx.array(np.ascontiguousarray(arrays["dn_nvfp4_outer"], dtype=np.float32)),
+                as_slab(c_u32),
+                as_slab(np.ascontiguousarray(arrays["dn_nvfp4_scales"], dtype=np.uint8)),
+                as_slab(np.ascontiguousarray(arrays["dn_nvfp4_outer"], dtype=np.float32)),
             )
 
+        self.gu_signs_out = (mx.array(arrays["gu_signs_out"], dtype=mx.float32)
+                             if gu_slabs and "gu_signs_out" in arrays else None)
+        self.dn_signs_out = (mx.array(arrays["dn_signs_out"], dtype=mx.float32)
+                             if dn_slabs and "dn_signs_out" in arrays else None)
         if self._fast:
             self.gu_unified = UnifiedMoESide(gu_slabs, gu_map_fid, gu_map_loc, 2 * cfg.intermediate_size, cfg.hidden_size, fast_luts, nvfp4_slab=gu_nvfp4, rg_map=gu_rg_map)
             self.dn_unified = UnifiedMoESide(dn_slabs, dn_map_fid, dn_map_loc, cfg.hidden_size, cfg.intermediate_size, fast_luts, nvfp4_slab=dn_nvfp4, rg_map=dn_rg_map)
@@ -1060,6 +1061,34 @@ class PackedMoE:
             self.dn_nvfp4 = dn_nvfp4
             self.e2m1_lut = luts.get("nvfp4_e2m1")
             self.e4m3_lut = luts.get("nvfp4_e4m3")
+
+    def _project_fast(self, raw, rotated, eids, sorted_cache, gu_plan=None, dn_plan=None,
+                      dynamic=False, evolved_plan=None):
+        gu = self.gu_unified(rotated, eids, x_div=8, sorted_cache=sorted_cache, plan=gu_plan,
+                             dynamic_routing=dynamic, x_raw_f16=raw, evolved_plan=evolved_plan)
+        if self.gu_signs_out is not None:
+            gu = rotate_trellis_output(gu, self.gu_signs_out, self.gu_unified.nv_mask(eids))
+        need_raw = self.dn_unified.has_nvfp4
+        activation = swiglu_rht_1152_fast(
+            gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap,
+            out_dtype=mx.float16, eids_flat=eids if dynamic else None, also_raw=need_raw,
+        )
+        act_rot, act_raw = activation if need_raw else (activation, None)
+        return self.dn_unified(act_rot, eids, x_div=1, sorted_cache=sorted_cache, plan=dn_plan,
+                               dynamic_routing=dynamic, x_raw_f16=act_raw, evolved_plan=evolved_plan)
+
+    def _sum_fast(self, dn, eids, weights, dynamic=False):
+        y = dn.reshape(-1, 8, self.cfg.hidden_size)
+        w = weights.reshape(-1, 8)
+        mask = None
+        if self.dn_signs_out is not None:
+            mask = self.dn_unified.nv_mask(eids)
+            if mask is not None:
+                mask = mask.reshape(y.shape[0], 8, -1)
+            if dynamic:
+                # The grouped GEMV does not write inactive routes.
+                y = mx.where(w[..., None] != 0, y, 0)
+        return sum_expert_outputs(y, w, self.dn_signs_out, mask)
 
     def forward_fast_fused_prerot(
         self,
@@ -1107,26 +1136,17 @@ class PackedMoE:
                 e_plan = plan_unified_moe_evolved(eids_flat)
             else:
                 sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
-        need_dn_raw = self.dn_unified.has_nvfp4
-        if dyn:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, dynamic_routing=True, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
-            if need_dn_raw:
-                act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat, also_raw=True)
-            else:
-                act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, eids_flat=eids_flat)
-                act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, dynamic_routing=True, x_raw_f16=act_raw, evolved_plan=e_plan)
-        else:
-            y_gu = self.gu_unified(x_rot_gu_f16, eids_flat, x_div=8, sorted_cache=sc, plan=gu_plan, x_raw_f16=h_mlp_f16, evolved_plan=e_plan)
-            if need_dn_raw:
-                act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
-            else:
-                act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
-                act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, plan=dn_plan, x_raw_f16=act_raw, evolved_plan=e_plan)
-
+        y_dn = self._project_fast(h_mlp_f16, x_rot_gu_f16, eids_flat, sc, gu_plan, dn_plan, dyn, e_plan)
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
-        out, new_prev, raw_sum = moe_wsum_sconv4_res_fused(y_dn, w_norm, prev, post_mlp_conv_w, residual, T, tree_lag=tree_lag, skip_zero_w=dyn)
+        if self.dn_signs_out is None:
+            out, new_prev, raw_sum = moe_wsum_sconv4_res_fused(
+                y_dn, w_norm, prev, post_mlp_conv_w, residual, T, tree_lag=tree_lag, skip_zero_w=dyn,
+            )
+        else:
+            raw_sum = self._sum_fast(y_dn, eids_flat, w_norm, dyn).reshape(1, T, 2304)
+            out, new_prev = short_conv4_res_fused(
+                prev, raw_sum, post_mlp_conv_w, T, 2304, residual=residual, tree_lag=tree_lag,
+            )
         cache.set_conv_after(cache_slot, 3, prev, raw_sum, new_prev)
         return out
 
@@ -1157,14 +1177,8 @@ class PackedMoE:
             x_rot = rht_in_2304_fast(flat, self.gu_signs_in, n_signs=1, T=N, out_dtype=mx.float16)
             e_plan = plan_unified_moe_evolved(eids_flat) if (_has_mpp() and N > 32) else None
             sc = None if (_has_mpp() and N > 32) else (compute_moe_sorted_offsets(eids_flat) if N > 8 else None)
-            y_gu = self.gu_unified(x_rot, eids_flat, x_div=8, sorted_cache=sc, x_raw_f16=flat_f16, evolved_plan=e_plan)
-            if self.dn_unified.has_nvfp4:
-                act_rot, act_raw = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16, also_raw=True)
-            else:
-                act_rot = swiglu_rht_1152_fast(y_gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, out_dtype=mx.float16)
-                act_raw = None
-            y_dn = self.dn_unified(act_rot, eids_flat, x_div=1, sorted_cache=sc, x_raw_f16=act_raw, evolved_plan=e_plan)
-            out = mx.sum(y_dn.reshape(N, 8, 2304) * w_norm.reshape(N, 8, 1), axis=1)
+            y_dn = self._project_fast(flat_f16, x_rot, eids_flat, sc, evolved_plan=e_plan)
+            out = self._sum_fast(y_dn, eids_flat, w_norm)
             return out.reshape(B, T, H)
 
         logits = flat @ self.router_w.T
@@ -1208,6 +1222,8 @@ class PackedMoE:
                         2 * self.cfg.intermediate_size, self.cfg.hidden_size, k, g, K, hmult, x_div=K_top,
                     )
                     y_gu_total = y_f if y_gu_total is None else (y_gu_total + y_f)
+            if self.gu_signs_out is not None:
+                y_gu_total = rht_apply_out(y_gu_total, self.gu_signs_out)
         if self.gu_nvfp4 is not None:
             c_u32, s_u8, o_f32 = self.gu_nvfp4
             locs_nv = gu_locs if len(self.gu_slabs) == 0 else mx.where(gu_fids == NVFP4_FID, gu_locs, self._sentinel)
@@ -1254,123 +1270,98 @@ class PackedMoE:
                 self.cfg.hidden_size, self.cfg.intermediate_size, x_div=1,
                 e2m1_lut=self.e2m1_lut, e4m3_lut=self.e4m3_lut,
             )
-            y_dn_total = y_nv if y_dn_total is None else (y_dn_total + y_nv)
+            if self.dn_signs_out is None:
+                y_dn_total = y_nv if y_dn_total is None else (y_dn_total + y_nv)
 
-        out = mx.sum(y_dn_total.reshape(N, K_top, H) * w_norm[:, :, None], axis=1)
+        out = sum_expert_outputs(y_dn_total.reshape(N, K_top, H), w_norm, self.dn_signs_out)
+        if self.dn_signs_out is not None and self.dn_nvfp4 is not None:
+            out = out + sum_expert_outputs(y_nv.reshape(N, K_top, H), w_norm)
         return out.reshape(B, T, H)
 
 
 # ----------------------------------------------------------------------------- Packed Embed & LM Head
 
+def _embedding_fields(fmt: str, width: int):
+    """Bit position and lookup shape for each column of one packed row."""
+    columns = np.arange(width, dtype=np.uint32)
+    if fmt.startswith("lm"):
+        bits = int(fmt[2:])
+        return columns * bits, (1 << bits) - 1, 0, 1
+    k, group, entries, hash_mult = FMT_PARAMS[fmt]
+    if fmt in PERIODIC_RTR_KSEQ:
+        offsets = rtr_bit_offsets(width, PERIODIC_RTR_KSEQ[fmt]).astype(np.uint32)
+    else:
+        offsets = (width - (columns // group + 1) * group) * k
+    return offsets, 4095, 32 - (entries.bit_length() - 1) if hash_mult else 0, group
+
+
 class PackedEmbed:
-    """100% GPU-resident packed token embedding lookup (zero CPU sync on H=2304; NumPy fallback for mini tests)."""
+    """Decode only the selected token rows, directly on Metal for Inkling-2-Mini."""
 
     def __init__(self, packed_dir: Path, luts: dict[str, mx.array], embed_norm_w: mx.array, eps: float):
         self.meta = json.loads((packed_dir / "embed_meta.json").read_text())
-        npz = np.load(packed_dir / "embed_packed.npz")
-        order = np.array(npz["order"], dtype=np.int32)
+        arrays = load_packed_arrays(packed_dir, "embed_packed")
+        order = np.asarray(arrays["order"], dtype=np.int32)
         inv = np.empty_like(order)
-        inv[order] = np.arange(len(order), dtype=np.int32)
+        inv[order] = np.arange(order.size, dtype=np.int32)
         self.embed_norm_w = embed_norm_w.astype(mx.float32)
         self.hidden_size = int(self.embed_norm_w.shape[0])
         self.eps = eps
         self._fast = self.hidden_size == 2304
+        buckets = []
+        start = 0
+        for bm in self.meta:
+            key = f"b{bm['kb']}"
+            fmt, rows = bm["opt"], int(bm["rows"])
+            raw = np.ascontiguousarray(arrays[key + "_codes"]).view(np.uint8).reshape(rows, -1)
+            if raw.shape[1] % 4:
+                raw = np.pad(raw, ((0, 0), (0, -raw.shape[1] % 4)))
+            offsets, mask, shift, group = _embedding_fields(fmt, self.hidden_size)
+            table = arrays[key + "_levels"] if fmt.startswith("lm") else luts[fmt]
+            buckets.append(dict(
+                lo=start, hi=start + rows, codes=raw.view(np.uint32), offsets=offsets,
+                scales=np.asarray(arrays[key + "_scales"]).reshape(rows),
+                table=np.asarray(table).reshape(-1), mask=mask, shift=shift, group=group,
+                signs_in=np.asarray(arrays[key + "_signs_in"], dtype=np.float32),
+            ))
+            start += rows
 
         if self._fast:
-            self.inv_order_mx = mx.array(inv.astype(np.uint32))
-            codes_parts, scales_parts, levels_parts, signs_parts = [], [], [], []
-            b_hi, b_dims = [], []
-            c_off = s_off = l_off = hi = 0
-            for bm in self.meta:
-                kb = bm["kb"]
-                rows = int(bm["rows"])
-                opt = bm["opt"]
-                k = int(bm["k"])
-                fid = FMT_ID[opt]
-                if opt in ("lm6", "lm8"):
-                    raw_u8 = np.ascontiguousarray(np.array(npz[f"b{kb}_codes"], dtype=np.uint8)).reshape(rows, -1)
-                    c_u32 = raw_u8.view(np.uint32)
-                    lv = np.array(npz[f"b{kb}_levels"], dtype=np.float16).reshape(-1)
-                else:
-                    c_u32 = np.ascontiguousarray(np.array(npz[f"b{kb}_codes"], dtype=np.uint32)).reshape(rows, -1)
-                    lv = np.zeros(0, dtype=np.float16)
-                wpr = int(c_u32.shape[1])
-                hi += rows
-                b_hi.append(hi)
-                b_dims.append([fid, k, wpr, c_off, s_off, l_off])
-                codes_parts.append(c_u32.reshape(-1))
-                scales_parts.append(np.array(npz[f"b{kb}_scales"], dtype=np.float16).reshape(-1))
-                if len(lv):
-                    levels_parts.append(lv)
-                signs_parts.append(np.array(npz[f"b{kb}_signs_in"], dtype=np.float32).reshape(1, 2304))
-                c_off += c_u32.size
-                s_off += rows
-                l_off += len(lv)
-            codes_parts.append(np.zeros(4, dtype=np.uint32))
-            if not levels_parts:
-                levels_parts.append(np.zeros(4, dtype=np.float16))
-            self.gpu_codes = mx.array(np.concatenate(codes_parts))
-            self.gpu_scales = mx.array(np.concatenate(scales_parts))
-            self.gpu_levels = mx.array(np.concatenate(levels_parts))
-            self.gpu_signs_all = mx.array(np.concatenate(signs_parts, axis=0))
-            self.gpu_b_hi = mx.array(np.array(b_hi, dtype=np.uint32))
-            self.gpu_b_dims = mx.array(np.array(b_dims, dtype=np.uint32).reshape(-1))
-            rtr_stack = [
-                (luts[name].reshape(4096).astype(mx.float16) if name in luts else mx.zeros((4096,), dtype=mx.float16))
-                for name in ("rtr1", "rtr2", "rtr3", "rtr4")
-            ]
-            self.gpu_rtr_luts = mx.concatenate(rtr_stack, axis=0)
-            self.nb = len(self.meta)
-            mx.eval(self.inv_order_mx, self.gpu_codes, self.gpu_scales, self.gpu_levels, self.gpu_signs_all, self.gpu_b_hi, self.gpu_b_dims, self.gpu_rtr_luts)
+            self.inv_order_mx = mx.array(inv, dtype=mx.uint32)
+            c_off = l_off = 0
+            dims = []
+            for b in buckets:
+                dims.append([b["codes"].shape[1], c_off, l_off, b["mask"], b["shift"], b["group"]])
+                c_off += b["codes"].size
+                l_off += b["table"].size
+            self.gpu_codes = mx.array(np.concatenate([b["codes"].reshape(-1) for b in buckets]))
+            self.gpu_scales = mx.array(np.concatenate([b["scales"] for b in buckets]), dtype=mx.float16)
+            self.gpu_levels = mx.array(np.concatenate([b["table"] for b in buckets]), dtype=mx.float16)
+            self.gpu_signs_all = mx.array(np.stack([b["signs_in"] for b in buckets]))
+            self.gpu_b_hi = mx.array([b["hi"] for b in buckets], dtype=mx.uint32)
+            self.gpu_b_dims = mx.array(dims, dtype=mx.uint32)
+            # Width 2304 needs at most 18,432 bits per row, including lm8.
+            self.gpu_bit_offsets = mx.array(np.stack([b["offsets"] for b in buckets]), dtype=mx.uint16)
+            self.nb = len(buckets)
+            mx.eval(self.inv_order_mx, self.gpu_codes, self.gpu_scales, self.gpu_levels,
+                    self.gpu_signs_all, self.gpu_b_hi, self.gpu_b_dims, self.gpu_bit_offsets)
         else:
             self.inv_order = inv
-            self.luts_np = {k: np.array(v, dtype=np.float32) for k, v in luts.items()}
-            self.buckets: list[dict[str, Any]] = []
-            lo = 0
-            for bm in self.meta:
-                kb = bm["kb"]
-                rows = bm["rows"]
-                opt = bm["opt"]
-                binfo: dict[str, Any] = {"lo": lo, "hi": lo + rows, "opt": opt, "k": bm["k"]}
-                binfo["codes"] = np.array(npz[f"b{kb}_codes"])
-                binfo["scales"] = np.array(npz[f"b{kb}_scales"], dtype=np.float32)
-                binfo["signs_in"] = mx.array(np.array(npz[f"b{kb}_signs_in"], dtype=np.float32))
-                if opt.startswith("lm"):
-                    binfo["levels"] = np.array(npz[f"b{kb}_levels"], dtype=np.float32)
-                else:
-                    binfo["lut"] = self.luts_np[opt]
-                self.buckets.append(binfo)
-                lo += rows
+            self.buckets = buckets
 
     def _decode_row(self, pos: int) -> mx.array:
-        n = self.hidden_size
         for b in self.buckets:
             if b["lo"] <= pos < b["hi"]:
-                r = pos - b["lo"]
-                k = b["k"]
-                scale = float(b["scales"][r])
-                if b["opt"].startswith("lm"):
-                    if k == 8:
-                        idx = b["codes"].reshape(-1, n)[r]
-                    else:
-                        bpr = (n * 6) // 8
-                        raw = b["codes"][r * bpr : (r + 1) * bpr].reshape(-1, 3).astype(np.uint32)
-                        v = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
-                        idx = np.stack([v & 63, (v >> 6) & 63, (v >> 12) & 63, (v >> 18) & 63], axis=-1).reshape(-1)
-                    q = b["levels"][idx] * scale
-                else:
-                    wpr = (n * k) // 32
-                    row_u32 = b["codes"][r].astype(np.uint64)
-                    bp = (n - 1 - np.arange(n, dtype=np.int64)) * k
-                    wi = bp >> 5
-                    off = (bp & 31).astype(np.uint64)
-                    w0 = row_u32[wi]
-                    wi1 = np.minimum(wi + 1, wpr - 1)
-                    w1 = np.where(wi + 1 < wpr, row_u32[wi1], np.uint64(0))
-                    hi = np.where(off > 0, w1 << (np.uint64(32) - off), np.uint64(0))
-                    s = ((w0 >> off) | hi) & np.uint64(4095)
-                    q = b["lut"][s] * scale
-                return rht_apply_out(mx.array(q[None, :]), b["signs_in"])[0]
+                row = pos - b["lo"]
+                words = np.append(b["codes"][row], np.uint32(0)).astype(np.uint64)
+                wi = b["offsets"] >> 5
+                pair = words[wi] | (words[wi + 1] << np.uint64(32))
+                idx = ((pair >> (b["offsets"] & 31)) & b["mask"]).astype(np.uint32)
+                if b["shift"]:
+                    idx = ((idx * np.uint32(HASH_MULT_U32)) >> b["shift"]) * b["group"]
+                    idx += np.arange(self.hidden_size, dtype=np.uint32) % b["group"]
+                q = b["table"][idx].astype(np.float32) * np.float32(b["scales"][row])
+                return rht_apply_out(mx.array(q[None, :]), mx.array(b["signs_in"]))[0]
         raise IndexError(f"Token position {pos} out of range")
 
     def __call__(self, input_ids: list[int] | np.ndarray | mx.array) -> mx.array:
@@ -1378,7 +1369,7 @@ class PackedEmbed:
             ids_mx = input_ids if isinstance(input_ids, mx.array) else mx.array(np.asarray(input_ids, dtype=np.int32))
             q_out, b_idx = embed_lookup_gpu(
                 ids_mx, self.inv_order_mx, self.gpu_b_hi, self.gpu_b_dims,
-                self.gpu_codes, self.gpu_scales, self.gpu_levels, self.gpu_rtr_luts, self.nb,
+                self.gpu_codes, self.gpu_scales, self.gpu_levels, self.gpu_bit_offsets, self.nb,
             )
             h = rht_out_2304_fast(q_out, self.gpu_signs_all, b_idx)[None, :, :]
             return rms_norm(h, self.embed_norm_w, self.eps)
@@ -1498,7 +1489,7 @@ class PackedLMHead:
                 b: dict[str, Any] = {
                     "opt": opt,
                     "rows": kept_rows,
-                    "k": int(bm["k"]),
+                    "k": opt if opt in CUSTOM_RTR_FORMATS else int(bm["k"]),
                     "codes": mx.array(codes_sel),
                     "scales": mx.array(scales_sel),
                     "signs_in": mx.array(npz[f"b{kb}_signs_in"].astype(np.float32)),
@@ -1506,9 +1497,7 @@ class PackedLMHead:
                 if opt.startswith("lm"):
                     b["levels"] = mx.array(npz[f"b{kb}_levels"].astype(np.float32))
                 else:
-                    b["g"] = int(bm["g"])
-                    b["K"] = int(bm["K"])
-                    b["hash_mult"] = int(bm["hash_mult"])
+                    _, b["g"], b["K"], b["hash_mult"] = FMT_PARAMS[opt]
                     b["lut"] = luts[opt]
                 self.buckets.append(b)
             self.nb = len(self.buckets)
@@ -1993,6 +1982,12 @@ class PackedDecoderLayer:
         meta = json.loads((packed_dir / f"layer_{layer_idx:02d}_meta.json").read_text())
         arrays = load_packed_arrays(packed_dir, f"layer_{layer_idx:02d}_packed")
 
+        overrides = load_layer_luts(packed_dir, layer_idx, arrays)
+        if overrides:
+            luts = {**luts, **overrides}
+            if fast_luts is not None:
+                fast_luts = build_fast_luts(overrides, base=fast_luts)
+
         lin_meta = meta["linears"]
         if self._fast:
             def _lin_item(key_name: str) -> dict[str, Any]:
@@ -2004,7 +1999,7 @@ class PackedDecoderLayer:
                     "codes": arrays[f"lin_{safe}_codes"],
                     "scales": arrays[f"lin_{safe}_scales"],
                     "signs_in": arrays[f"lin_{safe}_signs_in"].astype(np.float32),
-                    "out_rot": bool(lm.get("out_rot", False)),
+                    "out_rot": bool(lm.get("out_rot", f"lin_{safe}_signs_out" in arrays)),
                 }
                 if it["out_rot"]:
                     it["signs_out"] = mx.array(arrays[f"lin_{safe}_signs_out"].astype(np.float32))

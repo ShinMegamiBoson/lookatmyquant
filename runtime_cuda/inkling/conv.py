@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .kv_policy import parse_kv_mode as parse_kv_mode
+
 
 @triton.jit
 def _conv4_kernel(X, PREV, W, OUT, T, C, DYN, HD, DYNAMIC: tl.constexpr, BLOCK_C: tl.constexpr):
@@ -219,31 +221,6 @@ def lm_bytes_per_head(head_dim: int, bits: int) -> int:
     if bits == 1:
         return head_dim // 8
     raise ValueError(f"Unsupported LM KV bitwidth: {bits} (expected 1, 2, 3, or 4)")
-
-
-def parse_kv_mode(mode: str) -> tuple[str, int, int]:
-    """Parse a global KV mode string into `(family, k_bits, v_bits)`."""
-    m = mode.strip().lower()
-    if m == "fp16":
-        return ("fp16", 16, 16)
-    if m in ("q8_0", "q8"):
-        return ("q8_0", 8, 8)
-    if m in ("q4_0", "q4"):
-        return ("q4_0", 4, 4)
-    if m == "k2v1":
-        return ("k2v1", 2, 1)
-    if m in ("lm2", "lm3", "lm4"):
-        b = int(m[2:])
-        return ("lm", b, b)
-    if m.startswith("lm") and "_" in m:
-        parts = m[2:].split("_", 1)
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            kb, vb = int(parts[0]), int(parts[1])
-            if kb in (2, 3, 4) and vb in (1, 2, 3, 4):
-                return ("lm", kb, vb)
-    raise ValueError(
-        f"Unsupported KV mode {mode!r}; expected fp16, q8_0, q4_0, lm4, lm4_3, lm4_2, lm3, lm3_2, lm2, lm2_1, or k2v1"
-    )
 
 
 def default_rht_signs(head_dim: int, device: torch.device | str, seed: int = 20261125) -> torch.Tensor:

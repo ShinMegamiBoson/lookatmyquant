@@ -83,6 +83,14 @@ _ROT_SRC = """
     const uint v = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x, nt = threads_per_threadgroup.x;
     threadgroup BUF buf[MAXN];
     const device float* xv = x + (ulong)v * n;
+    device float* yv = y + (ulong)v * n;
+#ifdef LAMQ_ROT_MASKED
+    // Each threadgroup owns a whole vector, so all lanes bypass the barriers together.
+    if (!mask[v]) {
+        for (uint i = tid; i < n; i += nt) yv[i] = xv[i];
+        return;
+    }
+#endif
     const device float* sv = s + (ulong)(v % srows) * n;
     for (uint i = tid; i < n; i += nt) buf[i] = (BUF)(TRANSPOSE ? xv[i] : xv[i] * sv[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -97,7 +105,6 @@ _ROT_SRC = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float norm = rsqrt((float)n);
-    device float* yv = y + (ulong)v * n;
     for (uint i = tid; i < n; i += nt) {
         const uint r = i / p, c = i % p;
         float acc = 0.0f;
@@ -107,19 +114,25 @@ _ROT_SRC = """
     }
 """
 _rot = mx.fast.metal_kernel(name="lamq_rot", input_names=["x", "s", "Pm", "dims"], output_names=["y"], source=_ROT_SRC)
+_rot_masked = mx.fast.metal_kernel(name="lamq_rot_masked", input_names=["x", "s", "Pm", "dims", "mask"],
+                                   output_names=["y"], source="#define LAMQ_ROT_MASKED\n" + _ROT_SRC)
 
 
-def rot_apply(x, s, Pm, A, p, transpose):
-    """The rotation as one kernel launch per call; x (..., n) float32, s (n,) or (slices, n) matching x's trailing axes."""
+def rot_apply(x, s, Pm, A, p, transpose, mask=None):
+    """Rotate x (..., n) with signs (n,) or (slices, n). An optional boolean per vector bypasses rotation when false."""
     n = x.shape[-1]
     shp = x.shape
     nvec = int(np.prod(shp[:-1])) if len(shp) > 1 else 1
     srows = 1 if s.ndim == 1 else s.shape[0]
     buf, maxn = mx.float32, 8192  # threadgroup memory is 32 KB; larger rotations use the compiled path
     dims = mx.array([n, A, p, srows], dtype=mx.uint32)
-    y = _rot(inputs=[x.astype(mx.float32).reshape(nvec, n), s.astype(mx.float32), Pm, dims],
-             template=[("BUF", buf), ("MAXN", maxn), ("TRANSPOSE", int(transpose))],
-             grid=(256 * nvec, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(nvec, n)], output_dtypes=[mx.float32])[0]
+    inputs = [x.astype(mx.float32).reshape(nvec, n), s.astype(mx.float32), Pm, dims]
+    kernel = _rot
+    if mask is not None:
+        inputs.append(mask.reshape(nvec))
+        kernel = _rot_masked
+    y = kernel(inputs=inputs, template=[("BUF", buf), ("MAXN", maxn), ("TRANSPOSE", int(transpose))],
+               grid=(256 * nvec, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(nvec, n)], output_dtypes=[mx.float32])[0]
     return y.reshape(shp)
 
 

@@ -550,7 +550,7 @@ class TestInklingLMKV(unittest.TestCase):
             )
 
         layer.qkv_stage = SimpleNamespace(
-            signs_in=mx.ones((2304,), dtype=mx.float32),
+            signs_in=mx.ones((5, 2304), dtype=mx.float32),
             matmul_rotated_f16=lambda x_rot, T, W_cached=None: mx.concatenate(_qkv_parts(x_rot, T, W_cached), axis=-1),
             matmul_rotated_sg8_f16=lambda x_rot, T, **kw: mx.concatenate(_qkv_parts(x_rot, T), axis=-1),
             matmul_rotated_f16_parts=_qkv_parts,
@@ -564,8 +564,17 @@ class TestInklingLMKV(unittest.TestCase):
             forward_fast_fused_prerot=lambda h_mlp_f16, x_rot_gu, residual, post_mlp_conv_w, cache, cache_slot, T, tree_lag=None: residual,
         )
 
+        class DenseReferenceCache(Inkling2Cache):
+            def update_kv_f16(self, slot, kv_f16, is_sliding, **kwargs):
+                # The dense attention oracle must see the same 4-bit keys and 2-bit
+                # values as the packed path. Reconstruct them independently in NumPy.
+                kv = np.array(kv_f16)
+                k = _np_quant_dequant_ref(kv[0], 4)[2]
+                v = _np_quant_dequant_ref(kv[1], 2)[2]
+                return super().update_kv_f16(slot, mx.array(np.stack([k, v])), is_sliding, **kwargs)
+
         c_lm = Inkling2Cache(cfg_lm)
-        c_fp = Inkling2Cache(cfg_fp16)
+        c_fp = DenseReferenceCache(cfg_fp16)
         h_pref = mx.array(rng.normal(0.0, 0.3, size=(12, 2304)).astype(np.float32))
         h_dec = mx.array(rng.normal(0.0, 0.3, size=(1, 2304)).astype(np.float32))
 
@@ -586,7 +595,7 @@ class TestInklingLMKV(unittest.TestCase):
         self.assertEqual(c_lm.kv_len[41], 13)
         self.assertLess(c_lm.kv_bytes(), c_fp.kv_bytes())
         rel_dec = float(mx.linalg.norm(y_dec_lm.astype(mx.float32) - y_dec_fp.astype(mx.float32)) / mx.linalg.norm(y_dec_fp.astype(mx.float32)))
-        self.assertLess(rel_dec, 0.05)
+        self.assertLess(rel_dec, 0.005)
 
         # 2. Miniature Inkling2LoopPackedMLX end-to-end with LAMQ_GLOBAL_KV + LAMQ_GLOBAL_KV_PLAN + LAMQ_SHARED_LOOP_KV
         with tempfile.TemporaryDirectory() as td:

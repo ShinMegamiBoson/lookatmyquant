@@ -26,7 +26,9 @@ The native engine requires an NVIDIA driver for Ampere (SM 80) or newer. The Tri
 
 ### Long context (`--global-kv k2v1`) and vocabulary slicing (`--codec latin`)
 
-On the Triton engine, pass `--global-kv k2v1` (or set `LAMQ_CUDA_GLOBAL_KV=k2v1`) to serve contexts up to 500K tokens on 16 GB GPUs: sliding-window layers stay FP16, while global attention keeps compressed 2-bit key / 1-bit value (`K2V1`, ~1.55 GiB at 500K) and a 4,096-slot exact `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores the full exact `Q8_0` cache (8.1 GiB at 500K) in pinned host RAM, streams `Q8_0` slabs overlapped with compute during prefill, and prefetches LRU misses two layers ahead on a dedicated copy stream. Other `--global-kv` options include `fp16` (default), `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, and `lm2_1`, plus `LAMQ_CUDA_KV_VRAM_CELLS` to cap VRAM cache cells.
+On Inkling's Triton engine, `lamq` defaults to `--global-kv auto`. It keeps FP16 if the request's cache leaves at least 1.5 GiB of GPU memory for execution. When memory is tight, as it can be for long contexts on 16 GB GPUs, it selects two-tier `k2v1`. Pass `--global-kv fp16`, `--global-kv k2v1`, or another supported format to override the choice. You can also set `LAMQ_CUDA_GLOBAL_KV` or `LAMQ_GLOBAL_KV`.
+
+For contexts up to 500K tokens, sliding-window layers stay FP16. With `k2v1`, global attention keeps compressed 2-bit key / 1-bit value (`K2V1`, ~1.55 GiB at 500K) and a 4,096-slot exact `Q8_0` LRU cache (68 MiB, 4 pinned sinks) in VRAM, stores the full exact `Q8_0` cache (8.1 GiB at 500K) in pinned host RAM, streams `Q8_0` slabs overlapped with compute during prefill, and prefetches LRU misses two layers ahead on a dedicated copy stream. Other `--global-kv` options include `q8_0`, `q4_0`, `lm4`, `lm4_3`, `lm3_2`, `lm2`, and `lm2_1`, plus `LAMQ_CUDA_KV_VRAM_CELLS` to cap VRAM cache cells.
 
 For English, code, math, and structured-data workloads, pass `--codec latin` (default `full`) on `lamq generate`, `lamq serve`, or `python -m runtime_cuda benchmark` to drop 81,562 non-Latin output-head rows (-40.8%) with zero retraining and bit-exact logits on the remaining 118,496 Latin/ASCII/math/symbol/special tokens.
 
@@ -45,7 +47,41 @@ Benchmark JSON includes raw token IDs, load time, time to first token, and decod
 
 Run `python -m pytest runtime_cuda` for synthetic GPU kernels, two-tier `K2V1` cache checks (`runtime_cuda/test_k2v1.py`), CPU-reference comparisons, downloads, and server framing. Released-pack oracle tests are optional and require the relevant weights and reference files.
 
+## Qwen4-35B-A3B long context
+
+Qwen4 prefill uses 512-token chunks by default. Set `--prefill-chunk N` to choose another positive size. Only the final prompt token goes through the vocabulary head. Above 2,048 tokens, each query searches compressed four-token groups and reads keys and values for at most 2,048 selected tokens plus the current partial group.
+
+| CUDA `--global-kv` | Key and value storage | GPU bytes per cached token, including the group index |
+| --- | --- | ---: |
+| `auto` (default) | Tries `bf16` → `q8_0` → `q4_0` → `host_q8` as available GPU memory decreases for the requested length | Depends on selected mode |
+| `bf16` | 16-bit values on the GPU | 21,120 |
+| `q8_0` | 8-bit values on the GPU | 11,520 |
+| `q4_0` | Packed 4-bit values on the GPU | 6,400 |
+| `host_q8` | 8-bit values in pinned host memory | 640 |
+
+At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With unified virtual addressing (UVA), attention kernels read older rows directly from pinned memory and recent rows from a fixed 4,096-token GPU ring (42.5 MiB for one sequence). This zero-copy path supports CUDA graphs for decode and speculative verification. If the device fails the mapped-memory probe, the runtime uses staged copies. Set `LAMQ_QWEN4_HOST_KV_STAGED=1` to force staging. Model weights, recurrent state, and an optional drafter use additional memory.
+
+`lamq serve MODEL --device cuda --context 131072 --global-kv auto --prompt-cache 2` sets a 131,072-token request limit and keeps two prompt-prefix snapshots for repeated local requests. The MLX runtime supports the same chunk and prompt-cache flags with `bf16`, `q8_0`, or `q4_0` storage.
+
+### Qwen4-35B-A3B native speculative decoding (`--mtp`) and vision (`--image`)
+
+Whole Qwen4 models automatically load their manifest-declared native multi-token prediction (`MTP`) head (`373.6 MB` packed `rtr3`, sharing the target model's embedding and output head) with CUDA-graphed `T=1` draft steps and `T <= 6` verification + rollback. Pass `--no-mtp` (Python: `drafter=False`) to run the target alone, or `--mtp` on 3.5 GB / 5.3 GB mobile splits to opt in. Speculative decoding runs exact lossless rejection sampling for both greedy (`--temp 0`) and sampled decoding (`--temp 1.0 --top-p 0.95 --top-k 20` with optional `--seed`).
+
+Pass `--image <path-or-url>` on `lamq generate` or send OpenAI/Anthropic `image_url` / `image` content blocks to `lamq serve` to run Qwen4's 27-layer vision tower with interleaved 3D multimodal rotary positions (`mRoPE`). Select a precision tier with `--vision 2.5bpw|4.0bpw|5.5bpw|bf16|<path-or-repo>` (default `auto` reads the model's `manifest.json` `"vision_variant"` and downloads only that tier) and choose memory behavior with `--vision-mode`:
+
+- `auto` (default): picks `offload` when the GPU has sufficient headroom and `stream` when VRAM is tight or on mobile splits.
+- `offload`: loads the vision tower onto the GPU for encoding, then frees it (`0 MB` resident VRAM during text decode).
+- `stream`: decodes and executes one vision block at a time (`~65 MB` peak transient VRAM on 16-bit BF16, `0 MB` resident).
+- `resident`: keeps the compact packed vision weights (`139.6–307.0 MB` compressed or `893.1 MB` BF16) on device for low-latency repeated image encodes.
+- `cpu`: runs the vision encoder on CPU (`< 1 MB` GPU VRAM).
+
 ## Qwen3.5-4B Turbo4 (`turbo4-packed-1`)
+
+Turbo4 starts with a 4,096-token cache and grows it on demand up to the model's native 262,144-token context (12.5 GiB allocated at full capacity, 14.0 GiB peak during growth on H100).
+
+Above 4,096 tokens of cache capacity, the target and drafter split cached keys and values across 32 grouped attention reductions sharing one 16.375 MiB workspace across all layers. Set `LAMQ_TURBO4_SPLIT_KV=1` before loading the model to force this path at any capacity, or `0` to use the original attention kernel throughout.
+
+Generation processes 256 prompt tokens per chunk by default. Set `LAMQ_TURBO4_PREFILL_CHUNK` or pass `--prefill-chunk` to override it. A chunk size of 1 selects the token-by-token reference path.
 
 Install with `python -m pip install -e '.[turbo4-cuda]'` (or `pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`):
 

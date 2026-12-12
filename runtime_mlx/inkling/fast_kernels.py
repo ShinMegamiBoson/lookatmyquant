@@ -15,12 +15,20 @@ from __future__ import annotations
 import math
 import os
 from functools import lru_cache
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import mlx.core as mx
 import numpy as np
 
-from .kernels import HASH_MULT_HEX, hadamard_factors_mx, nvfp4_luts_mx
+from .format_metadata import (
+    FMT_ID,
+    CUSTOM_RTR_FORMATS,
+    PERIODIC_RTR_KSEQ,
+    _CANONICAL_PERIODIC_SLABS,
+    rtr_wpr,
+)
+
+from .kernels import HASH_MULT_HEX, _LM_BITS, _TrellisWindow, _lm_index, hadamard_factors_mx, nvfp4_luts_mx
 from .specevolve_kernels import (
     dense_stage_matmul_evolved,
     plan_unified_moe_evolved,
@@ -32,18 +40,43 @@ from .specevolve_kernels import (
     unified_moe_forward_evolved,
 )
 
-FMT_ID = {
-    "ht1": 0,
-    "ht2": 1,
-    "ht3": 2,
-    "rtr1": 3,
-    "rtr2": 4,
-    "rtr3": 5,
-    "rtr4": 6,
-    "nvfp4": 7,
-    "lm6": 10,
-    "lm8": 11,
-}
+_RTR_FORMAT = {FMT_ID[fmt]: fmt for fmt in PERIODIC_RTR_KSEQ}
+_NEW_RTR = {FMT_ID[fmt] for fmt in CUSTOM_RTR_FORMATS}
+_CANONICAL_PERIODIC_FIDS = frozenset(FMT_ID[fmt] for fmt in _CANONICAL_PERIODIC_SLABS)
+
+
+def _trellis_wpr(n: int, fid: int) -> int:
+    if fid in _RTR_FORMAT:
+        return rtr_wpr(n, _RTR_FORMAT[fid])
+    return n * (fid + 1) // 32  # ht1..ht3
+
+
+def _moe_kernel_fids(present: Iterable[int], n_cols: int) -> tuple[int, ...]:
+    """Share scalar periodic shaders across layers while preserving the legacy decoders."""
+    fids = set(present)
+    supported = _CANONICAL_PERIODIC_FIDS | {FMT_ID["rtr5"], FMT_ID["nvfp4"]}
+    if _NEW_RTR.intersection(fids) and fids <= supported:
+        for fid in _CANONICAL_PERIODIC_FIDS - fids:
+            try:
+                # Only emit branches with whole 32-bit words per row at this width.
+                rtr_wpr(n_cols, _RTR_FORMAT[fid])
+            except ValueError:
+                continue
+            fids.add(fid)
+    return tuple(sorted(fids))
+
+
+def _moe_scalar_fids(fids: tuple[int, ...]) -> tuple[int, ...]:
+    # Mixed periodic sides share a compact device buffer of 4096-entry tables,
+    # including the fixed-rate scalar slabs. Its order also fixes shader offsets.
+    return tuple(f for f in fids if f in _RTR_FORMAT) if _NEW_RTR.intersection(fids) else ()
+
+
+def _moe_scalar_lut(fids: tuple[int, ...], fid: int) -> str | None:
+    scalar = _moe_scalar_fids(fids)
+    if fid in scalar:
+        return f"(scalar_luts + {scalar.index(fid) * 4096}u)"
+    return None
 
 
 @lru_cache(maxsize=512)
@@ -82,24 +115,25 @@ def build_rtr_multitable(lut_f16: mx.array, k: int, g: int) -> mx.array:
     return mx.array(out.reshape(-1))
 
 
-def build_fast_luts(luts: dict[str, mx.array]) -> dict[str, mx.array]:
-    """Prepare flat half LUT buffers + L1 multi-tables once at model load (~380 KB total)."""
-    dummy = mx.zeros((512,), dtype=mx.float16)
-    e2m1_def, e4m3_def = nvfp4_luts_mx()
-    fast = {
-        **{name: luts[name].reshape(-1).astype(mx.float16) if name in luts else dummy
-           for name in ("rtr1", "rtr2", "rtr3")},
-        "ht1": luts["ht1"].reshape(-1).astype(mx.float16) if "ht1" in luts else dummy,
-        "ht2": luts["ht2"].reshape(-1).astype(mx.float16) if "ht2" in luts else dummy,
-        "ht3": luts["ht3"].reshape(-1).astype(mx.float16) if "ht3" in luts else dummy,
-        "rtr1_g2": build_rtr_multitable(luts["rtr1"], 1, 2) if "rtr1" in luts else dummy,
-        "rtr1_g3": build_rtr_multitable(luts["rtr1"], 1, 3) if "rtr1" in luts else dummy,
-        "rtr2_g2": build_rtr_multitable(luts["rtr2"], 2, 2) if "rtr2" in luts else dummy,
-        "rtr3_g2": build_rtr_multitable(luts["rtr3"], 3, 2) if "rtr3" in luts else dummy,
-        "rtr4": luts["rtr4"].reshape(-1).astype(mx.float16) if "rtr4" in luts else dummy,
-        "nvfp4_e2m1": (luts["nvfp4_e2m1"] if "nvfp4_e2m1" in luts else e2m1_def).reshape(-1).astype(mx.float16),
-        "nvfp4_e4m3": (luts["nvfp4_e4m3"] if "nvfp4_e4m3" in luts else e4m3_def).reshape(-1).astype(mx.float16),
-    }
+def build_fast_luts(luts: dict[str, mx.array], *, base: dict[str, mx.array] | None = None) -> dict[str, mx.array]:
+    """Prepare half tables at load time. Layer overrides share all unaffected buffers with the model."""
+    raw = ("ht1", "ht2", "ht3", *PERIODIC_RTR_KSEQ)
+    vectors = (("rtr1", 2), ("rtr1", 3), ("rtr2", 2), ("rtr3", 2))
+    if base is None:
+        dummy = mx.zeros((512,), dtype=mx.float16)
+        fast = dict.fromkeys(raw, dummy)
+        fast.update({f"{fmt}_g{g}": dummy for fmt, g in vectors})
+        e2m1, e4m3 = nvfp4_luts_mx()
+        fast["nvfp4_e2m1"] = e2m1.reshape(-1).astype(mx.float16)
+        fast["nvfp4_e4m3"] = e4m3.reshape(-1).astype(mx.float16)
+    else:
+        fast = base.copy()
+    for fmt in (*raw, "nvfp4_e2m1", "nvfp4_e4m3"):
+        if fmt in luts:
+            fast[fmt] = luts[fmt].reshape(-1).astype(mx.float16)
+    for fmt, g in vectors:
+        if fmt in luts:
+            fast[f"{fmt}_g{g}"] = build_rtr_multitable(luts[fmt], PERIODIC_RTR_KSEQ[fmt][0], g)
     mx.eval(fast)
     return fast
 
@@ -328,6 +362,9 @@ def rht_in_2304_fast(
     pad_zero_row: bool = False,
 ) -> mx.array:
     """Single-launch threadgroup Metal RHT-2304 (1 sign or N stacked signs, shared or split Q/K/V)."""
+    required = 2304 * (5 if split_qkv else n_signs)
+    if signs.size < required:
+        raise ValueError(f"RHT-2304 requires {required} sign values, got {signs.size}")
     if T is None:
         T = int(x.size) // (2304 * (3 if split_qkv else 1))
     if split_qkv:
@@ -886,17 +923,31 @@ def _emit_decode_ch16(
     acc_expr_fn,
     dequant_out_expr: str = "",
     stage_rtr: bool = False,
+    item_lut: str | None = None,
 ):
-    """Emit ch=16 bit-unpack + LUT decode for ANY of the 9 formats (ht1..ht3, rtr1..rtr4, lm6, lm8).
+    """Decode 16 columns into a dot product or scaled half weights.
 
-    `mode`:
-      - "dot": accumulates half dot products into `hs[b]` -> adds `(float)hs[b]` to `acc_expr_fn(b)`
-      - "dequant": writes `16` scaled half weights to `dequant_out_expr` (`device half* outp`)
+    An item-specific table holds raw entries. Scalar trellises read these entries with
+    a compile-time bit schedule and accumulate in float, including fixed-rate overrides.
     """
+    if item_lut is not None and fid in _RTR_FORMAT:
+        window = _TrellisWindow(_RTR_FORMAT[fid], n, 16)
+        window.emit_base(a, "c")
+        states = window.emit_states(a, ptr_expr)
+        for q in range(4):
+            vals = ", ".join(f"{item_lut}[{state}]" for state in states[q * 4:q * 4 + 4])
+            a(f"{{ const half4 v = half4({vals});")
+            if mode == "dequant":
+                a(f"*(device half4*)({dequant_out_expr} + {q * 4}u) = half4(float4(v) * sc);")
+            else:
+                for b in range(t_or_c):
+                    a(f"{acc_expr_fn(b)} += dot(float4(v), float4({x_expr_fn(b, q)}));")
+            a("}")
+        return
     if fid in (0, 1):  # ht1 (k=1) or ht2 (k=2): g=4, K=512 hash in tg_ht1 / tg_ht2
         k = 1 if fid == 0 else 2
         wpr_c = (n * k) // 32
-        tgn = "tg_ht1" if fid == 0 else "tg_ht2"
+        tgn = f"((const device half4*){item_lut})" if item_lut is not None else ("tg_ht1" if fid == 0 else "tg_ht2")
         a(f"            const uint B = ({n}u - 16u * (c + 1u)) * {k}u, w0 = B >> 5;")
         if k == 1:
             a("            const uint o = B & 31u;")
@@ -924,6 +975,7 @@ def _emit_decode_ch16(
 
     elif fid == 2:  # ht3 (k=3, g=2, K=1024 hash in tg_ht3)
         wpr_c = (n * 3) // 32
+        tgn = f"((const device half2*){item_lut})" if item_lut is not None else "tg_ht3"
         a(f"            const uint B = ({n}u - 16u * (c + 1u)) * 3u, w0 = B >> 5, o = B & 31u;")
         a(f"            const device uint* p = {ptr_expr} + w0;")
         a(f"            uint w0v = p[0], w1v = (w0 + 1u < {wpr_c}u) ? p[1] : 0u, w2v = (w0 + 2u < {wpr_c}u) ? p[2] : 0u;")
@@ -935,7 +987,7 @@ def _emit_decode_ch16(
             bit = (15 - (i + 1)) * 3
             wi, off = bit >> 5, bit & 31
             ex = f"extract_bits(w{wi}v, {off}u, 12u)" if off + 12 <= 32 else f"insert_bits(extract_bits(w{wi}v, {off}u, {32-off}u), w{wi+1}v, {32-off}u, {12-(32-off)}u)"
-            a(f"            {{ const half2 v = tg_ht3[(({ex}) * {HASH_MULT_HEX}) >> 22u];")
+            a(f"            {{ const half2 v = {tgn}[(({ex}) * {HASH_MULT_HEX}) >> 22u];")
             if mode == "dequant":
                 a(f"              *(device half2*)({dequant_out_expr} + {i}u) = half2(float2(v) * sc); }}")
             else:
@@ -1019,7 +1071,7 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
-    elif fid == 6:  # rtr4 (k=4, g=1, 8KB L1 lut_rtr4)
+    elif fid == 6:  # rtr4 (k=4, g=1, 8 KB scalar table)
         wpr_c = (n * 4) // 32
         a(f"            const uint B = ({n}u - 16u * (c + 1u)) * 4u, w0 = B >> 5;")
         a(f"            const device uint* p = {ptr_expr} + w0;")
@@ -1034,7 +1086,7 @@ def _emit_decode_ch16(
                 bit = (15 - i) * 4
                 wi, off = bit >> 5, bit & 31
                 ex = f"extract_bits(w{wi}v, {off}u, 12u)" if off + 12 <= 32 else f"insert_bits(extract_bits(w{wi}v, {off}u, {32-off}u), w{wi+1}v, {32-off}u, {12-(32-off)}u)"
-                a(f"              const half v{u} = lut_rtr4[{ex}];")
+                a(f"              const half v{u} = scalar_luts[{ex}];")
             a("              const half4 wv = half4(v0, v1, v2, v3);")
             if mode == "dequant":
                 a(f"              *(device half4*)({dequant_out_expr} + {q * 4}u) = half4(float4(wv) * sc); }}")
@@ -1046,7 +1098,20 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
-    elif fid == 10:  # lm6 (16 cols = 12 bytes = 3 uint32 words)
+    elif fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+        bits = _LM_BITS[fid]
+        a(f"            const device uchar* p = (const device uchar*)({ptr_expr}) + c * {2 * bits}u;")
+        for q in range(4):
+            vals = ", ".join(f"lv[{_lm_index(bits, i)}]" for i in range(4 * q, 4 * q + 4))
+            a(f"            {{ const half4 wv = half4({vals});")
+            if mode == "dequant":
+                a(f"              *(device half4*)({dequant_out_expr} + {q * 4}u) = half4(float4(wv) * sc); }}")
+            else:
+                for b in range(t_or_c):
+                    a(f"              {acc_expr_fn(b)} += dot(float4(wv), float4({x_expr_fn(b, q)}));")
+                a("            }")
+
+    elif fid == FMT_ID["lm6"]:  # lm6 (16 cols = 12 bytes = 3 uint32 words)
         a(f"            const device uint* p = {ptr_expr} + c * 3u;")
         a("            const uint u0 = p[0], u1 = p[1], u2 = p[2];")
         a("            const uint v0 = u0 & 0xFFFFFFu;")
@@ -1068,7 +1133,7 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
-    elif fid == 11:  # lm8 (16 cols = 16 bytes = 4 uint32 words)
+    elif fid == FMT_ID["lm8"]:  # lm8 (16 cols = 16 bytes = 4 uint32 words)
         a(f"            const device uint* p = {ptr_expr} + c * 4u;")
         a("            const uint u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];")
         if mode == "dot":
@@ -1092,31 +1157,34 @@ def _emit_decode_ch16(
 # ----------------------------------------------------------------------------- Fused Multi-Matrix DenseStage
 
 @lru_cache(maxsize=128)
-def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False):
-    assert n % 256 == 0
-    iters = n // 256
-    has_ht1 = 0 in fids
-    has_ht2 = 1 in fids
-    has_ht3 = 2 in fids
+def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False, matrix_luts: bool = False):
+    assert n % 16 == 0
+    iters = (n + 255) // 256
+    has_ht1 = not matrix_luts and 0 in fids
+    has_ht2 = not matrix_luts and 1 in fids
+    has_ht3 = not matrix_luts and 2 in fids
     has_rtr1 = 3 in fids
     has_rtr2 = 4 in fids
     has_rtr3 = 5 in fids
 
+    # Small MLX scale inputs can have either constant or device address space.
     # Emit one clean inline helper per format so `switch (fid)` stays OUTSIDE the `for (it)` loop!
     H = [f"#define SG {sg}u\n#define RPS {rps}u\n#define TBLK {t_blk}u\n"]
     ha = H.append
     for fid in fids:
         ha(
-            f"inline void dstage_f{fid}("
-            "const device half* xin, const device uint* mcodes, const device half* mscales, const device half* lv, "
+            f"template <typename Scales> inline void dstage_f{fid}("
+            "const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, "
             "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
-            f"{_rtr_params(stage_rtr)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr)}const device half* scalar_luts, "
             "device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {"
         )
         ha("    float acc[RPS][TBLK];")
         ha("    for (uint r = 0; r < RPS; r++) for (uint t = 0; t < TBLK; t++) acc[r][t] = 0.0f;")
         ha(f"    for (uint it = 0; it < {iters}u; it++) {{")
         ha("        const uint c = hl + 16u * it;")
+        if n % 256:
+            ha(f"        if (c >= {n // 16}u) continue;")
         ha("        const uint col0 = c * 16u;")
         ha("        half4 xr[TBLK][4];")
         ha("        #pragma unroll")
@@ -1134,6 +1202,7 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
             n,
             ptr_expr="mcodes + (ulong)row * wpr",
             wpr_expr="wpr",
+            item_lut="lv" if matrix_luts else None,
             stage_rtr=stage_rtr,
             mode="dot",
             t_or_c=t_blk,
@@ -1182,7 +1251,7 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
         a("threadgroup_barrier(mem_flags::mem_threadgroup);")
 
     a("uint tot_blocks = 0u;")
-    a("uint mat_blk_end[16];")
+    a("uint mat_blk_end[N_MATS];")
     a("for (uint mi = 0; mi < n_mats; mi++) {")
     a("    tot_blocks += (dims[mi * 8u + 1u] + RPS - 1u) / RPS;")
     a("    mat_blk_end[mi] = tot_blocks;")
@@ -1193,19 +1262,19 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
     a("    if (gb >= tot_blocks) continue;")
     a("    uint mi = 0u, blk_base = 0u;")
     a("    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }")
-    a("    const device uint* d = dims + mi * 8u;")
+    a("    const auto d = dims + mi * 8u;")
     a("    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];")
     a("    const uint r0 = (gb - blk_base) * RPS;")
     a(f"    const device half* xin = x + (ulong)in_idx * TBLK * {n}u;")
     a("    switch (fid) {")
     for fid in fids:
-        a(f"        case {fid}u: dstage_f{fid}(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;")
+        a(f"        case {fid}u: dstage_f{fid}(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}",
-        input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "meta"],
+        name=f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}_ml{int(matrix_luts)}",
+        input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "meta"],
         output_names=["y"],
         header="\n".join(H),
         source="\n".join(L),
@@ -1213,34 +1282,37 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
 
 
 @lru_cache(maxsize=64)
-def _make_dense_dequant_kernel(n: int, fids: tuple[int, ...], sg: int = 8, stage_rtr: bool = False):
+def _make_dense_dequant_kernel(n: int, fids: tuple[int, ...], sg: int = 8, stage_rtr: bool = False, matrix_luts: bool = False):
     """Fast GPU dequantize of a DenseStage (or any subset of matrices) into float16[total_out, n] for T > 8 prefill GEMM!"""
-    assert n % 256 == 0
-    iters = n // 256
-    has_ht1 = 0 in fids
-    has_ht2 = 1 in fids
-    has_ht3 = 2 in fids
+    assert n % 16 == 0
+    iters = (n + 255) // 256
+    has_ht1 = not matrix_luts and 0 in fids
+    has_ht2 = not matrix_luts and 1 in fids
+    has_ht3 = not matrix_luts and 2 in fids
 
     H = [f"#define SG {sg}u\n"]
     ha = H.append
     for fid in fids:
         ha(
-            f"inline void ddeq_f{fid}("
-            "const device uint* mcodes, const device half* mscales, const device half* lv, "
+            f"template <typename Scales> inline void ddeq_f{fid}("
+            "const device uint* mcodes, Scales mscales, const device half* lv, "
             "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
-            f"{_rtr_params(stage_rtr)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr)}const device half* scalar_luts, "
             "device half* W, uint row, uint wpr, uint out_row, uint hl) {"
         )
         ha("    const float sc = (float)mscales[row];")
         ha(f"    device half* wrow = W + (ulong)out_row * {n}u;")
         ha(f"    for (uint it = 0; it < {iters}u; it++) {{")
         ha("        const uint c = hl + 16u * it;")
+        if n % 256:
+            ha(f"        if (c >= {n // 16}u) continue;")
         _emit_decode_ch16(
             ha,
             fid,
             n,
             ptr_expr="mcodes + (ulong)row * wpr",
             wpr_expr="wpr",
+            item_lut="lv" if matrix_luts else None,
             stage_rtr=stage_rtr,
             mode="dequant",
             t_or_c=0,
@@ -1277,7 +1349,7 @@ def _make_dense_dequant_kernel(n: int, fids: tuple[int, ...], sg: int = 8, stage
     if has_ht1 or has_ht2 or has_ht3 or stage_rtr:
         a("threadgroup_barrier(mem_flags::mem_threadgroup);")
 
-    a("uint mat_row_end[16];")
+    a("uint mat_row_end[N_MATS];")
     a("uint acc_r = 0u;")
     a("for (uint mi = 0; mi < n_mats; mi++) { acc_r += dims[mi * 8u + 1u]; mat_row_end[mi] = acc_r; }")
     a("const uint rows_per_tg = SG * 2u;")
@@ -1286,26 +1358,35 @@ def _make_dense_dequant_kernel(n: int, fids: tuple[int, ...], sg: int = 8, stage
     a("    if (grow >= total_out) continue;")
     a("    uint mi = 0u, base_r = 0u;")
     a("    while (grow >= mat_row_end[mi]) { base_r = mat_row_end[mi]; mi++; }")
-    a("    const device uint* d = dims + mi * 8u;")
+    a("    const auto d = dims + mi * 8u;")
     a("    const uint fid = d[0], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6];")
     a("    const uint row = grow - base_r;")
     a("    switch (fid) {")
     for fid in fids:
-        a(f"        case {fid}u: ddeq_f{fid}(codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, W, row, wpr, r_out_off + row, hl); break;")
+        a(f"        case {fid}u: ddeq_f{fid}(codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, W, row, wpr, r_out_off + row, hl); break;")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_ddeq_n{n}_f{tag}_s{sg}_rtr{int(stage_rtr)}",
-        input_names=["codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "meta"],
+        name=f"ink_ddeq_n{n}_f{tag}_s{sg}_rtr{int(stage_rtr)}_ml{int(matrix_luts)}",
+        input_names=["codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "meta"],
         output_names=["W"],
         header="\n".join(H),
         source="\n".join(L),
     )
 
 
+def _emit_scalar_mma(a, fid: int, n: int, lut: str, mac):
+    window = _TrellisWindow(_RTR_FORMAT[fid], n, 8)
+    window.emit_base(a, "s * 4u + q")
+    states = window.emit_states(a, "p[i]")
+    for j in range(4):
+        a(f"ELEMS_H2(Am.thread_elements()) = half2({lut}[{states[2*j]}], {lut}[{states[2*j+1]}]);")
+        a(mac(j))
+
+
 @lru_cache(maxsize=64)
-def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg: int = 32, stage_rtr: bool = False, nt: int = 1):
+def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg: int = 32, stage_rtr: bool = False, nt: int = 1, matrix_luts: bool = False):
     """DenseStage SIMD-group matrix multiply for `T <= 8 * nt` (`nt` tiles of 8 tokens, reading packed weights ONCE)."""
     assert n % 32 == 0 and 1 <= nt <= 4
     steps = n // 32
@@ -1317,11 +1398,12 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
     ]
     ha = H.append
     for fid in fids:
+        scalar = matrix_luts and fid in _RTR_FORMAT
         ha(
-            f"inline void sg8_f{fid}("
-            "const device half* xin, const device uint* mcodes, const device half* mscales, const device half* lv, "
+            f"template <typename Scales> inline void sg8_f{fid}("
+            "const device half* xin, const device uint* mcodes, Scales mscales, const device half* lv, "
             "const device half4* t_ht1, const device half4* t_ht2, const device half2* t_ht3, "
-            f"{_rtr_params(stage_rtr, rtr1_vec=2)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr, rtr1_vec=2)}const device half* scalar_luts, "
             "device float* y, uint rbase, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint t_out, uint lane) {"
         )
         ha("    const uint qid = lane / 4u, fm = (qid & 4u) + ((lane / 2u) % 4u), fn = (qid & 2u) * 2u + (lane % 2u) * 2u;")
@@ -1330,16 +1412,16 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
         ha("    for (uint i = 0; i < RB; i++) p[i] = mcodes + (ulong)min(r0 + 8u * i, m_rows - 1u) * wpr;")
         ha("    simdgroup_float8x8 Acc[RB][NT];")
         ha("    for (uint i = 0; i < RB; i++) for (uint ti = 0; ti < NT; ti++) Acc[i][ti] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
-        if fid in (0, 1, 2, 3, 4, 5, 6):
+        if not scalar and fid in (0, 1, 2, 3, 4, 5, 6):
             k = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
             wpr_c = (n * k) // 32
             ha(f"    const uint first = ({n}u - 8u - 8u * q) * {k}u, w_first = first >> 5, off = first & 31u;")
             if fid == 3:
                 ha("    uint w_prev[RB];")
                 ha(f"    for (uint i = 0; i < RB; i++) w_prev[i] = (w_first + 1u < {wpr_c}u) ? p[i][w_first + 1u] : 0u;")
-        elif fid == 10:
+        elif fid == FMT_ID["lm6"]:
             ha("    const uint first = 8u * q * 6u, w_first = first >> 5, off = first & 31u;")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("    const uint w_first = 2u * q;")
         ha(f"    for (uint s = 0; s < {steps}u; s++) {{")
         ha("        simdgroup_half8x8 Xm[NT][4];")
@@ -1349,22 +1431,28 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
         ha("            #pragma unroll")
         ha("            for (uint j = 0; j < 4u; j++) ELEMS_H2(Xm[ti][j].thread_elements()) = half2(*(const device packed_half2*)(xp + j * 16u));")
         ha("        }")
-        if fid in (0, 1, 2, 3, 4, 5, 6):
+        if not scalar and fid in (0, 1, 2, 3, 4, 5, 6):
             ha(f"        const uint wi = w_first - s * {k}u;")
-        elif fid == 10:
+        elif fid == FMT_ID["lm6"]:
             ha("        const uint wi = w_first + s * 6u;")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("        const uint wi = w_first + s * 8u;")
         ha("        #pragma unroll")
         ha("        for (uint i = 0; i < RB; i++) {")
-        ha("            const device uint* pw = p[i] + wi; simdgroup_half8x8 Am;")
+        ha("            simdgroup_half8x8 Am;")
+        if fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+            ha(f"            const device uchar* bytes = (const device uchar*)p[i] + (s * 4u + q) * {_LM_BITS[fid]}u;")
+        elif not scalar:
+            ha("            const device uint* pw = p[i] + wi;")
         mac = lambda j_idx: (
             f"simdgroup_multiply_accumulate(Acc[i][0], Am, Xm[0][{j_idx}], Acc[i][0]);"
             if nt == 1
             else " ".join(f"simdgroup_multiply_accumulate(Acc[i][{ti}], Am, Xm[{ti}][{j_idx}], Acc[i][{ti}]);" for ti in range(nt))
         )
-        if fid in (0, 1):
-            tgn = "t_ht1" if fid == 0 else "t_ht2"
+        if scalar:
+            _emit_scalar_mma(ha, fid, n, "lv", mac)
+        elif fid in (0, 1):
+            tgn = "((const device half4*)lv)" if matrix_luts else ("t_ht1" if fid == 0 else "t_ht2")
             if fid == 1:
                 ha(f"            const uint w0 = pw[0]; const uint lo = (off == 0u) ? w0 : ((w0 >> 16u) | (((wi + 1u < {wpr_c}u) ? pw[1] : 0u) << 16u));")
             else:
@@ -1374,10 +1462,11 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
             for j, expr in [(0, "v0.xy"), (1, "v0.zw"), (2, "v1.xy"), (3, "v1.zw")]:
                 ha(f"            ELEMS_H2(Am.thread_elements()) = {expr}; {mac(j)}")
         elif fid == 2:
+            tgn = "((const device half2*)lv)" if matrix_luts else "t_ht3"
             ha(f"            const uint w0 = pw[0], w1 = (wi + 1u < {wpr_c}u) ? pw[1] : 0u;")
             ha("            const uint lo = (w0 >> off) | (off == 0u ? 0u : (w1 << (32u - off)));")
             for j, rb_b in [(0, 18), (1, 12), (2, 6), (3, 0)]:
-                ha(f"            ELEMS_H2(Am.thread_elements()) = t_ht3[(extract_bits(lo, {rb_b}u, 12u) * {HASH_MULT_HEX}) >> 22u]; {mac(j)}")
+                ha(f"            ELEMS_H2(Am.thread_elements()) = {tgn}[(extract_bits(lo, {rb_b}u, 12u) * {HASH_MULT_HEX}) >> 22u]; {mac(j)}")
         elif fid == 3:
             ha("            const uint w0 = pw[0]; const uint lo = (off == 0u) ? w0 : ((w0 >> off) | (w_prev[i] << (32u - off))); w_prev[i] = w0;")
             for j, sh in [(0, 6), (1, 4), (2, 2), (3, 0)]:
@@ -1400,15 +1489,19 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
             for j, (b0, b1) in [(0, (28, 24)), (1, (20, 16)), (2, (12, 8)), (3, (4, 0))]:
                 ex0 = f"extract_bits(w0, {b0}u, 12u)" if b0 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b0}u, {32-b0}u), w1, {32-b0}u, {12-(32-b0)}u)"
                 ex1 = f"extract_bits(w0, {b1}u, 12u)" if b1 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b1}u, {32-b1}u), w1, {32-b1}u, {12-(32-b1)}u)"
-                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lut_rtr4[{ex0}], lut_rtr4[{ex1}]); {mac(j)}")
-        elif fid == 10:
+                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(scalar_luts[{ex0}], scalar_luts[{ex1}]); {mac(j)}")
+        elif fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+            for j in range(4):
+                first, second = (_lm_index(_LM_BITS[fid], 2 * j + i, "bytes") for i in (0, 1))
+                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[{first}], lv[{second}]); {mac(j)}")
+        elif fid == FMT_ID["lm6"]:
             ha("            const uint w0 = pw[0], w1 = pw[1];")
             ha("            const uint lo = (off == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u)), hi = (off == 0u) ? w1 : (w1 >> 16u);")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[lo & 63u], lv[(lo >> 6u) & 63u]); {mac(0)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 12u) & 63u], lv[(lo >> 18u) & 63u]); {mac(1)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 24u) & 63u], lv[((lo >> 30u) | (hi << 2u)) & 63u]); {mac(2)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(hi >> 4u) & 63u], lv[(hi >> 10u) & 63u]); {mac(3)}")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("            const uint w0 = pw[0], w1 = pw[1];")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[w0 & 255u], lv[(w0 >> 8u) & 255u]); {mac(0)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(w0 >> 16u) & 255u], lv[(w0 >> 24u) & 255u]); {mac(1)}")
@@ -1440,27 +1533,30 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
     _emit_rtr_bindings(a, fids, "simd * 32u + lane", sg * 32, stage_rtr, rtr1_vec=2)
     if stage_rtr:
         a("threadgroup_barrier(mem_flags::mem_threadgroup);")
-    a("uint tot_blocks = 0u, mat_blk_end[16];")
+    a("uint tot_blocks = 0u, mat_blk_end[N_MATS];")
     a("for (uint mi = 0; mi < n_mats; mi++) { tot_blocks += (dims[mi*8u+1u] + (8u*RB) - 1u) / (8u*RB); mat_blk_end[mi] = tot_blocks; }")
     a("for (uint rb = tg; rb * SG < tot_blocks; rb += ntg) {")
     a("    const uint gb = rb * SG + simd;")
     a("    if (gb >= tot_blocks) continue;")
     a("    uint mi = 0u, blk_base = 0u;")
     a("    while (gb >= mat_blk_end[mi]) { blk_base = mat_blk_end[mi]; mi++; }")
-    a("    const device uint* d = dims + mi * 8u;")
+    a("    const auto d = dims + mi * 8u;")
     a("    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];")
     a("    const uint rbase = (gb - blk_base) * (8u * RB);")
-    a(f"    const device half* xin = x + (ulong)in_idx * {nt * n * 8}u;")
+    a("    const uint batch = threadgroup_position_in_grid.y;")
+    a(f"    const uint token_base = batch * {nt * 8}u, batches = (t_out + {nt * 8 - 1}u) / {nt * 8}u;")
+    a(f"    const device half* xin = x + ((ulong)in_idx * batches + batch) * {nt * n * 8}u;")
+    a("    device float* y_tile = y + (ulong)token_base * total_out;")
     a("    switch (fid) {")
     for fid in fids:
-        a(f"        case {fid}u: sg8_f{fid}(xin, codes+c_off, scales+s_off, levels+l_off, t_ht1, t_ht2, t_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y, rbase, m_rows, wpr, r_out_off, total_out, t_out, lane); break;")
+        a(f"        case {fid}u: sg8_f{fid}(xin, codes+c_off, scales+s_off, levels+l_off, t_ht1, t_ht2, t_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_tile, rbase, m_rows, wpr, r_out_off, total_out, t_out - token_base, lane); break;")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     nt_sfx = "" if nt == 1 else f"_nt{nt}"
     return mx.fast.metal_kernel(
-        name=f"ink_sg8_dstage_v2_n{n}_f{tag}_rb{rb}_sg{sg}_rtr{int(stage_rtr)}{nt_sfx}",
-        input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "meta"],
+        name=f"ink_sg8_dstage_v2_n{n}_f{tag}_rb{rb}_sg{sg}_rtr{int(stage_rtr)}{nt_sfx}_ml{int(matrix_luts)}",
+        input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "meta"],
         output_names=["y"],
         header="\n".join(H),
         source="\n".join(L),
@@ -1473,6 +1569,10 @@ class DenseStage:
     def __init__(self, items: Sequence[dict], n: int, fast_luts: dict[str, mx.array]):
         self.n = int(n)
         self.fast_luts = fast_luts
+        self._matrix_luts = any(
+            FMT_ID[it["fmt"]] in _NEW_RTR or (it.get("lut") is not None and not it["fmt"].startswith("lm"))
+            for it in items
+        )
         codes_parts, scales_parts, levels_parts, signs_parts = [], [], [], []
         dims = []
         self.slices: list[tuple[int, int]] = []
@@ -1484,14 +1584,22 @@ class DenseStage:
             fid = FMT_ID[fmt]
             fids.add(fid)
             m_rows = int(it["m"])
-            if fmt in ("lm6", "lm8"):
-                raw_u8 = np.ascontiguousarray(np.array(it["codes"], dtype=np.uint8)).reshape(m_rows, -1)
+            if fid in _LM_BITS:
+                raw_u8 = np.ascontiguousarray(it["codes"]).view(np.uint8).reshape(m_rows, -1)
                 assert raw_u8.shape[1] % 4 == 0
-                c_u32 = raw_u32 = np.ascontiguousarray(raw_u8).view(np.uint32)
-                lv = np.array(it["levels"], dtype=np.float16).reshape(-1)
+                c_u32 = raw_u8.view(np.uint32)
+                table = it.get("lut")
+                lv = np.array(it["levels"] if table is None else table, dtype=np.float16).reshape(-1)
             else:
                 c_u32 = np.ascontiguousarray(np.array(it["codes"], dtype=np.uint32)).reshape(m_rows, -1)
-                lv = np.zeros(0, dtype=np.float16)
+                if self._matrix_luts:
+                    table = it.get("lut")
+                    size = 4096 if fid in _RTR_FORMAT else 2048  # scalar or hashed vector LUT
+                    lv = np.array(fast_luts[fmt] if table is None else table, dtype=np.float16).reshape(size)
+                    if c_u32.shape[1] != _trellis_wpr(self.n, fid):
+                        raise ValueError(f"{fmt} codes have the wrong row width for n={self.n}")
+                else:
+                    lv = np.zeros(0, dtype=np.float16)
             wpr = int(c_u32.shape[1])
             dims.append([fid, m_rows, wpr, c_off, s_off, l_off, r_off, idx])
             self.slices.append((r_off, r_off + m_rows))
@@ -1520,8 +1628,8 @@ class DenseStage:
         self._slices_tuple = tuple(self.slices)
         self.fids = tuple(sorted(fids))
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
-        self._stage_rtr = _can_stage_rtr(self.fids, ht_bytes)
-        self._stage_rtr_sg8 = _can_stage_rtr(self.fids, 0)
+        self._stage_rtr = not self._matrix_luts and _can_stage_rtr(self.fids, ht_bytes)
+        self._stage_rtr_sg8 = not self._matrix_luts and _can_stage_rtr(self.fids, 0)
         self._lut_args = _lut_inputs(fast_luts, staged=self._stage_rtr)
         self._lut_args_sg8 = _lut_inputs(fast_luts, staged=self._stage_rtr_sg8, sg8=True)
         mx.eval(self.codes, self.scales, self.levels, self.dims)
@@ -1532,9 +1640,10 @@ class DenseStage:
         if ntg is None:
             ntg = 10 if _is_m4() else 160
         sg = 8
-        kern = _make_dense_dequant_kernel(self.n, self.fids, sg=sg, stage_rtr=self._stage_rtr)
+        kern = _make_dense_dequant_kernel(self.n, self.fids, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
         mt = _u32(self.total_out, self.n_mats, ntg)
         return kern(
+            template=[("N_MATS", self.n_mats)],
             inputs=[self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
             grid=(ntg * sg * 32, 1, 1),
             threadgroup=(sg * 32, 1, 1),
@@ -1544,10 +1653,11 @@ class DenseStage:
 
     def _pack_x_for_sg8(self, x_rot_f16: mx.array, T: int, nt: int) -> mx.array:
         x3 = x_rot_f16.reshape(self.n_mats, T, self.n)
-        pad = nt * 8 - T
+        tiles = (T + nt * 8 - 1) // (nt * 8) * nt
+        pad = tiles * 8 - T
         if pad > 0:
             x3 = mx.pad(x3, [(0, 0), (0, pad), (0, 0)])
-        return x3.reshape(self.n_mats, nt, 8, self.n).transpose(0, 1, 3, 2)
+        return x3.reshape(self.n_mats, tiles, 8, self.n).transpose(0, 1, 3, 2)
 
     def matmul_rotated_sg8_f16(
         self,
@@ -1558,18 +1668,19 @@ class DenseStage:
         ntg: int | None = None,
         nt: int = 1,
     ) -> mx.array:
-        """Fast T=2..32 simdgroup_half8x8 path for QKV, O, and 200K LM Head (`nt` 8-token tiles, zero FP16 weight dequant)."""
+        """Multiply packed weights by batches of `nt` eight-token tiles with simdgroup_half8x8."""
         m4 = _is_m4()
         sg_limit = 32 if _has_mpp() else 8
         rb = (2 if nt <= 2 else 1) if rb is None else rb
         sg = min(sg_limit, (8 if m4 else sg_limit) if sg is None else sg)
         if ntg is None:
             ntg = (20 if self.total_out > 10000 else 30) if m4 else 80
-        kern = _make_sg8_dense_stage_kernel(self.n, self.fids, rb=rb, sg=sg, stage_rtr=self._stage_rtr_sg8, nt=nt)
+        kern = _make_sg8_dense_stage_kernel(self.n, self.fids, rb=rb, sg=sg, stage_rtr=self._stage_rtr_sg8, nt=nt, matrix_luts=self._matrix_luts)
         mt = _u32(self.total_out, self.n_mats, ntg, T)
         return kern(
+            template=[("N_MATS", self.n_mats)],
             inputs=[x_rot_tr_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args_sg8, mt],
-            grid=(ntg * sg * 32, 1, 1),
+            grid=(ntg * sg * 32, (T + nt * 8 - 1) // (nt * 8), 1),
             threadgroup=(sg * 32, 1, 1),
             output_shapes=[(T, self.total_out)],
             output_dtypes=[mx.float32],
@@ -1578,7 +1689,8 @@ class DenseStage:
     def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, W_cached: mx.array | None = None) -> mx.array:
         """Execute `x_rot_f16` (shape `[n_mats, T, n]` or `[T, n]` for n_mats==1) -> `float32[T, total_out]`."""
         if (
-            _has_mpp()
+            not self._matrix_luts
+            and _has_mpp()
             and W_cached is None
             and (self.n % 16) == 0
             and (T == 1 or T >= 9 or (self.total_out >= 32768 and T >= 5))
@@ -1606,9 +1718,10 @@ class DenseStage:
                     rps, sg, ntg = 1, 4, 160
             else:
                 rps, sg, ntg = (2, 4, 160) if self.total_out <= 3072 else (2, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr)
+            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
             mt = _u32(self.total_out, self.n_mats, ntg)
             return kern(
+                template=[("N_MATS", self.n_mats)],
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
                 grid=(ntg * sg * 32, 1, 1),
                 threadgroup=(sg * 32, 1, 1),
@@ -1617,17 +1730,18 @@ class DenseStage:
             )[0]
         if T <= 8:
             rps, sg, ntg = (2, 4, 40) if (_is_m4() and self.total_out <= 3072) else (1, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr)
+            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
             mt = _u32(self.total_out, self.n_mats, ntg)
             return kern(
+                template=[("N_MATS", self.n_mats)],
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
                 grid=(ntg * sg * 32, 1, 1),
                 threadgroup=(sg * 32, 1, 1),
                 output_shapes=[(T, self.total_out)],
                 output_dtypes=[mx.float32],
             )[0]
-        if W_cached is None and T <= 32:
-            nt = (T + 7) // 8
+        if W_cached is None and (self._matrix_luts or T <= 32):
+            nt = min(4, (T + 7) // 8)
             return self.matmul_rotated_sg8_f16(self._pack_x_for_sg8(x_rot_f16, T, nt), T=T, nt=nt)
         # T > 32 prefill (or cached loop weights): GPU dequant to FP16 + Hardware GEMM
         W = W_cached if W_cached is not None else self.dequant_f16()
@@ -1645,7 +1759,7 @@ class DenseStage:
         out_dtype=mx.float32,
     ) -> tuple[mx.array, ...]:
         """Return separate per-matrix outputs without `mx.concatenate` + re-slicing copies (supports `W_cached` reuse)."""
-        if T <= 8 or (W_cached is None and (T <= 32 or (_has_mpp() and self.n_mats > 1))):
+        if T <= 8 or (W_cached is None and (self._matrix_luts or T <= 32 or (_has_mpp() and self.n_mats > 1))):
             full = self.matmul_rotated_f16(x_rot_f16, T)
             if out_dtype != mx.float32:
                 full = full.astype(out_dtype)
@@ -1663,8 +1777,8 @@ class DenseStage:
 # ----------------------------------------------------------------------------- Unified 1-Launch Multi-Format MoE
 
 @lru_cache(maxsize=64)
-def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False, plan_cap: int = 64):
-    """Unified 1-launch MoE kernel supporting ALL formats {ht1,ht2,ht3,rtr1..rtr4,nvfp4} and optional row-group splitting (`n_rg`).
+def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False):
+    """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs.
 
     Modes:
       - `t1`: T=1 (8 active slots, 1 token/expert, zero compaction, half-warp c1)
@@ -1672,7 +1786,8 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
     """
     if lpr is None:
         lpr = 8 if (t_mode == "grouped" or n == 1152) else 16
-    assert n % (lpr * 16) == 0
+    assert n % 16 == 0
+    lpr = math.gcd(n // 16, lpr)
     iters = n // (lpr * 16)
     groups_per_simd = 32 // lpr
     shift_lane = int(round(math.log2(lpr)))
@@ -1741,12 +1856,12 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     f"inline void umoe_pp{fid}_c{c_val}("
                     "const device half* x, const device uint* ecodes, const device half* escales, "
                     "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
-                    f"{_rtr_params(stage_rtr)}const device half* lut_rtr4, "
+                    f"{_rtr_params(stage_rtr)}const device half* scalar_luts, "
                     "device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint packed, uint hl) {"
                 )
                 for b in range(c_val):
                     ha(f"    const uint s{b} = (packed >> {b * 8}u) & 0xFFu;")
-                    ha(f"    const device half* xp{b} = x + (ulong)((x_div == 1u) ? s{b} : (s{b} >> 3)) * {n}u;")
+                    ha(f"    const device half* xp{b} = x + (ulong)(s{b} / x_div) * {n}u;")
                 if n_passes > 1:
                     ha(f"    for (uint pp = 0; pp < {n_passes}u; pp++) {{ const uint rb0 = r0 + pp * {inner_rps}u;")
                 else:
@@ -1759,8 +1874,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     ha(f"            half4 x{b}[4];")
                     for q in range(4):
                         ha(f"            x{b}[{q}] = *(const device half4*)(xp{b} + col0 + {q * 4}u);")
-                k_of = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
-                wpr_c = (n * k_of) // 32
+                wpr_c = _trellis_wpr(n, fid)
                 ha(f"            #pragma unroll\n            for (uint r = 0; r < {inner_rps}u; r++) {{")
                 ha("                const uint row = min(rb0 + r, m_rows - 1u);")
                 _emit_decode_ch16(
@@ -1770,6 +1884,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
                     wpr_expr=f"{wpr_c}u",
                     stage_rtr=stage_rtr,
+                    item_lut=_moe_scalar_lut(fids, fid),
                     mode="dot",
                     t_or_c=c_val,
                     x_expr_fn=lambda b, q: f"x{b}[{q}]",
@@ -1823,7 +1938,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         a(f"    const uint gb = rb_i * blocks_per_tg + simd * {groups_per_simd}u + hw;")
         a("    if (gb >= total_blocks) continue;")
         a("    const uint u = gb / blocks_per_u, r0 = (gb - u * blocks_per_u) * RPS;")
-        a(f"    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[{1 + plan_cap}u + u];")
+        a("    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[meta[3] + u];")
         if n_rg > 1:
             a(f"    const uint rg = r0 / rg_sz, r_loc = r0 - rg * rg_sz, idx_rg = eid * {n_rg}u + rg;")
             a("    const uint fid = exp_fid[idx_rg], m_grp = rg_sz;")
@@ -1846,21 +1961,20 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                 a("              else if (cnt == 3u) umoe_pp7_c3(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
                 a("              else umoe_pp7_c4(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl); }")
             else:
-                a(f"            if (cnt == 1u) umoe_pp{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else if (cnt == 2u) umoe_pp{fid}_c2(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else if (cnt == 3u) umoe_pp{fid}_c3(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else umoe_pp{fid}_c4(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a(f"            if (cnt == 1u) umoe_pp{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a(f"            else if (cnt == 2u) umoe_pp{fid}_c2(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a(f"            else if (cnt == 3u) umoe_pp{fid}_c3(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a(f"            else umoe_pp{fid}_c4(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
             a("            break;")
         a("    }")
         a("}")
-        in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "plan", "meta"]
+        in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "plan", "meta"]
         if has_nv:
             in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
         tag = "_".join(str(f) for f in fids)
-        pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
         nv_sfx = "_nvp2" if has_nv else ""
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{pc_sfx}{nv_sfx}",
+            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}",
             input_names=in_names,
             output_names=["y"],
             header="\n".join(H),
@@ -1915,7 +2029,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             f"inline void umoe_f{fid}_c1("
             "const device half* x, const device uint* ecodes, const device half* escales, "
             "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
-            f"{_rtr_params(stage_rtr)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr)}const device half* scalar_luts, "
             "device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint s0, uint hl) {"
         )
         ha(f"    const device half* xp0 = x + (ulong)((x_div == 1u) ? s0 : (s0 / x_div)) * {n}u;")
@@ -1926,8 +2040,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         ha("        half4 x0[4];")
         for q in range(4):
             ha(f"        x0[{q}] = *(const device half4*)(xp0 + col0 + {q * 4}u);")
-        k_of = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
-        wpr_c = (n * k_of) // 32
+        wpr_c = _trellis_wpr(n, fid)
         ha("        #pragma unroll")
         ha("        for (uint r = 0; r < RPS; r++) {")
         ha("            const uint row = min(r0 + r, m_rows - 1u);")
@@ -1938,6 +2051,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
             wpr_expr=f"{wpr_c}u",
             stage_rtr=stage_rtr,
+            item_lut=_moe_scalar_lut(fids, fid),
             mode="dot",
             t_or_c=1,
             x_expr_fn=lambda b, q: f"x0[{q}]",
@@ -2011,11 +2125,11 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         if fid == 7:
             a("        case 7u: umoe_f7_c1(x_raw, ecodes, nv_scales + exp_nv_scale_off[eid], nv_outer[eid], tg_e2m1, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;")
         else:
-            a(f"        case {fid}u: umoe_f{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;")
+            a(f"        case {fid}u: umoe_f{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, u, hl); break;")
     a("    }")
     a("}")
 
-    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "expert_ids", "meta"]
+    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "expert_ids", "meta"]
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
@@ -2058,8 +2172,14 @@ def _has_mpp() -> bool:
         return False
 
 
-def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str):
+def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str, scalar_lut: str | None = None):
     """Emit ch=16 bit-unpack directly into threadgroup `half[16]` (unscaled — row scale applied in epilogue)."""
+    if scalar_lut is not None:
+        window = _TrellisWindow(_RTR_FORMAT[fid], n, 16)
+        window.emit_base(a, "c")
+        for i, state in enumerate(window.emit_states(a, ptr_expr)):
+            a(f"({out_expr})[{i}] = {scalar_lut}[{state}];")
+        return
     if fid in (0, 1):
         k = 1 if fid == 0 else 2
         wpr_c = (n * k) // 32
@@ -2137,7 +2257,7 @@ def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str):
                 bit = (15 - i) * 4
                 wi, off = bit >> 5, bit & 31
                 ex = f"extract_bits(w{wi}v, {off}u, 12u)" if off + 12 <= 32 else f"insert_bits(extract_bits(w{wi}v, {off}u, {32-off}u), w{wi+1}v, {32-off}u, {12-(32-off)}u)"
-                vs.append(f"lut_rtr4[{ex}]")
+                vs.append(f"scalar_luts[{ex}]")
             a(f"      *(threadgroup half4*)({out_expr} + {q * 4}u) = half4({', '.join(vs)});")
         a("    }")
     else:
@@ -2145,7 +2265,7 @@ def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str):
 
 
 @lru_cache(maxsize=32)
-def _make_moe_prefill_unit_planner(fids: tuple[int, ...], tile_t: int = 32):
+def _make_moe_prefill_unit_planner(fids: tuple[int, ...], tile_t: int, n_experts: int):
     """Single-launch GPU planner producing format-grouped `(eid, base, cnt)` prefill work units."""
     L = [
         "const uint tid = thread_position_in_threadgroup.x;",
@@ -2154,7 +2274,7 @@ def _make_moe_prefill_unit_planner(fids: tuple[int, ...], tile_t: int = 32):
     ]
     for fid in fids:
         L.append(
-            f"for (uint e = 0u; e < 128u; e++) {{ "
+            f"for (uint e = 0u; e < {n_experts}u; e++) {{ "
             f"if (exp_fid[e] == {fid}u) {{ "
             f"uint off0 = offsets[e], off1 = offsets[e + 1u]; "
             f"for (uint b = off0; b < off1; b += {tile_t}u) {{ "
@@ -2165,7 +2285,7 @@ def _make_moe_prefill_unit_planner(fids: tuple[int, ...], tile_t: int = 32):
     L.append("unit_count[0] = tot;")
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_moe_plan_prefill_f{tag}_t{tile_t}",
+        name=f"ink_moe_plan_prefill_f{tag}_t{tile_t}_e{n_experts}",
         input_names=["offsets", "exp_fid"],
         output_names=["units", "unit_count"],
         source="\n".join(L),
@@ -2180,8 +2300,9 @@ def plan_moe_prefill_units(
     tile_t: int = 32,
 ) -> tuple[mx.array, mx.array, int]:
     """Build format-grouped prefill work-unit list `(units[max_u*3], unit_count[1], max_u)` on GPU in 1 launch."""
-    max_u = max(1, min(n_slots, 128 + n_slots // tile_t))
-    units, ucnt = _make_moe_prefill_unit_planner(fids, tile_t)(
+    n_experts = int(exp_fid.size)
+    max_u = max(1, min(n_slots, n_experts + n_slots // tile_t))
+    units, ucnt = _make_moe_prefill_unit_planner(fids, tile_t, n_experts)(
         inputs=[offsets.astype(mx.uint32), exp_fid.astype(mx.uint32)],
         grid=(32, 1, 1),
         threadgroup=(32, 1, 1),
@@ -2248,13 +2369,12 @@ def _make_unified_moe_prefill_mpp_kernel(
                 ha("    }")
             ha("}")
             continue
-        k_bits = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
-        wpr_c = (n * k_bits) // 32
+        wpr_c = _trellis_wpr(n, fid)
         ha(
             f"inline void dec_mpp_f{fid}("
             "const device uint* ecodes, threadgroup half* tg_w, "
             "const threadgroup half4* tg_ht4, const threadgroup half2* tg_ht2, "
-            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* lut_rtr4, "
+            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, "
             "uint rbase, uint m_rows, uint s_step, uint tid) {"
         )
         ha(f"    constexpr uint C_PER_ROW = {k_tile // 16}u;")
@@ -2263,7 +2383,7 @@ def _make_unified_moe_prefill_mpp_kernel(
             ha("      const uint r_loc = g_ch / C_PER_ROW, c_loc = g_ch - r_loc * C_PER_ROW;")
             ha("      const uint row = min(rbase + r_loc, m_rows - 1u);")
             ha("      const uint c = s_step * C_PER_ROW + c_loc;")
-            _emit_decode_ch16_tg(ha, fid, n, ptr_expr=f"ecodes + (ulong)row * {wpr_c}u", out_expr="tg_w + r_loc * KTILE + c_loc * 16u")
+            _emit_decode_ch16_tg(ha, fid, n, ptr_expr=f"ecodes + (ulong)row * {wpr_c}u", out_expr="tg_w + r_loc * KTILE + c_loc * 16u", scalar_lut=_moe_scalar_lut(fids, fid))
             ha("    }")
         ha("}")
 
@@ -2276,7 +2396,7 @@ def _make_unified_moe_prefill_mpp_kernel(
             f"const device half* x, const device uint* ecodes, const device half* escales, {nv_sig}"
             "threadgroup half* tg_w, threadgroup half* tg_x, "
             "const threadgroup half4* tg_ht4, const threadgroup half2* tg_ht2, "
-            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* lut_rtr4, "
+            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, "
             "const threadgroup uint* tg_xrow, const threadgroup uint* tg_out_slot, device float* y, "
             "uint fid, uint rbase, uint m_rows, uint y_stride, uint cnt, uint tid) {"
         )
@@ -2293,7 +2413,7 @@ def _make_unified_moe_prefill_mpp_kernel(
             if fid == 7:
                 ha("            case 7u: dec_mpp_f7(ecodes, env_scales, tg_w, tg_e2m1, tg_e4m3, rbase, m_rows, s, tid); break;")
             else:
-                ha(f"            case {fid}u: dec_mpp_f{fid}(ecodes, tg_w, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, rbase, m_rows, s, tid); break;")
+                ha(f"            case {fid}u: dec_mpp_f{fid}(ecodes, tg_w, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, rbase, m_rows, s, tid); break;")
         ha("        }")
         ha(f"        constexpr uint H4_PER_ROW = {k_tile // 4}u;")
         for xi in range(x_h4_per_thr):
@@ -2361,7 +2481,7 @@ def _make_unified_moe_prefill_mpp_kernel(
     L += [
         "threadgroup uint tg_xrow[TILE_T], tg_out_slot[TILE_T];",
         "if (tid < cnt) {",
-        "    tg_xrow[tid] = base + tid;" if sorted_in else "    const uint os = slot_order[base + tid]; tg_xrow[tid] = (x_div == 1u) ? os : (os >> 3);",
+        "    tg_xrow[tid] = base + tid;" if sorted_in else "    const uint os = slot_order[base + tid]; tg_xrow[tid] = os / x_div;",
         "    tg_out_slot[tid] = base + tid;" if sorted_out else "    tg_out_slot[tid] = slot_order[base + tid];",
         "}",
         "threadgroup_barrier(mem_flags::mem_threadgroup);",
@@ -2378,8 +2498,8 @@ def _make_unified_moe_prefill_mpp_kernel(
         x_arg = "x"
     for idx_n, n_sub in enumerate(adaptive_n):
         cond = f"if (cnt <= {n_sub}u)" if idx_n == 0 else (f"else if (cnt <= {n_sub}u)" if idx_n < len(adaptive_n) - 1 else "else")
-        L.append(f"{cond} umoe_mpp_n{n_sub}({x_arg}, ec, es, {nv_call}tg_w, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, tg_xrow, tg_out_slot, y_ptr, fid, rbase, m_grp, m_rows, cnt, tid);")
-    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "units", "unit_count", "meta", "slot_order"]
+        L.append(f"{cond} umoe_mpp_n{n_sub}({x_arg}, ec, es, {nv_call}tg_w, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, tg_xrow, tg_out_slot, y_ptr, fid, rbase, m_grp, m_rows, cnt, tid);")
+    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "units", "unit_count", "meta", "slot_order"]
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
@@ -2405,7 +2525,7 @@ def _make_unified_moe_prefill_v2_kernel(
     """Non-MPP fallback format-homogeneous prefill MoE kernel (`SG=8, RB=2, tile_t=32`, TG SRAM X_tile + LUT)."""
     steps = n // 32
     has_ht = any(f in fids for f in (0, 1, 2))
-    has_rtr = any(f in fids for f in (3, 4, 5))
+    has_rtr = not _moe_scalar_fids(fids) and any(f in fids for f in (3, 4, 5))
     has_nv = 7 in fids
     H = [
         "#include <metal_simdgroup_matrix>\n",
@@ -2416,15 +2536,19 @@ def _make_unified_moe_prefill_v2_kernel(
     ha = H.append
 
     def _emit_mma_tg(fid: int, nb_val: int):
-        k = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
-        wpr_c = (n * k) // 32
+        wpr_c = _trellis_wpr(n, fid)
+        scalar_lut = _moe_scalar_lut(fids, fid)
+        if scalar_lut is None:
+            k = wpr_c * 32 // n
 
         def mma_line(j: int):
             if nb_val == 1:
                 return f"simdgroup_multiply_accumulate(Acc[i][0], Am, Xm[0][{j}], Acc[i][0]);"
             return f"\n            #pragma unroll\n            for (uint b = 0; b < {nb_val}u; b++) simdgroup_multiply_accumulate(Acc[i][b], Am, Xm[b][{j}], Acc[i][b]);"
 
-        if fid in (0, 1):
+        if scalar_lut is not None:
+            _emit_scalar_mma(ha, fid, n, scalar_lut, mma_line)
+        elif fid in (0, 1):
             if fid == 1:
                 ha(f"            const uint w0 = pw[0]; const uint lo = (off == 0u) ? w0 : ((w0 >> 16u) | (((wi + 1u < {wpr_c}u) ? pw[1] : 0u) << 16u));")
             else:
@@ -2458,7 +2582,7 @@ def _make_unified_moe_prefill_v2_kernel(
             for j, (b0, b1) in [(0, (28, 24)), (1, (20, 16)), (2, (12, 8)), (3, (4, 0))]:
                 ex0 = f"extract_bits(w0, {b0}u, 12u)" if b0 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b0}u, {32 - b0}u), w1, {32 - b0}u, {12 - (32 - b0)}u)"
                 ex1 = f"extract_bits(w0, {b1}u, 12u)" if b1 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b1}u, {32 - b1}u), w1, {32 - b1}u, {12 - (32 - b1)}u)"
-                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lut_rtr4[{ex0}], lut_rtr4[{ex1}]); {mma_line(j)}")
+                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(scalar_luts[{ex0}], scalar_luts[{ex1}]); {mma_line(j)}")
 
     for fid in fids:
         if fid == 7:
@@ -2531,15 +2655,17 @@ def _make_unified_moe_prefill_v2_kernel(
                 ha("    }")
                 ha("}")
             continue
-        k = {0: 1, 1: 2, 2: 3, 3: 1, 4: 2, 5: 3, 6: 4}[fid]
-        wpr_c = (n * k) // 32
+        wpr_c = _trellis_wpr(n, fid)
+        scalar_lut = _moe_scalar_lut(fids, fid)
+        if scalar_lut is None:
+            k = wpr_c * 32 // n
         for nb_val in (1, 2, 4):
             max_t = 8 * nb_val
             ha(
                 f"inline void umoe_v2_f{fid}_nb{nb_val}("
                 "const device half* my_xp, const device uint* ecodes, const device half* escales, "
                 "threadgroup half* tg_x, const threadgroup half4* tg_ht4, const threadgroup half2* tg_ht2, "
-                f"{_RTR_ARGS}const device half* lut_rtr4, "
+                f"{_RTR_ARGS}const device half* scalar_luts, "
                 "const threadgroup uint* tg_out_slot, device float* y, "
                 "uint rbase, uint m_rows, uint y_stride, uint cnt, uint tid, uint lane) {"
             )
@@ -2548,10 +2674,11 @@ def _make_unified_moe_prefill_v2_kernel(
             ha("    const uint q = fn / 2u, r0 = rbase + fm;")
             ha("    const device uint* p[RB];")
             ha(f"    for (uint i = 0; i < RB; i++) p[i] = ecodes + (ulong)min(r0 + 8u * i, m_rows - 1u) * {wpr_c}u;")
-            ha(f"    const uint first = ({n}u - 8u - 8u * q) * {k}u, w_first = first >> 5, off = first & 31u;")
+            if scalar_lut is None:
+                ha(f"    const uint first = ({n}u - 8u - 8u * q) * {k}u, w_first = first >> 5, off = first & 31u;")
             ha(f"    simdgroup_float8x8 Acc[RB][{nb_val}];")
             ha(f"    for (uint i = 0; i < RB; i++) for (uint b = 0; b < {nb_val}u; b++) Acc[i][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
-            if fid == 3:
+            if scalar_lut is None and fid == 3:
                 ha("    uint w_prev[RB];")
                 ha(f"    for (uint i = 0; i < RB; i++) w_prev[i] = (w_first + 1u < {wpr_c}u) ? p[i][w_first + 1u] : 0u;")
             ha(f"    if (tok_i < {max_t}u) {{")
@@ -2576,10 +2703,13 @@ def _make_unified_moe_prefill_v2_kernel(
             ha("                #pragma unroll")
             ha("                for (uint j = 0; j < 4u; j++) simdgroup_load(Xm[b][j], tg_x + cur_off + (8u * b) * XSTR + 8u * j, XSTR, ulong2(0, 0), true);")
             ha("            }")
-            ha(f"            const uint wi = w_first - s * {k}u;")
+            if scalar_lut is None:
+                ha(f"            const uint wi = w_first - s * {k}u;")
             ha("            #pragma unroll")
             ha("            for (uint i = 0; i < RB; i++) {")
-            ha("                const device uint* pw = p[i] + wi; simdgroup_half8x8 Am;")
+            ha("                simdgroup_half8x8 Am;")
+            if scalar_lut is None:
+                ha("                const device uint* pw = p[i] + wi;")
             _emit_mma_tg(fid, nb_val)
             ha("            }")
             ha("        }")
@@ -2651,7 +2781,7 @@ def _make_unified_moe_prefill_v2_kernel(
         L.append(f"const device half* my_xp = (tok_i < cnt) ? ({xbase_expr} + (ulong)(base + tok_i) * {n}u + 4u * vec_k) : {xbase_expr};")
     else:
         L.append("const uint my_orig = (tok_i < cnt) ? slot_order[base + tok_i] : 0u;")
-        L.append("const uint my_xrow = (x_div == 1u) ? my_orig : (my_orig >> 3);")
+        L.append("const uint my_xrow = my_orig / x_div;")
         L.append(f"const device half* my_xp = (tok_i < cnt) ? ({xbase_expr} + (ulong)my_xrow * {n}u + 4u * vec_k) : {xbase_expr};")
     idx_expr = "idx_rg" if n_rg > 1 else "eid"
     L.append(f"const device uint* ec = codes + exp_code_off[{idx_expr}]; const device half* es = scales + exp_scale_off[{idx_expr}];")
@@ -2664,12 +2794,12 @@ def _make_unified_moe_prefill_v2_kernel(
             L.append("          else if (cnt <= 16u) umoe_v2_f7_nb2(my_xp, ec, env_s, eout, tg_x, tg_e2m1, tg_e4m3, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
             L.append("          else umoe_v2_f7_nb4(my_xp, ec, env_s, eout, tg_x, tg_e2m1, tg_e4m3, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane); }")
         else:
-            L.append(f"        if (cnt <= 8u) umoe_v2_f{fid}_nb1(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
-            L.append(f"        else if (cnt <= 16u) umoe_v2_f{fid}_nb2(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
-            L.append(f"        else umoe_v2_f{fid}_nb4(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
+            L.append(f"        if (cnt <= 8u) umoe_v2_f{fid}_nb1(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
+            L.append(f"        else if (cnt <= 16u) umoe_v2_f{fid}_nb2(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
+            L.append(f"        else umoe_v2_f{fid}_nb4(my_xp, ec, es, tg_x, tg_ht4, tg_ht2, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, tg_out_slot, y_ptr, rbase, m_grp, m_rows, cnt, tid, lane);")
         L.append("        break;")
     L.append("}")
-    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "units", "unit_count", "meta", "slot_order"]
+    in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "units", "unit_count", "meta", "slot_order"]
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
@@ -2685,9 +2815,7 @@ def _make_unified_moe_prefill_v2_kernel(
 @lru_cache(maxsize=2)
 def _make_moe_offsets_kernel():
     src = """
-    // Single threadgroup of 128 threads computes prefix offsets[0..128] from sorted_eids[0..n_slots-1]!
-    // Sentinel-safe: offsets[128] = lower_bound(sorted_eids, 128u) excludes 0xFFFFFFFFu masked slots!
-    const uint e = thread_position_in_threadgroup.x;
+    const uint e = thread_position_in_grid.x;
     const uint n_slots = meta[0];
     uint lo = 0u, hi = n_slots;
     while (lo < hi) {
@@ -2695,14 +2823,6 @@ def _make_moe_offsets_kernel():
         if (sorted_eids[mid] < e) lo = mid + 1u; else hi = mid;
     }
     offsets[e] = lo;
-    if (e == 0u) {
-        uint lo2 = 0u, hi2 = n_slots;
-        while (lo2 < hi2) {
-            const uint mid = (lo2 + hi2) >> 1;
-            if (sorted_eids[mid] < 128u) lo2 = mid + 1u; else hi2 = mid;
-        }
-        offsets[128] = lo2;
-    }
     """
     return mx.fast.metal_kernel(
         name="ink_moe_offsets",
@@ -2712,35 +2832,35 @@ def _make_moe_offsets_kernel():
     )
 
 
-def compute_moe_sorted_offsets(eids_flat: mx.array) -> tuple[mx.array, mx.array]:
+def compute_moe_sorted_offsets(eids_flat: mx.array, n_experts: int = 128) -> tuple[mx.array, mx.array]:
     n_slots = int(eids_flat.shape[0])
     order = mx.argsort(eids_flat).astype(mx.uint32)
     sorted_eids = eids_flat[order].astype(mx.uint32)
     offsets = _make_moe_offsets_kernel()(
         inputs=[sorted_eids, _u32(n_slots)],
-        grid=(128, 1, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(129,)],
+        grid=(n_experts + 1, 1, 1),
+        threadgroup=(min(128, n_experts + 1), 1, 1),
+        output_shapes=[(n_experts + 1,)],
         output_dtypes=[mx.uint32],
     )[0]
     return offsets, order
 
 
 @lru_cache(maxsize=64)
-def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
+def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64, n_experts: int = 128):
     """Single-threadgroup parallel compaction of `eids[0..n_slots-1]` -> `plan[1 + 2 * plan_cap]`."""
-    max_per_exp = 8 if plan_cap == 64 else 32
+    n_tg = 128 if n_experts <= 128 else 256
+    n_simds = n_tg // 32
     L = [
         "const uint tid = thread_position_in_threadgroup.x;",
         "const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
         "const uint n_slots = meta[0];",
-        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[8][4], tg_fbase[8];",
-        "for (uint idx = tid; idx < n_slots; idx += 128u) tg_eids[idx] = expert_ids[idx];",
+        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[{len(fids)}][{n_simds}], tg_fbase[{len(fids)}];",
+        f"for (uint idx = tid; idx < n_slots; idx += {n_tg}u) tg_eids[idx] = expert_ids[idx];",
         "threadgroup_barrier(mem_flags::mem_threadgroup);",
-        f"uint pk[{max_per_exp // 4}]; for (uint i = 0; i < {max_per_exp // 4}u; i++) pk[i] = 0u;",
         "uint my_cnt = 0u, my_nu = 0u, my_fid = 99u;",
-        "if (tid < 128u) {",
-        f"    for (uint s = 0; s < n_slots; s++) {{ if (tg_eids[s] == tid && my_cnt < {max_per_exp}u) {{ pk[my_cnt >> 2] |= (s << ((my_cnt & 3u) * 8u)); my_cnt++; }} }}",
+        f"if (tid < {n_experts}u) {{",
+        "    for (uint s = 0; s < n_slots; s++) my_cnt += (tg_eids[s] == tid);",
         "    my_nu = (my_cnt + 3u) >> 2;",
         "    if (my_cnt > 0u) my_fid = exp_fid[tid];",
         "}",
@@ -2748,25 +2868,32 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
     a = L.append
     for fi, fid in enumerate(fids):
         a(f"uint pfx_{fi} = 0u;")
-        a(f"if (tid < 128u) {{ uint u_f = (my_fid == {fid}u) ? my_nu : 0u; pfx_{fi} = simd_prefix_exclusive_sum(u_f); uint ws = simd_sum(u_f); if (lane == 0u) tg_wsum[{fi}][simd] = ws; }}")
+        a(f"if (tid < {n_experts}u) {{ uint u_f = (my_fid == {fid}u) ? my_nu : 0u; pfx_{fi} = simd_prefix_exclusive_sum(u_f); uint ws = simd_sum(u_f); if (lane == 0u) tg_wsum[{fi}][simd] = ws; }} else if (lane == 0u) {{ tg_wsum[{fi}][simd] = 0u; }}")
     a("threadgroup_barrier(mem_flags::mem_threadgroup);")
     a("if (tid == 0u) { uint acc = 0u;")
     for fi in range(len(fids)):
-        a(f"    tg_fbase[{fi}] = acc; acc += tg_wsum[{fi}][0] + tg_wsum[{fi}][1] + tg_wsum[{fi}][2] + tg_wsum[{fi}][3];")
+        ws_sum = " + ".join(f"tg_wsum[{fi}][{s}]" for s in range(n_simds))
+        a(f"    tg_fbase[{fi}] = acc; acc += {ws_sum};")
     a("    plan[0] = acc; }")
     a("threadgroup_barrier(mem_flags::mem_threadgroup);")
-    a("if (tid < 128u && my_cnt > 0u) { uint dst = 0u;")
+    a(f"if (tid < {n_experts}u && my_cnt > 0u) {{ uint dst = 0u;")
     for fi, fid in enumerate(fids):
         a(f"    if (my_fid == {fid}u) {{ uint wb = tg_fbase[{fi}]; for (uint w = 0; w < simd; w++) wb += tg_wsum[{fi}][w]; dst = wb + pfx_{fi}; }}")
-    a("    for (uint ui = 0; ui < my_nu; ui++) {")
-    a("        const uint c_u = min(4u, my_cnt - ui * 4u);")
-    a(f"        plan[1u + dst + ui] = tid | (c_u << 8u); plan[{1 + plan_cap}u + dst + ui] = pk[ui];")
+    a("    uint pk = 0u, count = 0u;")
+    a("    for (uint s = 0; s < n_slots; s++) {")
+    a("        if (tg_eids[s] != tid) continue;")
+    a("        pk |= s << (8u * count++);")
+    a("        if (count == 4u || count == my_cnt) {")
+    a(f"            plan[1u + dst] = tid | (count << 8u); plan[{1 + plan_cap}u + dst] = pk;")
+    a("            dst++; my_cnt -= count; count = 0u; pk = 0u;")
+    a("        }")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
+    ne_sfx = "" if n_experts == 128 else f"_e{n_experts}"
     return mx.fast.metal_kernel(
-        name=f"ink_moe_plan_only_f{tag}{pc_sfx}",
+        name=f"ink_moe_plan_only_f{tag}{pc_sfx}{ne_sfx}",
         input_names=["expert_ids", "exp_fid", "meta"],
         output_names=["plan"],
         source="\n".join(L),
@@ -2774,7 +2901,7 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64):
 
 
 class UnifiedMoESide:
-    """Packs all 128 experts of one MoE side (`gu` or `dn`) across ALL formats into ONE flat GPU launch."""
+    """Packs all experts (128 Inkling, 256 Qwen4, etc.) of one MoE side (`gu` or `dn`) across ALL formats into ONE flat GPU launch."""
 
     def __init__(
         self,
@@ -2796,10 +2923,13 @@ class UnifiedMoESide:
         assert rg_rows * self.n_rg == self.m_rows, f"m_rows={m_rows} not divisible by n_rg={self.n_rg}"
         mf = np.array(map_fid, dtype=np.int32)
         ml = np.array(map_loc, dtype=np.uint32)
-        slab_by_fid = {int(fid): (np.array(c, dtype=np.uint32), np.array(s, dtype=np.float16)) for fid, c, s, _, _ in slabs}
+        n_exp = int(mf.shape[0])
+        self.n_experts = n_exp
+        slab_by_fid = {int(fid): (np.ascontiguousarray(c).view(np.uint32), np.asarray(s, dtype=np.float16))
+                       for fid, c, s, _, _ in slabs}
         if self.has_nvfp4:
             c_nv, s_nv_u8, out_nv_f32 = nvfp4_slab
-            c_nv_np = np.ascontiguousarray(np.array(c_nv, dtype=np.uint32)).reshape(-1, rg_rows, self.n_cols // 8)
+            c_nv_np = np.ascontiguousarray(c_nv).view(np.uint32).reshape(-1, rg_rows, self.n_cols // 8)
             slab_by_fid[7] = (c_nv_np, np.zeros((1, 64), dtype=np.float16))
         codes_parts, scales_parts = [], []
         fid_code_base, fid_scale_base, fid_wpr = {}, {}, {}
@@ -2817,11 +2947,11 @@ class UnifiedMoESide:
         scales_parts.append(np.zeros(64, dtype=np.float16))
 
         if self.n_rg > 1:
-            assert rg_map is not None and rg_map.shape == (128, self.n_rg, 2)
-            rg_fid_arr = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            exp_code_off = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            exp_scale_off = np.zeros(128 * self.n_rg, dtype=np.uint32)
-            for e in range(128):
+            assert rg_map is not None and rg_map.shape == (n_exp, self.n_rg, 2)
+            rg_fid_arr = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            exp_code_off = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            exp_scale_off = np.zeros(n_exp * self.n_rg, dtype=np.uint32)
+            for e in range(n_exp):
                 for rg in range(self.n_rg):
                     f = int(rg_map[e, rg, 0])
                     loc = int(rg_map[e, rg, 1])
@@ -2829,26 +2959,25 @@ class UnifiedMoESide:
                     rg_fid_arr[idx_rg] = f
                     exp_code_off[idx_rg] = fid_code_base[f] + loc * rg_rows * fid_wpr[f]
                     exp_scale_off[idx_rg] = fid_scale_base[f] + loc * rg_rows
-            # `self.exp_fid` stays shape (128,) for router/prefill expert planners; `self._kern_fid` is passed to MoE kernels!
             self.exp_fid = mx.array(rg_map[:, 0, 0].astype(np.uint32))
             self._kern_fid = mx.array(rg_fid_arr)
-            exp_nv_scale_off = np.zeros(128, dtype=np.uint32)
-            nv_outer_128 = np.zeros(128, dtype=np.float32)
+            exp_nv_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            nv_outer_exp = np.zeros(n_exp, dtype=np.float32)
         else:
-            exp_code_off = np.zeros(128, dtype=np.uint32)
-            exp_scale_off = np.zeros(128, dtype=np.uint32)
-            exp_nv_scale_off = np.zeros(128, dtype=np.uint32)
-            nv_outer_128 = np.zeros(128, dtype=np.float32)
+            exp_code_off = np.zeros(n_exp, dtype=np.uint32)
+            exp_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            exp_nv_scale_off = np.zeros(n_exp, dtype=np.uint32)
+            nv_outer_exp = np.zeros(n_exp, dtype=np.float32)
             spr_nv = self.n_cols // 16
             out_nv_np = np.array(nvfp4_slab[2], dtype=np.float32).reshape(-1) if self.has_nvfp4 else None
-            for e in range(128):
+            for e in range(n_exp):
                 f = int(mf[e])
                 loc = int(ml[e])
                 exp_code_off[e] = fid_code_base[f] + loc * self.m_rows * fid_wpr[f]
                 if f == 7:
                     exp_scale_off[e] = fid_scale_base[7]
                     exp_nv_scale_off[e] = loc * self.m_rows * spr_nv
-                    nv_outer_128[e] = out_nv_np[loc]
+                    nv_outer_exp[e] = out_nv_np[loc]
                 else:
                     exp_scale_off[e] = fid_scale_base[f] + loc * self.m_rows
             self.exp_fid = mx.array(mf.astype(np.uint32))
@@ -2858,17 +2987,27 @@ class UnifiedMoESide:
         self.scales = mx.array(np.concatenate(scales_parts))
         self.exp_code_off = mx.array(exp_code_off)
         self.exp_scale_off = mx.array(exp_scale_off)
-        self.fids = tuple(sorted(slab_by_fid.keys()))
+        self.fids = _moe_kernel_fids(slab_by_fid, self.n_cols)
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
-        self._stage_rtr = _can_stage_rtr(self.fids, ht_bytes + 1024)
+        scalar_fids = _moe_scalar_fids(self.fids)
+        self._periodic = bool(scalar_fids)
+        self._stage_rtr = not self._periodic and _can_stage_rtr(self.fids, ht_bytes + 1024)
         self._lut_args_mpp = _lut_inputs(fast_luts)
         self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
+        if scalar_fids:
+            # Metal embeds these offsets in each dispatch branch. An absent format may
+            # have no real table in the pack, but must occupy its full slot.
+            empty = mx.zeros((4096,), dtype=mx.float16)
+            tables = [fast_luts[_RTR_FORMAT[f]].reshape(4096) if f in slab_by_fid else empty for f in scalar_fids]
+            scalar_luts = mx.concatenate(tables) if len(tables) > 1 else tables[0]
+            mx.eval(scalar_luts)
+            self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = scalar_luts
         self._lut_args = self._lut_args_prefill_v2 if self._stage_rtr else self._lut_args_mpp
         if self.has_nvfp4:
             s_nv_flat = np.concatenate([np.array(nvfp4_slab[1], dtype=np.uint8).reshape(-1), np.zeros(64, dtype=np.uint8)])
             self.nv_scales = mx.array(s_nv_flat)
             self.exp_nv_scale_off = mx.array(exp_nv_scale_off)
-            self.nv_outer = mx.array(nv_outer_128)
+            self.nv_outer = mx.array(nv_outer_exp)
             self._nv_args = [
                 self.nv_scales, self.exp_nv_scale_off, self.nv_outer,
                 fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"],
@@ -2879,6 +3018,12 @@ class UnifiedMoESide:
             self._nv_args = []
             self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
+
+    def nv_mask(self, eids: mx.array) -> mx.array | None:
+        """One native-format flag per route; a pruned route may have ID 0xffffffff."""
+        if not self.has_nvfp4:
+            return None
+        return (self.exp_fid[mx.minimum(eids, self.n_experts - 1)] == FMT_ID["nvfp4"])[:, None]
 
     def __call__(
         self,
@@ -2895,7 +3040,9 @@ class UnifiedMoESide:
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
         if (
-            _has_mpp()
+            not self._periodic
+            and _has_mpp()
+            and self.n_experts == 128
             and not sorted_in
             and not sorted_out
             and (n_slots <= 8 or n_slots > 256)
@@ -2933,12 +3080,14 @@ class UnifiedMoESide:
             )[0]
         if n_slots <= 256 and not sorted_in and not sorted_out:
             # T=2..32 pre-planned lean half-warp mc=4 + low-reg c3/c4 + lpr=8 (avoids 32-token MPP tile padding!)
-            plan_cap = 64 if n_slots <= 64 else 256
             if plan is None:
-                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap)(
+                # Use one planner for periodic chunks of up to 256 routed rows.
+                plan_cap = 256 if self._periodic or n_slots > 64 else 64
+                n_tg_p = 128 if self.n_experts <= 128 else 256
+                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
                     inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
-                    grid=(128, 1, 1),
-                    threadgroup=(128, 1, 1),
+                    grid=(n_tg_p, 1, 1),
+                    threadgroup=(n_tg_p, 1, 1),
                     output_shapes=[(1 + 2 * plan_cap,)],
                     output_dtypes=[mx.uint32],
                 )[0]
@@ -2948,8 +3097,10 @@ class UnifiedMoESide:
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr, plan_cap=plan_cap)
-            mt = _u32(self.m_rows, x_div, ntg_g)
+            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            # External routers can supply a compact plan. Its second array starts
+            # after the count and the first equally sized array.
+            mt = _u32(self.m_rows, x_div, ntg_g, 1 + plan.size // 2)
             return kern(
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args, plan, mt, *nv_tail],
                 grid=(ntg_g * sg_g * 32, 1, 1),
@@ -2957,8 +3108,8 @@ class UnifiedMoESide:
                 output_shapes=[(n_slots, self.m_rows)],
                 output_dtypes=[mx.float32],
             )[0]
-        # Prefill (n_slots > 64, or explicit sorted_in/sorted_out): format-homogeneous 32-token work units!
-        offsets, order = sorted_cache if sorted_cache is not None else compute_moe_sorted_offsets(eids_flat)
+        # Prefill (n_slots > 256, or explicit sorted_in/sorted_out): format-homogeneous 32-token work units!
+        offsets, order = sorted_cache if sorted_cache is not None else compute_moe_sorted_offsets(eids_flat, self.n_experts)
         tile_t = 32
         units, ucnt, max_u = plan_moe_prefill_units(offsets, self.exp_fid, self.fids, n_slots, tile_t=tile_t)
         if _has_mpp():
@@ -3173,6 +3324,7 @@ def _make_sigmoid_top8_plan_kernel(
     """Single-TG (256 threads) fused Router Top-8 (+ optional Dynamic Top-K) + BOTH `gu_plan` and `dn_plan` for `2 <= T <= 32`!"""
     max_per_exp = 8 if plan_cap == 64 else 32
     n_pk = max_per_exp // 4
+    n_formats = max(len(gu_fids), len(dn_fids))
     L = [
         "const uint tid = thread_position_in_threadgroup.x;",
         "const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
@@ -3183,7 +3335,7 @@ def _make_sigmoid_top8_plan_kernel(
         L.append("const float ratio_thr = cfg[1];")
         L.append("const uint k_max = meta[1], k_min = meta[2], do_renorm = meta[3];")
     L += [
-        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[8][4], tg_fbase[8];",
+        f"threadgroup uint tg_eids[{plan_cap}], tg_wsum[{n_formats}][4], tg_fbase[{n_formats}];",
         "for (uint tok = simd; tok < T; tok += 8u) {",
         "    const device half* lp = logits + (ulong)tok * 128u;",
         "    float s[4], b[4];",
@@ -6128,39 +6280,25 @@ def _make_embed_lookup_kernel():
     if (j >= 2304u) return;
     const uint tok = (uint)ids[t];
     const uint pos = inv_order[tok];
-    // Find bucket (<= 8 buckets)
     const uint nb = meta[0];
     uint bi = 0u;
     while (bi + 1u < nb && pos >= b_hi[bi]) bi++;
-    const device uint* d = b_dims + bi * 6u; // [fid, k, wpr, c_off, s_off, l_off]
-    const uint fid = d[0], k = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5];
-    const uint r = pos - ((bi == 0u) ? 0u : b_hi[bi - 1u]);
-    const float sc = (float)scales[s_off + r];
-    const device uint* p = codes + c_off + (ulong)r * wpr;
-    float v = 0.0f;
-    if (fid == 10u) { // lm6: 4 cols = 3 bytes -> bit offset = j * 6
-        const uint bit = j * 6u, wi = bit >> 5, off = bit & 31u;
-        uint s = p[wi] >> off;
-        if (off + 6u > 32u) s |= p[wi + 1u] << (32u - off);
-        v = (float)levels[l_off + (s & 63u)];
-    } else if (fid == 11u) { // lm8
-        const uint wi = j >> 2, off = (j & 3u) * 8u;
-        v = (float)levels[l_off + ((p[wi] >> off) & 255u)];
-    } else { // RowTrellisCode (rtr1..rtr4: g=1, L=12)
-        const uint bit = (2303u - j) * k, wi = bit >> 5, off = bit & 31u;
-        uint s = p[wi] >> off;
-        if (off + 12u > 32u && wi + 1u < wpr) s |= p[wi + 1u] << (32u - off);
-        s &= 4095u;
-        // Lookup in lut_rtr_flat[fid_idx * 4096 + s] where fid_idx = fid - 3 (rtr1=0, rtr2=1, rtr3=2, rtr4=3)
-        v = (float)rtr_luts[(fid - 3u) * 4096u + s];
-    }
-    q_out[(ulong)t * 2304u + j] = v * sc;
+    const device uint* d = b_dims + bi * 6u;
+    const uint wpr = d[0], row = pos - (bi ? b_hi[bi - 1u] : 0u);
+    const device uint* p = codes + d[1] + (ulong)row * wpr;
+    const uint bit = bit_offsets[bi * 2304u + j], wi = bit >> 5, off = bit & 31u;
+    uint field = p[wi] >> off;
+    if (off && wi + 1u < wpr) field |= p[wi + 1u] << (32u - off);
+    uint index = field & d[3];
+    if (d[4]) index = ((index * HASH_MULT) >> d[4]) * d[5] + j % d[5];
+    q_out[(ulong)t * 2304u + j] = (float)levels[d[2] + index] * (float)scales[pos];
     if (j == 0u) b_idx_out[t] = bi;
     """
     return mx.fast.metal_kernel(
         name="ink_embed_lookup_gpu",
-        input_names=["ids", "inv_order", "b_hi", "b_dims", "codes", "scales", "levels", "rtr_luts", "meta"],
+        input_names=["ids", "inv_order", "b_hi", "b_dims", "codes", "scales", "levels", "bit_offsets", "meta"],
         output_names=["q_out", "b_idx_out"],
+        header=f"#define HASH_MULT {HASH_MULT_HEX}\n",
         source=src,
     )
 
@@ -6173,12 +6311,12 @@ def embed_lookup_gpu(
     codes: mx.array,
     scales: mx.array,
     levels: mx.array,
-    rtr_luts: mx.array,
+    bit_offsets: mx.array,
     nb: int,
 ) -> tuple[mx.array, mx.array]:
     T = int(ids.size)
     return _make_embed_lookup_kernel()(
-        inputs=[ids.reshape(-1).astype(mx.int32), inv_order, b_hi, b_dims, codes, scales, levels, rtr_luts, _u32(nb)],
+        inputs=[ids.reshape(-1).astype(mx.int32), inv_order, b_hi, b_dims, codes, scales, levels, bit_offsets, _u32(nb)],
         grid=(2304, T, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(T, 2304), (T,)],

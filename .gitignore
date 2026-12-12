@@ -16,3 +16,6 @@ runtime_mlx/ref/
 runtime_swift/.build/
 runtime_swift/.swiftpm/
 *.profraw
+*.egg-info/
+build/
+uv.lock

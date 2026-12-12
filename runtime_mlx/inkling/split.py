@@ -25,28 +25,17 @@ import mlx.core as mx
 import numpy as np
 
 from .fast_kernels import short_conv4_res_fused
+from .format_metadata import CUSTOM_RTR_FORMATS, FMT_PARAMS, ID_TO_FMT, NVFP4_FID, embedded_lut_format, rtr_wpr
 from .kernels import (
-    HASH_MULT_U32,
     nvfp4_luts_mx,
     nvfp4_matvec,
     rht_apply_in,
+    rht_apply_out,
+    rotate_trellis_output,
+    sum_expert_outputs,
     trellis_dense_matmul,
     trellis_matvec,
 )
-
-NVFP4_FID = 7
-ID_TO_FMT: tuple[tuple[int, str, int, int, int, int], ...] = (
-    (0, "ht1", 1, 4, 512, HASH_MULT_U32),
-    (1, "ht2", 2, 4, 512, HASH_MULT_U32),
-    (2, "ht3", 3, 2, 1024, HASH_MULT_U32),
-    (3, "rtr1", 1, 1, 4096, 0),
-    (4, "rtr2", 2, 1, 4096, 0),
-    (5, "rtr3", 3, 1, 4096, 0),
-    (6, "rtr4", 4, 1, 4096, 0),
-)
-FMT_BY_ID: dict[int, tuple[str, int, int, int, int]] = {
-    fid: (name, k, g, K, hmult) for fid, name, k, g, K, hmult in ID_TO_FMT
-}
 
 TOK_MSG_USER = 200000
 TOK_MSG_MODEL = 200001
@@ -92,17 +81,30 @@ def load_packed_arrays(packed_dir: Path, stem: str) -> dict[str, np.ndarray]:
     st_path = packed_dir / f"{stem}.safetensors"
     if st_path.exists():
         return {k: np.array(v) for k, v in mx.load(str(st_path)).items()}
-    npz = np.load(packed_dir / f"{stem}.npz")
-    return {k: npz[k] for k in npz.files}
+    with np.load(packed_dir / f"{stem}.npz") as npz:
+        return {k: npz[k] for k in npz.files}
 
 
-def load_luts(packed_dir: Path) -> dict[str, mx.array]:
-    """Load quantization lookup tables from `luts.safetensors` or `luts.npz`."""
-    st_path = packed_dir / "luts.safetensors"
+def load_luts(packed_dir: Path, stem: str = "luts") -> dict[str, mx.array]:
+    """Load quantization lookup tables, preferring safetensors over NPZ."""
+    st_path = packed_dir / f"{stem}.safetensors"
     if st_path.exists():
         return dict(mx.load(str(st_path)))
-    npz = np.load(packed_dir / "luts.npz")
-    return {k: mx.array(npz[k]) for k in npz.files}
+    with np.load(packed_dir / f"{stem}.npz") as npz:
+        return {k: mx.array(npz[k]) for k in npz.files}
+
+
+def load_layer_luts(packed_dir: Path, layer_idx: int, arrays: dict) -> dict[str, mx.array]:
+    """Tables local to a layer. Embedded tables take precedence over its sidecar."""
+    stem = f"layer_{layer_idx:02d}_luts"
+    tables = {}
+    if any((packed_dir / f"{stem}.{ext}").is_file() for ext in ("safetensors", "npz")):
+        tables = load_luts(packed_dir, stem)
+    for key in arrays:
+        fmt = embedded_lut_format(key)
+        if fmt is not None:
+            tables[fmt] = mx.array(arrays[key])
+    return tables
 
 
 @dataclass
@@ -363,12 +365,14 @@ class SplitPackedMoE:
 
         self.gu_signs_in = mx.array(arrays["gu_signs_in"]).astype(mx.float32)
         self.dn_signs_in = mx.array(arrays["dn_signs_in"]).astype(mx.float32)
+        self.gu_signs_out = mx.array(arrays["gu_signs_out"], mx.float32) if "gu_signs_out" in arrays else None
+        self.dn_signs_out = mx.array(arrays["dn_signs_out"], mx.float32) if "dn_signs_out" in arrays else None
 
         self.luts: dict[int, mx.array] = {}
         self.gu_slabs: dict[int, SideArrays] = {}
         self.dn_slabs: dict[int, SideArrays] = {}
 
-        for fid, name, _k, _g, _K, _hm in ID_TO_FMT:
+        for fid, name in ID_TO_FMT.items():
             if name in luts:
                 self.luts[fid] = luts[name]
             if f"gu_{name}_codes" in arrays and f"gu_{name}_scales" in arrays:
@@ -387,8 +391,7 @@ class SplitPackedMoE:
         for prefix, target in (("gu", self.gu_slabs), ("dn", self.dn_slabs)):
             ck = f"{prefix}_nvfp4_codes"
             if ck in arrays:
-                raw_c = arrays[ck]
-                c_u32 = raw_c if raw_c.dtype == np.uint32 else np.ascontiguousarray(raw_c, dtype=np.uint8).view("<u4")
+                c_u32 = np.ascontiguousarray(arrays[ck]).view("<u4")
                 target[NVFP4_FID] = SideArrays(
                     fid=NVFP4_FID,
                     codes=mx.array(c_u32),
@@ -419,28 +422,41 @@ class SplitPackedMoE:
             outer=s.outer[loc : loc + 1] if s.outer is not None else None,
         )
 
-    def _run_side_single(self, side: SideArrays, x_raw: mx.array, x_rot: mx.array, m: int, n: int) -> mx.array:
-        n_tok = int(x_raw.shape[0])
+    def _project_side(self, side: SideArrays, x_raw: mx.array, x_rot: mx.array, m: int, n: int,
+                      ids: mx.array | None = None, x_div: int = 1) -> mx.array:
         if side.fid == NVFP4_FID:
-            eids = mx.zeros((n_tok,), dtype=mx.uint32)
+            if ids is None:
+                ids = mx.zeros((x_raw.shape[0],), dtype=mx.uint32)
             return nvfp4_matvec(
-                x_raw, side.codes, side.scales, side.outer, eids, m, n, x_div=1,
+                x_raw, side.codes, side.scales, side.outer, ids, m, n, x_div=x_div,
                 e2m1_lut=self.e2m1_lut, e4m3_lut=self.e4m3_lut,
             )
-        _name, k, g, K, hmult = FMT_BY_ID[side.fid]
-        return trellis_dense_matmul(x_rot, side.codes, side.scales, self.luts[side.fid], m, n, k, g, K, hmult)
+        fmt = ID_TO_FMT[side.fid]
+        k, g, entries, mult = FMT_PARAMS[fmt]
+        if fmt in CUSTOM_RTR_FORMATS:
+            # Cold records are flat byte ranges. Check the per-row stride before Metal reads them.
+            if side.codes.nbytes != side.scales.size * rtr_wpr(n, fmt) * 4:
+                raise ValueError(f"Invalid {fmt} packed row length for {n} columns")
+            k = fmt
+        params = (m, n, k, g, entries, mult)
+        lut = self.luts[side.fid]
+        if ids is None:
+            return trellis_dense_matmul(x_rot, side.codes, side.scales, lut, *params)
+        return trellis_matvec(x_rot, side.codes, side.scales, lut, ids, *params, x_div=x_div)
 
     def _run_expert(self, gu: SideArrays, dn: SideArrays, x_raw: mx.array, x_rot: mx.array, weights: list[float]) -> mx.array:
         H = self.cfg.hidden_size
         I = self.cfg.intermediate_size
-        y_gu = self._run_side_single(gu, x_raw, x_rot, 2 * I, H)
+        y_gu = self._project_side(gu, x_raw, x_rot, 2 * I, H)
+        if self.gu_signs_out is not None and gu.fid != NVFP4_FID:
+            y_gu = rht_apply_out(y_gu, self.gu_signs_out)
         g_part = y_gu[:, :I]
         u_part = y_gu[:, I:]
         g_cap = float(self.cfg.mlp_gate_softcap)
         u_cap = float(self.cfg.mlp_up_softcap)
         act = (mx.tanh(g_part / g_cap) * g_cap) * mx.sigmoid(g_part) * (mx.tanh(u_part / u_cap) * u_cap)
         act_rot = rht_apply_in(act, self.dn_signs_in)
-        y_dn = self._run_side_single(dn, act, act_rot, H, I)
+        y_dn = self._project_side(dn, act, act_rot, H, I)
         if len(weights) == 1:
             return y_dn * float(weights[0])
         return y_dn * mx.array(np.asarray(weights, dtype=np.float32)[:, None])
@@ -470,25 +486,22 @@ class SplitPackedMoE:
                 if not any_hit:
                     continue
                 eids_u32 = mx.array(np.asarray(ids, dtype=np.uint32))
-                if fid == NVFP4_FID:
-                    y = nvfp4_matvec(x_r, slab.codes, slab.scales, slab.outer, eids_u32, m, n, x_div=x_div, e2m1_lut=self.e2m1_lut, e4m3_lut=self.e4m3_lut)
-                else:
-                    _nm, k, g, K, hmult = FMT_BY_ID[fid]
-                    y = trellis_matvec(x_rt, slab.codes, slab.scales, self.luts[fid], eids_u32, m, n, k, g, K, hmult, x_div=x_div)
+                y = self._project_side(slab, x_r, x_rt, m, n, eids_u32, x_div)
                 total = y if total is None else (total + y)
             for eid, s in cold_sides:
                 ids = [0 if e == eid else 0xFFFFFFFF for e in eids]
                 eids_u32 = mx.array(np.asarray(ids, dtype=np.uint32))
-                if s.fid == NVFP4_FID:
-                    y = nvfp4_matvec(x_r, s.codes, s.scales, s.outer, eids_u32, m, n, x_div=x_div, e2m1_lut=self.e2m1_lut, e4m3_lut=self.e4m3_lut)
-                else:
-                    _nm, k, g, K, hmult = FMT_BY_ID[s.fid]
-                    y = trellis_matvec(x_rt, s.codes, s.scales, self.luts[s.fid], eids_u32, m, n, k, g, K, hmult, x_div=x_div)
+                y = self._project_side(s, x_r, x_rt, m, n, eids_u32, x_div)
                 total = y if total is None else (total + y)
             assert total is not None
             return total
 
         y_gu = _side_batch(self.gu_slabs, "gu", [(e, ent.gu) for e, ent in cached_cold], flat, x_rot, 2 * I, H, m_kc)
+        if self.gu_signs_out is not None:
+            native = [int(self.experts[e]["gu"]["fid"]) == NVFP4_FID for e in eids]
+            if not all(native):
+                mask = mx.array(native)[:, None] if any(native) else None
+                y_gu = rotate_trellis_output(y_gu, self.gu_signs_out, mask)
         g_part = y_gu[:, :I]
         u_part = y_gu[:, I:]
         g_cap = float(self.cfg.mlp_gate_softcap)
@@ -497,6 +510,11 @@ class SplitPackedMoE:
         act_rot = rht_apply_in(act, self.dn_signs_in)
         y_dn = _side_batch(self.dn_slabs, "dn", [(e, ent.dn) for e, ent in cached_cold], act, act_rot, H, I, 1)
         w_mx = mx.array(np.asarray(weights, dtype=np.float32)[:, None])
+        if self.dn_signs_out is not None:
+            native = [int(self.experts[e]["dn"]["fid"]) == NVFP4_FID for e in eids]
+            if not all(native):
+                mask = mx.array(native).reshape(1, m_kc, 1) if any(native) else None
+                return sum_expert_outputs(y_dn[None], w_mx.reshape(1, m_kc), self.dn_signs_out, mask)
         return mx.sum(y_dn * w_mx, axis=0, keepdims=True)
 
     def _forward_flat(self, flat: mx.array, x_rot_pre: mx.array | None = None) -> mx.array:
@@ -538,6 +556,13 @@ class SplitPackedMoE:
                         uncached.append((e, w))
             uncached.sort(key=lambda ew: int(self.experts[ew[0]].get("off", 0)))
 
+            if self.dn_signs_out is not None:
+                # Combine resident and newly read trellis rows before the one down rotation.
+                for e, _ in uncached:
+                    entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=True, pinned=needed)
+                    cached_cold.append((e, entry))
+                return self._run_kept_batch_decode(eids, w_host, cached_cold, flat, x_rot)
+
             acc: mx.array | None = None
             if kc_eids:
                 acc = self._run_kept_batch_decode(kc_eids, kc_w, cached_cold, flat, x_rot)
@@ -560,9 +585,8 @@ class SplitPackedMoE:
                 groups[e] = ([t], [w])
 
         kept_eids: list[int] = []
-        cached_eids: list[tuple[int, ColdEntry]] = []
+        cached_entries: dict[int, ColdEntry] = {}
         uncached_eids: list[int] = []
-        pinned_cached: set[int] = set()
 
         for e, (toks, _ws) in groups.items():
             m = len(toks)
@@ -574,51 +598,42 @@ class SplitPackedMoE:
                 hit = self.store.lookup_cached(self.layer_idx, e)
                 if hit is not None:
                     self.store.stats["cached"] = int(self.store.stats["cached"]) + m
-                    cached_eids.append((e, hit))
-                    pinned_cached.add(e)
+                    cached_entries[e] = hit
                 else:
                     self.store.stats["cached"] = int(self.store.stats["cached"]) + (m - 1)
                     uncached_eids.append(e)
 
         uncached_eids.sort(key=lambda e: int(self.experts[e].get("off", 0)))
-        acc_out = mx.zeros((N, H), dtype=mx.float32)
-        dispatched = 0
-
-        for e in kept_eids:
-            toks, ws = groups[e]
-            idx = mx.array(np.asarray(toks, dtype=np.int32))
-            info = self.experts[e]
-            contrib = self._run_expert(
-                self._kept_side(self.gu_slabs, info["gu"]),
-                self._kept_side(self.dn_slabs, info["dn"]),
-                flat[idx], x_rot[idx], ws,
-            )
-            acc_out = acc_out.at[idx].add(contrib)
-            dispatched += 1
-            if dispatched % 8 == 0:
-                mx.eval(acc_out)
-
-        for e, entry in cached_eids:
-            toks, ws = groups[e]
-            idx = mx.array(np.asarray(toks, dtype=np.int32))
-            contrib = self._run_expert(entry.gu, entry.dn, flat[idx], x_rot[idx], ws)
-            acc_out = acc_out.at[idx].add(contrib)
-            dispatched += 1
-            if dispatched % 8 == 0:
-                mx.eval(acc_out)
-
+        pinned_cached = set(cached_entries)
         is_loop = self.cfg.loop_start <= self.layer_idx < self.cfg.loop_end
-        for e in uncached_eids:
+        sums: dict[bool, mx.array] = {}  # keyed by whether the sum needs the down rotation
+        ordered = [*kept_eids, *cached_entries, *uncached_eids]
+        for dispatched, e in enumerate(ordered, 1):
             toks, ws = groups[e]
-            admit = (is_loop and len(toks) >= 3) or (toks[-1] == N - 1)
-            entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=admit, pinned=pinned_cached)
+            info = self.experts[e]
+            if info["kept"]:
+                gu = self._kept_side(self.gu_slabs, info["gu"])
+                dn = self._kept_side(self.dn_slabs, info["dn"])
+            else:
+                entry = cached_entries.get(e)
+                if entry is None:
+                    admit = (is_loop and len(toks) >= 3) or (toks[-1] == N - 1)
+                    entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=admit, pinned=pinned_cached)
+                gu, dn = entry.gu, entry.dn
             idx = mx.array(np.asarray(toks, dtype=np.int32))
-            contrib = self._run_expert(entry.gu, entry.dn, flat[idx], x_rot[idx], ws)
-            acc_out = acc_out.at[idx].add(contrib)
-            dispatched += 1
+            contrib = self._run_expert(gu, dn, flat[idx], x_rot[idx], ws)
+            rotate = self.dn_signs_out is not None and dn.fid != NVFP4_FID
+            if rotate not in sums:
+                sums[rotate] = mx.zeros((N, H), dtype=mx.float32)
+            sums[rotate] = sums[rotate].at[idx].add(contrib)
             if dispatched % 8 == 0:
-                mx.eval(acc_out)
+                mx.eval(*sums.values())
 
+        if True in sums:
+            trellis = rht_apply_out(sums[True], self.dn_signs_out)
+            acc_out = trellis + sums[False] if False in sums else trellis
+        else:
+            acc_out = sums[False]
         mx.eval(acc_out)
         return acc_out
 

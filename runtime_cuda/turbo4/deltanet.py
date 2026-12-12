@@ -596,6 +596,8 @@ def sm90_deltanet_fused_tree_rht128(
     assert conv_st_bf16.shape == (12288, 3), f"Expected per-hv conv_st shape (12288, 3), got {tuple(conv_st_bf16.shape)}"
     M = qkvzba_bf16.shape[0]
     B, T = path_nodes.shape
+    if update_inplace and B != 1:
+        raise ValueError("In-place DeltaNet updates require a single path through the recurrent state")
     out = core_out_fp16 if core_out_fp16 is not None else torch.empty((M, 4096), dtype=torch.float16, device=qkvzba_bf16.device)
     mod = _get_turbo_module(qkvzba_bf16.device)
     fn = mod.get_function("sm90_deltanet_fused_tree_rht128_t256")

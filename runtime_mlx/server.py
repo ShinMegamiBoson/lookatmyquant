@@ -1,7 +1,10 @@
-"""OpenAI-compatible HTTP server for packed Inkling-2-Mini models (`lamq serve`).
+"""OpenAI-compatible HTTP server for packed Inkling-2-Mini and Qwen4 models (`lamq serve`).
 
     lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB \\
         --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter
+
+    lamq serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \\
+        --router-mode stock
 
 Endpoints: `POST /v1/chat/completions` (streaming and not), `GET /v1/models`, `GET /health`.
 
@@ -47,6 +50,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from runtime_cuda.cli import add_drafter_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs, validate_draft_args
+from runtime_cuda.qwen4.codec import PLETableResolutionError
+
 MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
@@ -80,7 +86,31 @@ def _number(req, name, default, *, low, high=math.inf, integer=False):
     return val
 
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _qwen4_effort(effort: Any) -> str:
+    """Normalize an OpenAI/CLI reasoning_effort value to Qwen4's chat template choices (off, low, high, xhigh)."""
+    if isinstance(effort, str):
+        e = effort.strip().lower()
+        if e in ("none", "off"):
+            return "off"
+        if e in ("minimal", "low"):
+            return "low"
+        if e in ("medium", "high"):
+            return "high"
+        if e in ("xhigh", "max"):
+            return "xhigh"
+        raise RequestError(400, "unknown reasoning_effort")
+    if isinstance(effort, (int, float)):
+        if effort <= 0:
+            return "off"
+        if effort < 0.5:
+            return "low"
+        if effort < 0.85:
+            return "high"
+        return "xhigh"
+    return "high"
 SPECIAL = {
     "user": "<|message_user|>",
     "model": "<|message_model|>",
@@ -134,7 +164,33 @@ def request_tools(req: dict) -> tuple[list, set[str]]:
     return tools or [], tool_names
 
 
-def normalize_messages(msgs: Any) -> list[dict]:
+def _image_source(part):
+    source = part.get("source")
+    if isinstance(source, dict) and source.get("type") == "base64":
+        mime, data = source.get("media_type"), source.get("data")
+        if not isinstance(mime, str) or not mime.startswith("image/") or not isinstance(data, str):
+            raise RequestError(400, "A base64 image requires an image media_type and data")
+        return f"data:{mime};base64,{data}"
+    url = source.get("url") if isinstance(source, dict) else part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url:
+        raise RequestError(400, "An image part requires an image URL, path or base64 source")
+    return url
+
+
+def _prepare_vision(projector, ids, images, context, req):
+    from .vision_common import VisionContextError
+    try:
+        return projector.prepare(ids, images, max_length=context - 1,
+                                 public_only=req.get("_remote_image_client", False))
+    except VisionContextError as exc:
+        raise RequestError(400, str(exc), "exceed_context_size_error") from exc
+    except (ValueError, OSError) as exc:
+        raise RequestError(400, f"Could not prepare image input: {exc}") from exc
+
+
+def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
     """Convert OpenAI chat messages into the shape Inkling's chat template expects.
 
     The template wants tool-call arguments as objects (OpenAI sends JSON strings), plain-string
@@ -161,7 +217,12 @@ def normalize_messages(msgs: Any) -> list[dict]:
                         raise RequestError(400, "text content parts require a string")
                     parts.append(part)
                 elif isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
-                    parts.append("[image omitted: this server is text-only]")
+                    if images is None:
+                        parts.append("[image omitted: this server is text-only]")
+                    else:
+                        from .vision_common import IMAGE_PLACEHOLDER
+                        images.append(_image_source(p))
+                        parts.append(IMAGE_PLACEHOLDER)
             content = "".join(parts)
         elif content is None:
             content = ""
@@ -268,20 +329,20 @@ def apply_repetition_guard(
     return [*messages, {"role": "user", "content": note}], info
 
 
-def _anthropic_text_blocks(content: Any) -> str:
+def _anthropic_content(content: Any):
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
         return "" if content is None else str(content)
-    parts: list[str] = []
+    parts = []
     for blk in content:
         if isinstance(blk, str):
             parts.append(blk)
         elif isinstance(blk, dict) and blk.get("type") == "text":
             parts.append(str(blk.get("text", "")))
         elif isinstance(blk, dict) and blk.get("type") == "image":
-            parts.append("[image omitted: this server is text-only]")
-    return "".join(parts)
+            parts.append(blk)
+    return parts if any(isinstance(p, dict) for p in parts) else "".join(parts)
 
 
 def anthropic_to_openai(req: dict) -> dict:
@@ -292,22 +353,25 @@ def anthropic_to_openai(req: dict) -> dict:
     if not isinstance(raw_msgs, list) or not raw_msgs:
         raise RequestError(400, "messages must be a non-empty list")
     out_msgs: list[dict[str, Any]] = []
-    extra_system: list[str] = []
-    if req.get("system") is not None:
-        sys_text = _anthropic_text_blocks(req["system"])
-        if sys_text:
-            out_msgs.append({"role": "system", "content": sys_text})
+    system_parts = []
+
+    def add_system(content):
+        # Keep image blocks intact for normalize_messages, which knows whether vision is enabled.
+        parts = _anthropic_content(content)
+        if parts:
+            if system_parts:
+                system_parts.append("\n\n")
+            system_parts.extend(parts if isinstance(parts, list) else [parts])
+
+    add_system(req.get("system"))
     for m in raw_msgs:
         if not isinstance(m, dict):
             raise RequestError(400, "each message must be an object")
         role = m.get("role")
         content = m.get("content")
         if role == "system":
-            # Some Anthropic clients send system-role entries inside `messages`; chat templates accept system text
-            # only at the start, so fold them into the leading system prompt.
-            text = _anthropic_text_blocks(content)
-            if text:
-                extra_system.append(text)
+            # Some clients put system instructions between turns. Templates expect them first.
+            add_system(content)
             continue
         if role not in ("user", "assistant"):
             raise RequestError(400, f"unsupported Anthropic role: {role!r}")
@@ -324,6 +388,8 @@ def anthropic_to_openai(req: dict) -> dict:
                 btype = blk.get("type")
                 if btype == "text":
                     texts.append(str(blk.get("text", "")))
+                elif btype == "image":
+                    texts.append(blk)
                 elif btype == "thinking":
                     thinks.append(str(blk.get("thinking", "")))
                 elif btype == "tool_use":
@@ -338,7 +404,7 @@ def anthropic_to_openai(req: dict) -> dict:
                         "type": "function",
                         "function": {"name": name, "arguments": json.dumps(inp, ensure_ascii=False)},
                     })
-            am: dict[str, Any] = {"role": "assistant", "content": "".join(texts)}
+            am: dict[str, Any] = {"role": "assistant", "content": _anthropic_content(texts)}
             if thinks:
                 am["reasoning_content"] = "\n\n".join(t for t in thinks if t)
             if calls:
@@ -346,32 +412,29 @@ def anthropic_to_openai(req: dict) -> dict:
             out_msgs.append(am)
         else:
             # User turn: Anthropic sends `tool_result` blocks inside user messages; split into tool + user turns.
-            user_parts: list[str] = []
+            user_parts = []
             for blk in content:
                 if not isinstance(blk, dict):
                     raise RequestError(400, "content blocks must be objects")
                 btype = blk.get("type")
                 if btype == "tool_result":
                     if user_parts:
-                        out_msgs.append({"role": "user", "content": "".join(user_parts)})
+                        out_msgs.append({"role": "user", "content": _anthropic_content(user_parts)})
                         user_parts = []
                     out_msgs.append({
                         "role": "tool",
                         "tool_call_id": str(blk.get("tool_use_id") or ""),
-                        "content": _anthropic_text_blocks(blk.get("content", "")),
+                        "content": _anthropic_content(blk.get("content", "")),
                     })
                 elif btype == "text":
                     user_parts.append(str(blk.get("text", "")))
                 elif btype == "image":
-                    user_parts.append("[image omitted: this server is text-only]")
+                    user_parts.append(blk)
             if user_parts or not out_msgs or out_msgs[-1]["role"] != "tool":
-                out_msgs.append({"role": "user", "content": "".join(user_parts)})
+                out_msgs.append({"role": "user", "content": _anthropic_content(user_parts)})
 
-    if extra_system:
-        if out_msgs and out_msgs[0]["role"] == "system":
-            out_msgs[0]["content"] = "\n\n".join([out_msgs[0]["content"], *extra_system])
-        else:
-            out_msgs.insert(0, {"role": "system", "content": "\n\n".join(extra_system)})
+    if system_parts:
+        out_msgs.insert(0, {"role": "system", "content": _anthropic_content(system_parts)})
     oai: dict[str, Any] = {"messages": out_msgs, "_endpoint": "messages"}
     if "max_tokens" in req:
         oai["max_tokens"] = req["max_tokens"]
@@ -381,6 +444,8 @@ def anthropic_to_openai(req: dict) -> dict:
         oai["top_p"] = req["top_p"]
     if "top_k" in req:
         oai["top_k"] = req["top_k"]
+    if "seed" in req:
+        oai["seed"] = req["seed"]
     if "stream" in req:
         oai["stream"] = req["stream"]
     if "cache_prompt" in req:
@@ -598,7 +663,10 @@ class OutputParser:
         self.finish = "stop"
 
     def _dec(self, toks: list[int]) -> str:
-        return self.tok.decode(toks, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        try:
+            return self.tok.decode(toks, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        except TypeError:
+            return self.tok.decode(toks, skip_special_tokens=False)
 
     def _enter(self, state: str) -> None:
         self.state, self.new_segment = state, True
@@ -712,6 +780,232 @@ class OutputParser:
         return out
 
 
+_QWEN4_FUNC_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_QWEN4_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+
+
+class Qwen4OutputParser:
+    """Streaming parser for Qwen4 `<think>...</think>` reasoning and `<tool_call>` blocks."""
+
+    def __init__(
+        self,
+        tokenizer,
+        eos_ids: set[int],
+        tool_names: set[str],
+        *,
+        starts_in_think: bool = True,
+    ):
+        self.tok = tokenizer
+        self.eos_ids = set(eos_ids)
+        self.tool_names = set(tool_names)
+        self.state = "thinking" if starts_in_think else "text"
+        self.pending: list[int] = []
+        self.buf = ""
+        self.tool_buf = ""
+        self.done = False
+        self.finish = "stop"
+        self.think_start_id = self._special_id("<think>")
+        self.think_end_id = self._special_id("</think>")
+        self.tool_start_id = self._special_id("<tool_call>")
+        self.tool_end_id = self._special_id("</tool_call>")
+
+    def _special_id(self, tok_str: str) -> int | None:
+        fn = getattr(self.tok, "convert_tokens_to_ids", None)
+        if fn is None:
+            return None
+        tid = fn(tok_str)
+        if isinstance(tid, int) and tid >= 0:
+            unk = getattr(self.tok, "unk_token_id", None)
+            if unk is None or tid != unk:
+                return tid
+        return None
+
+    def _dec(self, toks: list[int]) -> str:
+        try:
+            return self.tok.decode(toks, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        except TypeError:
+            return self.tok.decode(toks, skip_special_tokens=False)
+
+    def _flush_pending_to_buf(self) -> None:
+        if self.pending:
+            s = self._dec(self.pending).replace("\ufffd", "")
+            self.pending = []
+            if s:
+                if self.state == "tool":
+                    self.tool_buf += s
+                else:
+                    self.buf += s
+
+    def _parse_tool_body(self, body: str, out: list) -> None:
+        if not self.tool_names:
+            return
+        body_s = body.strip()
+        if not body_s:
+            return
+        m = _QWEN4_FUNC_RE.search(body_s)
+        if m is not None:
+            name = m.group(1).strip()
+            if name not in self.tool_names:
+                return
+            args: dict[str, Any] = {}
+            for pm in _QWEN4_PARAM_RE.finditer(m.group(2)):
+                k = pm.group(1).strip()
+                raw_v = pm.group(2)
+                try:
+                    v = json.loads(raw_v, parse_constant=_reject_json_constant)
+                except (ValueError, RecursionError):
+                    v = raw_v
+                args[k] = v
+            try:
+                arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+                arguments.encode("utf-8")
+            except (ValueError, RecursionError):
+                return
+            out.append(("tool", {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                                 "function": {"name": name, "arguments": arguments}}))
+            self.finish = "tool_calls"
+            return
+        try:
+            obj = json.loads(body_s, parse_constant=_reject_json_constant)
+            if not isinstance(obj, dict):
+                return
+            name = obj.get("name")
+            args = obj.get("arguments", obj.get("args", {}))
+            if isinstance(args, str):
+                args = json.loads(args, parse_constant=_reject_json_constant)
+            if not isinstance(name, str) or name not in self.tool_names or not isinstance(args, dict):
+                return
+            arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+            arguments.encode("utf-8")
+        except (ValueError, RecursionError):
+            return
+        out.append(("tool", {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                             "function": {"name": name, "arguments": arguments}}))
+        self.finish = "tool_calls"
+
+    def _drain(self, out: list, *, final: bool = False) -> None:
+        while self.buf or (self.state == "tool" and final):
+            if self.state == "thinking":
+                idx = self.buf.find("</think>")
+                if idx != -1:
+                    if idx > 0:
+                        out.append(("reasoning", self.buf[:idx]))
+                    self.buf = self.buf[idx + 8 :]
+                    self.state = "text"
+                    continue
+                if not final:
+                    hold = 0
+                    for k in range(min(7, len(self.buf)), 0, -1):
+                        if "</think>".startswith(self.buf[-k:]):
+                            hold = k
+                            break
+                    emit_s = self.buf[: len(self.buf) - hold]
+                    if emit_s:
+                        out.append(("reasoning", emit_s))
+                    self.buf = self.buf[len(self.buf) - hold :]
+                    return
+                if self.buf:
+                    out.append(("reasoning", self.buf))
+                    self.buf = ""
+                return
+            if self.state == "text":
+                t_idx = self.buf.find("<think>")
+                tc_idx = self.buf.find("<tool_call>")
+                candidates = [(i, tag) for i, tag in ((t_idx, "<think>"), (tc_idx, "<tool_call>")) if i != -1]
+                if candidates:
+                    idx, tag = min(candidates, key=lambda x: x[0])
+                    if idx > 0:
+                        out.append(("content", self.buf[:idx]))
+                    self.buf = self.buf[idx + len(tag) :]
+                    if tag == "<think>":
+                        self.state = "thinking"
+                    else:
+                        self.state = "tool"
+                        self.tool_buf = ""
+                    continue
+                if not final:
+                    hold = 0
+                    for tag in ("<think>", "<tool_call>"):
+                        for k in range(min(len(tag) - 1, len(self.buf)), 0, -1):
+                            if tag.startswith(self.buf[-k:]):
+                                hold = max(hold, k)
+                                break
+                    emit_s = self.buf[: len(self.buf) - hold]
+                    if emit_s:
+                        out.append(("content", emit_s))
+                    self.buf = self.buf[len(self.buf) - hold :]
+                    return
+                if self.buf:
+                    out.append(("content", self.buf))
+                    self.buf = ""
+                return
+            if self.state == "tool":
+                if self.buf:
+                    self.tool_buf += self.buf
+                    self.buf = ""
+                end_idx = self.tool_buf.find("</tool_call>")
+                if end_idx != -1:
+                    self._parse_tool_body(self.tool_buf[:end_idx], out)
+                    self.buf = self.tool_buf[end_idx + 12 :]
+                    self.tool_buf = ""
+                    self.state = "text"
+                    continue
+                if final:
+                    self._parse_tool_body(self.tool_buf, out)
+                    self.tool_buf = ""
+                    self.state = "text"
+                return
+
+    def feed(self, t: int) -> list:
+        out: list = []
+        if self.done:
+            return out
+        if t in self.eos_ids:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.done = True
+            return out
+        if self.think_end_id is not None and t == self.think_end_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "text"
+            return out
+        if self.think_start_id is not None and t == self.think_start_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "thinking"
+            return out
+        if self.tool_start_id is not None and t == self.tool_start_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "tool"
+            self.tool_buf = ""
+            return out
+        if self.tool_end_id is not None and t == self.tool_end_id:
+            self._flush_pending_to_buf()
+            if self.state == "tool":
+                self._parse_tool_body(self.tool_buf, out)
+                self.tool_buf = ""
+                self.state = "text"
+            return out
+        self.pending.append(t)
+        s = self._dec(self.pending)
+        if s and not s.endswith("\ufffd"):
+            self.pending = []
+            if self.state == "tool":
+                self.tool_buf += s
+            else:
+                self.buf += s
+            self._drain(out, final=False)
+        return out
+
+    def close(self) -> list:
+        out: list = []
+        self._flush_pending_to_buf()
+        self._drain(out, final=True)
+        return out
+
+
 # --------------------------------------------------------------------------- engine
 
 
@@ -744,6 +1038,12 @@ class Engine:
             except Exception:
                 pass
             self._sched_future = None
+        m = getattr(self, "m", None)
+        if m is not None and hasattr(m, "close"):
+            try:
+                m.close()
+            except Exception:
+                pass
         ex = getattr(self, "_executor", None)
         if ex is not None:
             ex.shutdown(wait=True, cancel_futures=True)
@@ -753,14 +1053,64 @@ class Engine:
 
         from .inkling import ContinuousBatchScheduler, PromptCache
         from .inkling.generate import _unwrap_model
-        from .runtime import Runtime, detect_format, resolve_path
+        from .runtime import Runtime, _eos_ids, detect_format, resolve_path
 
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
-        if fmt != "inkling2-packed":
-            raise SystemExit(f"lamq serve currently supports packed Inkling-2-Mini models (inkling2-packed); {args.model} is {fmt}")
+        if fmt not in ("inkling2-packed", "qwen4-packed-1"):
+            raise SystemExit(
+                f"lamq serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
+            )
+        self.fmt = fmt
+        if fmt != "qwen4-packed-1" and getattr(args, "seed", None) is not None:
+            raise ValueError("--seed on MLX requires a packed Qwen4 model")
+        if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
+            raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
+        if fmt != "qwen4-packed-1" and args.prefill_chunk < -1:
+            raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
         t = time.perf_counter()
+        if fmt == "qwen4-packed-1":
+            from .qwen4 import Qwen4PromptCache
+
+            self.rt = Runtime.load(
+                path,
+                drafter=args.drafter,
+                verify=not args.no_verify,
+                global_kv=getattr(args, "global_kv", None),
+                **qwen4_load_kwargs(args),
+            )
+            self.tok = self.rt.tokenizer
+            inner = getattr(self.tok, "_tokenizer", None)
+            self.hf = inner if (inner is not None and hasattr(inner, "convert_tokens_to_ids")) else self.tok
+            self.m = self.rt.model
+            self.drafter = self.rt.drafter
+            self.ids = {}
+            eos = set(_eos_ids(self.tok))
+            for fname in ("config.json", "generation_config.json"):
+                fpath = path / fname
+                if fpath.exists():
+                    cfg_json = json.loads(fpath.read_text())
+                    cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+                    if isinstance(cfg_eos, int):
+                        eos.add(cfg_eos)
+                    elif isinstance(cfg_eos, list):
+                        eos.update(int(x) for x in cfg_eos)
+            for special_eos in ("<|im_end|>", "<|endoftext|>"):
+                fn = getattr(self.hf, "convert_tokens_to_ids", None)
+                if fn is not None:
+                    tid = fn(special_eos)
+                    unk = getattr(self.hf, "unk_token_id", None)
+                    if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
+                        eos.add(tid)
+            self.eos_ids = eos
+            self.scheduler = None
+            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache) if args.prompt_cache else None
+            self.max_concurrent = 1
+            mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
+            log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}, single-stream) in "
+                f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
+            return
         self.rt = Runtime.load(
             path,
             drafter=args.drafter,
@@ -778,6 +1128,7 @@ class Engine:
             if not isinstance(i, int) or i < 0:
                 raise SystemExit(f"tokenizer has no {s}; is this an Inkling-2 model?")
             self.ids[k] = i
+        self.eos_ids = {self.ids["eos"]}
         cache_dir = getattr(args, "prompt_cache_dir", None)
         req_max_batch = max(1, int(getattr(args, "max_batch", 32)))
         kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
@@ -828,8 +1179,10 @@ class Engine:
             return False
         return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
 
-    def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False):
-        messages = normalize_messages(req.get("messages"))
+    def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False, images=None):
+        if images is None and getattr(self, "fmt", None) == "qwen4-packed-1":
+            images = []
+        messages = normalize_messages(req.get("messages"), images=images)
         if guard and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
         tools, tool_names = request_tools(req)
@@ -842,6 +1195,10 @@ class Engine:
                 raise RequestError(400, "unknown reasoning_effort")
         else:
             effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
+        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+            effort = _qwen4_effort(effort)
+        elif effort == "off":
+            effort = "none"
         add_prompt = req.get("add_generation_prompt", True)
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
@@ -861,11 +1218,17 @@ class Engine:
 
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
-        enc, effort, tool_names = self._apply_template(dict(req, add_generation_prompt=True), tokenize=True, guard=True)
+        images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
+        enc, effort, tool_names = self._apply_template(dict(req, add_generation_prompt=True),
+                                                       tokenize=True, guard=True, images=images)
         if isinstance(enc, dict) or hasattr(enc, "input_ids"):
             enc = enc["input_ids"]
         ids = [int(x) for x in enc]
         ctx = self.args.context
+        vision = None
+        if images:
+            vision = _prepare_vision(self.rt.vision, ids, images, ctx, req)
+            ids = vision.ids
         if not ids:
             raise RequestError(400, "chat template produced no tokens")
         if len(ids) >= ctx:
@@ -874,6 +1237,7 @@ class Engine:
         max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
         if max_tokens is None:
             max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        vocab_size = self.m.config.vocab_size if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1" else self.m.lm_head.order_mx.size
         return {
             "ids": ids,
             "effort": effort,
@@ -881,8 +1245,11 @@ class Engine:
             "max_tokens": min(max_tokens, ctx - len(ids)),
             "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
             "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
-            "top_k": min(_number(req, "top_k", 0, low=0, integer=True), self.m.lm_head.order_mx.size),
-            "use_cache": req.get("cache_prompt", True) is not False,
+            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
+            "seed": _number(req, "seed", getattr(self.args, "seed", None),
+                            low=-(1 << 63), high=(1 << 64) - 1, integer=True),
+            "use_cache": vision is None and req.get("cache_prompt", True) is not False,
+            "vision": vision,
         }
 
     def run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
@@ -958,22 +1325,50 @@ class Engine:
     def _run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
         import mlx.core as mx
 
-        from .inkling import stream_dspark, stream_serial
-
         ids = job["ids"]
         if gone():
             raise ClientGone()
         stats: dict[str, Any] = {}
-        common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
-                      top_k=job["top_k"], stats_out=stats, prefill_chunk=self.args.prefill_chunk,
-                      prompt_cache=self.prompt_cache if job["use_cache"] else None)
         mx.reset_peak_memory()
         t0 = time.perf_counter()
-        if self.drafter is not None:
-            gen = stream_dspark(self.m, self.drafter, ids, **common)
+        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+            from .qwen4 import stream_qwen4
+
+            visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
+            gen = stream_qwen4(
+                self.m,
+                ids,
+                max_tokens=job["max_tokens"],
+                temp=job["temp"],
+                top_p=job["top_p"],
+                top_k=job["top_k"],
+                seed=job.get("seed"),
+                eos_ids=self.eos_ids,
+                drafter=self.drafter,
+                stats_out=stats,
+                prefill_chunk=self.args.prefill_chunk,
+                draft_steps=getattr(self.args, "draft_block_size", None),
+                prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                **visual,
+            )
+            del visual
+            parser: Any = Qwen4OutputParser(
+                self.hf,
+                self.eos_ids,
+                job["tool_names"],
+                starts_in_think=(job["effort"] != "off"),
+            )
         else:
-            gen = stream_serial(self.m, ids, **common)
-        parser = OutputParser(self.hf, self.ids, job["tool_names"])
+            from .inkling import stream_dspark, stream_serial
+
+            common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
+                          top_k=job["top_k"], stats_out=stats, prefill_chunk=self.args.prefill_chunk,
+                          prompt_cache=self.prompt_cache if job["use_cache"] else None)
+            if self.drafter is not None:
+                gen = stream_dspark(self.m, self.drafter, ids, **common)
+            else:
+                gen = stream_serial(self.m, ids, **common)
+            parser = OutputParser(self.hf, self.ids, job["tool_names"])
         n_gen, finish, last_check = 0, None, time.perf_counter()
         try:
             for chunk in gen:
@@ -1056,6 +1451,10 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
     generation = threading.BoundedSemaphore(max_concurrent)
     expected_auth = f"Bearer {api_key}".encode() if api_key else None
     expected_xkey = api_key.encode() if api_key else None
+    max_body = MAX_REQUEST_BYTES
+    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) == "qwen4-packed-1":
+        from .vision_common import MAX_IMAGE_BYTES
+        max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1213,7 +1612,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             if length <= 0 or not lengths[0].isascii() or not lengths[0].isdigit():
                 self._error(400, "invalid Content-Length")
                 return
-            if length > MAX_REQUEST_BYTES:
+            if length > (MAX_REQUEST_BYTES if utility is not None else max_body):
                 self._error(413, "request body is too large")
                 return
             if self.headers.get_content_type() != "application/json":
@@ -1276,6 +1675,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     oai_req = anthropic_to_openai(req)
                 else:
                     oai_req = responses_to_openai(req)
+                oai_req["_remote_image_client"] = not loopback
                 job = engine.prepare(oai_req)
             except RequestError as e:
                 self._error(e.status, e.message, e.etype)
@@ -1715,15 +2115,17 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
 
 
 def add_serve_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("model", help="packed Inkling-2-Mini directory or Hugging Face repo ID")
+    p.add_argument("model", help="packed Inkling-2-Mini or Qwen4 directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
-    p.add_argument("--drafter", default=None, help="DSpark drafter directory, .safetensors file or Hugging Face repo ID")
+    add_drafter_args(p)
     p.add_argument(
         "--codec",
         choices=("full", "latin"),
         default="full",
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
+    add_qwen4_args(p)
+    add_vision_args(p)
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
@@ -1734,15 +2136,17 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                    help="CUDA only: force the none template setting and block the thinking-channel token")
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
+    p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
+    p.add_argument("--seed", type=int, help="sampling seed for Qwen4 or CUDA when a request sets none")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
-    p.add_argument("--prefill-chunk", type=int, default=-1, help="tokens per prefill chunk (-1 automatic, 0 one pass)")
+    p.add_argument("--prefill-chunk", type=int, default=-1, help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)")
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Inkling global KV cache mode: fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1 (two-tier K2V1+Q8), k2v1_disk (Mac NVMe Q8 + 4K RAM LRU), or nested",
+        help="Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
     )
     p.add_argument("--max-batch", type=int, default=32,
                    help="max concurrent batched Inkling MLX requests (default 32; 1 = legacy single-stream)")
@@ -1759,6 +2163,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
 
 
 def serve(args: argparse.Namespace) -> int:
+    validate_draft_args(args)
     api_key = os.environ.get("LAMQ_API_KEY")
     loopback = _is_loopback(args.host)
     if not loopback and not api_key:
@@ -1766,8 +2171,10 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
-    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0 and args.prefill_chunk >= -1
-            and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "prompt_cache_gb", 20.0) >= 0
+    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
+            and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "top_k", 0) >= 0
+            and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
+            and getattr(args, "prompt_cache_gb", 20.0) >= 0
             and 1 <= max_batch <= 128 and prefill_step >= 64 and dspark_max_batch >= 0):
         raise SystemExit("invalid server limits or sampling defaults")
     if args.device == "mlx":
@@ -1777,10 +2184,6 @@ def serve(args: argparse.Namespace) -> int:
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
         from runtime_cuda.server import Engine as CudaEngine
 
-        if args.prefill_chunk != -1:
-            raise SystemExit("--prefill-chunk is an MLX option")
-        if args.top_p != 1.0:
-            raise SystemExit("CUDA serving currently requires --top-p 1")
         engine_class = CudaEngine
     else:
         raise SystemExit("--device must be mlx, cuda, or cuda:N")
@@ -1809,10 +2212,14 @@ def serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed Inkling-2-Mini models.")
+def main(argv: list[str] | None = None, *, default_device: str = "mlx") -> int:
+    p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed Inkling-2-Mini and Qwen4 models.")
     add_serve_args(p)
-    return serve(p.parse_args(argv))
+    p.set_defaults(device=default_device)
+    try:
+        return serve(p.parse_args(argv))
+    except (ValueError, PLETableResolutionError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

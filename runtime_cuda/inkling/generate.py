@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import statistics
 import time
-from typing import Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import torch
 
-from .model import Inkling2Cache, Inkling2LoopPacked
+if TYPE_CHECKING:
+    from .model import Inkling2Cache, Inkling2LoopPacked
 
 
 class GreedyDecodeGraph:
@@ -29,21 +30,30 @@ class GreedyDecodeGraph:
             # Two-tier K2V1 uses dynamic host LRU + async copy_stream prefetch, so run eagerly.
             self.graph: torch.cuda.CUDAGraph | None = None
             return
-        # warm up on a scratch cache: Triton compiles, rotation factors and block tables get created outside capture
-        scratch = model.make_cache(
-            cache.capacity,
-            global_kv_mode=cache.global_kv_mode,
-            kv_vram_cells=cache.kv_vram_cells,
-            prefill_chunk=cache.prefill_chunk,
-        )
         with torch.cuda.device(dev):
+            # Compile on the request cache unless warmup would overwrite a live prefix.
+            if cache.seq_len == 0 and int(cache.pos.item()) == 0:
+                warmup_cache = cache
+            else:
+                scratch_cap = model.cfg.sliding_window_size + 2 if any(cache.slot_ring) else min(cache.capacity, 256)
+                cells = cache.kv_vram_cells
+                scratch_vram = min(cells, scratch_cap - 1) if cells is not None and 0 < cells < cache.capacity else None
+                warmup_cache = model.make_cache(
+                    scratch_cap, prefill_chunk=1, global_kv_mode=cache.global_kv_mode,
+                    kv_vram_cells=scratch_vram, shared_loop_kv=cache.shared_loop_kv,
+                    global_kv_plan=cache.global_kv_plan_str,
+                )
             s = torch.cuda.Stream()
             s.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s):
                 for _ in range(2):
-                    model.argmax(model.decode_step(self.tok, scratch), cols)
+                    model.argmax(model.decode_step(self.tok, warmup_cache), cols)
             torch.cuda.current_stream().wait_stream(s)
-            del scratch
+            if warmup_cache is cache:
+                cache.reset()
+            else:
+                del warmup_cache
+                torch.cuda.empty_cache()
             self.graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph):
                 nxt = model.argmax(model.decode_step(self.tok, cache), cols)

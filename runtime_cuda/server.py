@@ -1,19 +1,18 @@
-"""Inkling CUDA inference behind the shared OpenAI/Anthropic/Responses HTTP transport."""
+"""Inkling and Qwen4 CUDA inference behind the shared OpenAI/Anthropic/Responses HTTP transport."""
 from contextlib import ExitStack, closing
 import os
 import threading
 
+from .cli import qwen4_load_kwargs
 from . import eos_ids, load_drafter, open_model, stream_tokens
 from runtime_mlx.server import (
-    ClientGone, EFFORTS, OutputParser, RequestError, SPECIAL,
-    apply_repetition_guard, normalize_messages, request_tools,
+    ClientGone, EFFORTS, OutputParser, Qwen4OutputParser, RequestError, SPECIAL,
+    _number, _prepare_vision, _qwen4_effort, apply_repetition_guard, normalize_messages, request_tools,
 )
 
 
 class Engine:
     def __init__(self, args):
-        if args.top_p != 1.:
-            raise ValueError("CUDA serving supports temperature and seed, with top_p fixed at 1")
         self.args = args
         self.lock = threading.Lock()
         self.stack = ExitStack()
@@ -28,21 +27,39 @@ class Engine:
                 open_kw["codec"] = args.codec
             if getattr(args, "global_kv", None) is not None:
                 open_kw["global_kv"] = args.global_kv
+            open_kw.update(qwen4_load_kwargs(args))
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **open_kw))
             if not 1 <= args.context <= self.model.context_limit:
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")
+            if getattr(self.model, "engine", None) == "native":
+                self.model.warn_native_kv_pressure(args.context)
+            self.is_qwen4 = getattr(self.model, "engine", None) == "qwen4"
+            if not self.is_qwen4 and (args.top_p != 1 or getattr(args, "top_k", 0)):
+                raise ValueError("--top-p and --top-k on CUDA require a Qwen4 model")
+            if not self.is_qwen4 and getattr(args, "prefill_chunk", -1) not in (-1, None):
+                raise ValueError("--prefill-chunk on CUDA requires a Qwen4 model")
             self.ids = {}
-            for key, special in SPECIAL.items():
-                tid = self.tokenizer.convert_tokens_to_ids(special)
-                if not isinstance(tid, int) or tid < 0:
-                    raise ValueError(f"tokenizer has no {special}; is this an Inkling-2 model?")
-                self.ids[key] = tid
-            self.eos = eos_ids(self.model, self.tokenizer) | {self.ids["eos"]}
-            self.drafter = load_drafter(self.model, args.drafter, context=args.context) if args.drafter else None
-            self.draft_block_size = getattr(args, "draft_block_size", None) or 2
+            if self.is_qwen4:
+                self.eos = set(eos_ids(self.model, self.tokenizer))
+                for special_eos in ("<|im_end|>", "<|endoftext|>"):
+                    tid = self.tokenizer.convert_tokens_to_ids(special_eos)
+                    unk = getattr(self.tokenizer, "unk_token_id", None)
+                    if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
+                        self.eos.add(tid)
+            else:
+                for key, special in SPECIAL.items():
+                    tid = self.tokenizer.convert_tokens_to_ids(special)
+                    if not isinstance(tid, int) or tid < 0:
+                        raise ValueError(f"tokenizer has no {special}; is this an Inkling-2 model?")
+                    self.ids[key] = tid
+                self.eos = eos_ids(self.model, self.tokenizer) | {self.ids["eos"]}
+            self.drafter = getattr(self.model, "drafter", None)
+            if not self.is_qwen4 and args.drafter:
+                self.drafter = load_drafter(self.model, args.drafter, context=args.context)
+            self.draft_block_size = getattr(args, "draft_block_size", None)
             cache_n = int(getattr(args, "prompt_cache", 0) or 0)
             cache_dir = getattr(args, "prompt_cache_dir", None)
-            if (cache_n > 0 or cache_dir) and getattr(self.model, "engine", None) == "triton":
+            if (cache_n > 0 or cache_dir) and getattr(self.model, "engine", None) in ("triton", "qwen4"):
                 from runtime_mlx.prompt_cache_disk import CudaPromptCache
 
                 self.prompt_cache = CudaPromptCache(
@@ -68,8 +85,10 @@ class Engine:
             return False
         return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
 
-    def _render(self, req, *, generation=False):
-        messages = normalize_messages(req.get("messages"))
+    def _render(self, req, *, generation=False, images=None):
+        if images is None and getattr(self, "is_qwen4", False):
+            images = []
+        messages = normalize_messages(req.get("messages"), images=images)
         if generation and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
         tools, tool_names = request_tools(req)
@@ -98,6 +117,10 @@ class Engine:
                 raise RequestError(400, "Unknown reasoning effort")
         elif type(effort) not in (float, int) or not 0 <= effort <= 0.99:
             raise RequestError(400, "Reasoning effort must be in [0, 0.99]")
+        if getattr(self, "is_qwen4", False):
+            effort = _qwen4_effort(effort)
+        elif effort == "off":
+            effort = "none"
         try:
             rendered = self.tokenizer.apply_chat_template(
                 messages, tools=tools or None, tokenize=False, reasoning_effort=effort,
@@ -105,14 +128,19 @@ class Engine:
             )
         except Exception as error:
             raise RequestError(400, f"chat template error: {error}") from error
-        return rendered, tool_names, hard_no_thinking
+        return rendered, tool_names, hard_no_thinking, effort
 
     def render(self, req):
         return self._render(req)[0]
 
     def prepare(self, req):
-        rendered, tool_names, hard_no_thinking = self._render(req, generation=True)
+        images = [] if getattr(self, "is_qwen4", False) else None
+        rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
+        vision = None
+        if images:
+            vision = _prepare_vision(self.model.vision, ids, images, self.args.context, req)
+            ids = vision.ids
         remaining = self.args.context - len(ids)
         if not ids or remaining < 1:
             raise RequestError(400, "The request exceeds the available context size", "exceed_context_size_error")
@@ -126,20 +154,26 @@ class Engine:
             temperature = self.args.temp
         if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
             raise RequestError(400, "Temperature must be in [0, 2]")
-        if req.get("top_p", self.args.top_p) not in (None, 1.) or req.get("top_k") not in (None, 0):
-            raise RequestError(400, "CUDA sampling supports temperature and seed")
-        seed = req.get("seed")
-        if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
-            raise RequestError(400, "Seed must be a 64-bit integer")
+        top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
+        top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
+        if not getattr(self, "is_qwen4", False) and (top_p != 1 or top_k):
+            raise RequestError(400, "top_p and top_k on CUDA require a Qwen4 model")
+        seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
-            "blocked_token": self.ids["thinking"] if hard_no_thinking else None,
+            "top_p": top_p, "top_k": top_k,
+            "blocked_token": None if getattr(self, "is_qwen4", False) else (self.ids["thinking"] if hard_no_thinking else None),
             "tool_names": tool_names,
-            "use_cache": req.get("cache_prompt", True) is not False,
+            "effort": effort,
+            "use_cache": vision is None and req.get("cache_prompt", True) is not False,
+            "vision": vision,
         }
 
     def run(self, job, emit, gone):
-        parser = OutputParser(self.tokenizer, self.ids, job["tool_names"])
+        if getattr(self, "is_qwen4", False):
+            parser = Qwen4OutputParser(self.tokenizer, self.eos, job["tool_names"], starts_in_think=(job.get("effort") != "off"))
+        else:
+            parser = OutputParser(self.tokenizer, self.ids, job["tool_names"])
         ids = job["ids"]
         count, finish = 0, "length"
         stats = {}
@@ -148,10 +182,15 @@ class Engine:
             blocked_token=job["blocked_token"], drafter=self.drafter,
             draft_block_size=self.draft_block_size, temperature=job["temperature"],
             seed=job["seed"],
+            top_p=job.get("top_p", 1.0), top_k=job.get("top_k", 0),
         )
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
+        if getattr(self, "is_qwen4", False):
+            stream_kw["prefill_chunk"] = getattr(self.args, "prefill_chunk", -1)
+            if job.get("vision") is not None:
+                stream_kw["prepared_vision"] = job["vision"]
         with self.lock:
             if gone():
                 raise ClientGone()
@@ -160,7 +199,8 @@ class Engine:
                     if gone():
                         raise ClientGone()
                     # A model may configure additional end-of-turn tokens.
-                    for event in parser.feed(self.ids["eos"] if token in self.eos else token):
+                    fed = token if getattr(self, "is_qwen4", False) else (self.ids["eos"] if token in self.eos else token)
+                    for event in parser.feed(fed):
                         emit(*event)
                     if parser.done or count >= job["max_tokens"]:
                         break
@@ -177,3 +217,13 @@ class Engine:
             job = self.prepare({"messages": [{"role": "user", "content": "Say OK."}],
                                 "max_tokens": 4, "temperature": temperature})
             self.run(job, lambda *_: None, lambda: False)
+
+
+def main(argv=None):
+    from runtime_mlx.server import main as serve_main
+
+    return serve_main(argv, default_device="cuda")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,7 +1,7 @@
 """Triton kernels: fused decode + matmul straight from LookAtMyQuant packed codes.
 
 `packed_matmul` computes `Y[p, r] = scale[e, r] * sum_j X[row(p), j] * Q[e, r, j]` where `Q` is decoded tile by tile
-from trellis codes (`ht*`, `rtr*`) or Lloyd-Max codes (`lm6`, `lm8`) inside the kernel and fed to `tl.dot`.
+from trellis codes (`ht*`, `rtr*`) or 4/5/6/8-bit Lloyd-Max indices inside the kernel and fed to `tl.dot`.
 Rows of `X` are already rotated (`rht_in`). One launch handles either a dense matrix (one "expert") or a set of
 experts with tokens grouped per expert, as in a fused MoE: `block_expert[b]` names the expert of block `b` and
 `block_pairs[b * BLOCK_T + i]` the output row it fills (-1 = padding).
@@ -15,48 +15,35 @@ import triton
 import triton.language as tl
 from triton.runtime.errors import OutOfResources
 
-from .formats import FMT_PARAMS
+from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_period_offsets, rtr_wpr
 
-KIND_TRELLIS, KIND_LM8, KIND_LM6, KIND_NVFP4 = 0, 1, 2, 3
+KIND_TRELLIS, KIND_LM8, KIND_LM_PACKED, KIND_NVFP4 = 0, 1, 2, 3
 
 # Token rows one program shares each decoded weight tile with. 16 re-decodes every weight once per 16 tokens, which
 # made the decode the bulk of an Inkling prefill; 64 measured 453 -> 673 tok/s on 8k tokens (RTX 3090 Ti), same tokens.
 # 128 needs 120 KB of shared memory against a 99 KB limit. A format whose 64-row tile does not fit falls back to 16.
 PREFILL_BLOCK_T = 64
-_SMALL_BLOCK_ONLY: set[tuple[str, str]] = set()
-_LARGE_BLOCK_CAPABLE: dict[str, bool] = {}
+SMALL_BLOCK_T = 16
+_SMALL_BLOCK_ONLY: set[tuple[str, torch.device]] = set()
+_LARGE_BLOCK_CAPABLE: dict[torch.device, bool] = {}
 
 
-def _device_key(device: torch.device | str | None) -> str:
-    if device is None:
-        return ""
-    dev = torch.device(device)
+def _device_key(device: torch.device | str | None) -> torch.device:
+    dev = torch.device("cuda" if device is None else device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-        return f"cuda:{torch.cuda.current_device()}"
-    return str(dev)
-
-
-def _supports_large_block(device: torch.device | str | None) -> bool:
-    """BLOCK_T=64 requires Ampere+ (SM 80) TF32 tensor cores; on Turing (SM 75) it spills registers and slows 6-23x."""
-    if not torch.cuda.is_available():
-        return True
-    dev = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
-    if dev.type != "cuda":
-        return True
-    key = _device_key(dev)
-    if key not in _LARGE_BLOCK_CAPABLE:
-        _LARGE_BLOCK_CAPABLE[key] = torch.cuda.get_device_capability(dev)[0] >= 8
-    return _LARGE_BLOCK_CAPABLE[key]
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
 
 
 def prefill_block_t(fmt: str, device: torch.device | str | None = None) -> int:
-    if (
-        fmt == "nvfp4"
-        or not _supports_large_block(device)
-        or (fmt, _device_key(device)) in _SMALL_BLOCK_ONLY
-        or (fmt, "") in _SMALL_BLOCK_ONLY
-    ):
-        return 16  # nvfp4: untested at 64; SM < 80: spills registers at 64
+    dev = _device_key(device)
+    if fmt == "nvfp4" or (fmt, dev) in _SMALL_BLOCK_ONLY:
+        return SMALL_BLOCK_T
+    if dev.type == "cuda" and torch.cuda.is_available():
+        if dev not in _LARGE_BLOCK_CAPABLE:
+            _LARGE_BLOCK_CAPABLE[dev] = torch.cuda.get_device_capability(dev)[0] >= 8
+        if not _LARGE_BLOCK_CAPABLE[dev]:
+            return SMALL_BLOCK_T  # Turing spills registers at 64.
     return PREFILL_BLOCK_T
 
 
@@ -72,6 +59,7 @@ def _packed_mm_kernel(
     x_div, stride_x, stride_y,
     KIND: tl.constexpr, KBITS: tl.constexpr, G: tl.constexpr, LOGK: tl.constexpr, HASH: tl.constexpr,
     BLOCK_T: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, PRECISE: tl.constexpr,
+    PERIOD_BITS: tl.constexpr, PERIOD_OFFSETS: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -92,8 +80,14 @@ def _packed_mm_kernel(
     for n0 in range(0, N, BLOCK_N):
         cols = n0 + tl.arange(0, BLOCK_N)
         if KIND == 0:
-            last = (cols // G) * G + (G - 1)
-            bp = (N - 1 - last) * KBITS
+            last = tl.minimum((cols // G) * G + (G - 1), N - 1)
+            if len(PERIOD_OFFSETS) > 1:
+                bp = ((N - 1 - last) // len(PERIOD_OFFSETS)) * PERIOD_BITS
+                phase = last % len(PERIOD_OFFSETS)
+                for i in tl.static_range(len(PERIOD_OFFSETS) - 1):
+                    bp += tl.where(phase == i, PERIOD_OFFSETS[i], 0)
+            else:
+                bp = (N - 1 - last) * KBITS
             wi = bp >> 5
             off = (bp & 31).to(tl.int64)
             base = C + (e * M + rows_c[:, None]) * WPR
@@ -106,32 +100,36 @@ def _packed_mm_kernel(
                 idx = s
             w = tl.load(LUT + idx * G + (cols % G)[None, :]).to(tl.float32)
         elif KIND == 1:
-            b = tl.load(C + (e * M + rows_c[:, None]) * N + cols[None, :]).to(tl.int32) & 0xFF
+            b = tl.load(C + (e * M + rows_c[:, None]) * N + cols[None, :],
+                        mask=cols[None, :] < N, other=0).to(tl.int32)
             w = tl.load(LEV + e * LEV_STRIDE + b).to(tl.float32)
         elif KIND == 3:  # NVFP4: E2M1 nibble (low first) x E4M3 scale of its 16-weight block
             rbase = e * M + rows_c[:, None]
-            byte = tl.load(C + rbase * (N // 2) + (cols // 2)[None, :]).to(tl.int32) & 0xFF
+            byte = tl.load(C + rbase * (N // 2) + (cols // 2)[None, :], mask=cols[None, :] < N, other=0).to(tl.int32)
             nib = (byte >> ((cols % 2) * 4)[None, :]) & 15
-            sb = tl.load(SB + rbase * (N // 16) + (cols // 16)[None, :]).to(tl.int32) & 0xFF
+            sb = tl.load(SB + rbase * (N // 16) + (cols // 16)[None, :], mask=cols[None, :] < N, other=0).to(tl.int32)
             w = tl.load(LUT + nib) * tl.load(E4M3 + sb)
         else:
-            flat = (e * M + rows_c[:, None]) * N + cols[None, :]  # index of the weight in the row-major code stream
-            grp = flat // 4
-            sub = (flat % 4).to(tl.int32)
-            b0 = tl.load(C + grp * 3).to(tl.int32) & 0xFF
-            b1 = tl.load(C + grp * 3 + 1).to(tl.int32) & 0xFF
-            b2 = tl.load(C + grp * 3 + 2).to(tl.int32) & 0xFF
-            v = b0 | (b1 << 8) | (b2 << 16)
-            q = (v >> (sub * 6)) & 63
+            base = C + (e * M + rows_c[:, None]) * (N * KBITS // 8)
+            bits = cols * KBITS
+            off = (bits // 8)[None, :]
+            shift = (bits % 8)[None, :]
+            lo = tl.load(base + off, mask=cols[None, :] < N, other=0).to(tl.int32)
+            if KBITS != 4:
+                hi = tl.load(base + off + 1, mask=(cols[None, :] < N) & (shift + KBITS > 8), other=0).to(tl.int32)
+                lo |= hi << 8
+            q = (lo >> shift) & ((1 << KBITS) - 1)
             w = tl.load(LEV + e * LEV_STRIDE + q).to(tl.float32)
-        x = tl.load(X + xrow[:, None] * stride_x + cols[None, :], mask=t_valid[:, None], other=0.0).to(tl.float32)
+        x = tl.load(X + xrow[:, None] * stride_x + cols[None, :],
+                    mask=t_valid[:, None] & (cols[None, :] < N), other=0.0).to(tl.float32)
         xh = x.to(tl.float16)
         wh = w.to(tl.float16)
         acc = tl.dot(xh, tl.trans(wh), acc)
         if PRECISE:  # x = xh + xl and w = wh + wl in two float16 parts each: ~float32 products on tensor cores
             xl = (x - xh.to(tl.float32)).to(tl.float16)
             acc = tl.dot(xl, tl.trans(wh), acc)
-            if KIND == 1 or KIND == 2:  # trellis tables and NVFP4 products are exact in float16; Lloyd-Max levels are float32
+            # Lloyd-Max levels and layer-local trellis tables can be stored in full precision.
+            if KIND == 1 or KIND == 2 or (KIND == 0 and LUT.dtype.element_ty == tl.float32):
                 wl = (w - wh.to(tl.float32)).to(tl.float16)
                 acc = tl.dot(xh, tl.trans(wl), acc)
 
@@ -183,29 +181,22 @@ def packed_matmul(
 ) -> torch.Tensor:
     """See module doc. `codes` is `[E, m, wpr]` int32 (trellis) or `[E, m*n*k/8]` uint8 (lm); `scales` `[E, m]`.
     `fmt="nvfp4"`: codes `[E, m, n/2]` uint8, `scales` the block scales `[E, m, n/16]` uint8, `levels` the outer
-    scales `[E]` float32; X is the UNROTATED activation. `BLOCK_T` must match the blocks of `block_pairs` when given;
-    left out, a dense call takes `prefill_block_t(fmt)` from 64 rows and 16 below."""
-    if BLOCK_T is None and block_expert is None and x.shape[0] >= PREFILL_BLOCK_T and prefill_block_t(fmt, x.device) > 16:
-        try:
-            return packed_matmul(x, codes, scales, fmt, m, n, lut, levels, None, None, None, x_div,
-                                 prefill_block_t(fmt, x.device), BLOCK_M, BLOCK_N, out, precise)
-        except OutOfResources:  # raised compiling, before the launch writes anything
-            mark_small_block_only(fmt, x.device)
-    BLOCK_T = BLOCK_T or 16
+    scales `[E]` float32; X is the UNROTATED activation. Dense calls default to 16 rows below 64 tokens.
+    For grouped calls `BLOCK_T` describes the caller's padded pair layout (16 by default)."""
+    if block_expert is None:
+        n_pairs = x.shape[0]
+        if BLOCK_T is None:
+            BLOCK_T = PREFILL_BLOCK_T if n_pairs >= PREFILL_BLOCK_T else SMALL_BLOCK_T
+    elif BLOCK_T is None:
+        BLOCK_T = SMALL_BLOCK_T
     if BLOCK_M is None or BLOCK_N is None:
         from .tuning import tuning_for
 
         bm, bn = tuning_for(x.device).prefill
         BLOCK_M, BLOCK_N = BLOCK_M or bm, BLOCK_N or bn
-    if block_expert is None:  # dense: one expert, X rows = output rows
-        T = x.shape[0]
-        n_pairs = T
-        nb = triton.cdiv(T, BLOCK_T)
-        block_expert = torch.zeros(nb, dtype=torch.int32, device=x.device)
-        bp = torch.arange(nb * BLOCK_T, dtype=torch.int32, device=x.device)
-        block_pairs = torch.where(bp < T, bp, -1)
     y = out if out is not None else torch.empty(n_pairs, m, dtype=torch.float32, device=x.device)
     sb = e4m3 = scales  # dummies unless NVFP4
+    steps = PERIODIC_RTR_KSEQ.get(fmt, ())
     if fmt == "nvfp4":
         from .formats import nvfp4_tables
 
@@ -214,26 +205,48 @@ def packed_matmul(
         lev = lut_arg
         sb, scales = scales, levels  # block scales via SB; the per-expert outer scale takes S's place
     elif fmt.startswith("lm"):
-        kind = KIND_LM8 if fmt == "lm8" else KIND_LM6
+        kind = KIND_LM8 if fmt == "lm8" else KIND_LM_PACKED
         kbits, g, K, hm = int(fmt[2:]), 1, 2, 0
+        codes = codes.view(torch.uint8)
         lev = levels.reshape(-1, levels.shape[-1]) if levels.dim() > 1 else levels[None]
         lev_stride, lut_arg, wpr = lev.shape[-1] if lev.shape[0] > 1 else 0, lev, 0
     else:
         kind = KIND_TRELLIS
         kbits, g, K, hm = FMT_PARAMS[fmt]
-        lev, lev_stride, lut_arg, wpr = lut, 0, lut, (n * kbits) // 32
-    grid = (triton.cdiv(m, BLOCK_M), block_expert.numel())
+        wpr = rtr_wpr(n, fmt) if steps else n * kbits // 32
+        kbits = steps[0] if steps else kbits
+        lev, lev_stride, lut_arg = lut, 0, lut
+
+    def launch(bt):
+        if block_expert is None:
+            nb = triton.cdiv(n_pairs, bt)
+            experts = torch.zeros(nb, dtype=torch.int32, device=x.device)
+            bp = torch.arange(nb * bt, dtype=torch.int32, device=x.device)
+            pairs = torch.where(bp < n_pairs, bp, -1)
+        else:
+            # Split a padded expert block on retry without re-sorting or moving pairs.
+            experts = block_expert if bt == BLOCK_T else block_expert.repeat_interleave(BLOCK_T // bt)
+            pairs = block_pairs
+        grid = (triton.cdiv(m, BLOCK_M), experts.numel())
+        _launch(grid, x, codes, scales, lut_arg, lev, y, experts, pairs, m, n, wpr, lev_stride, x_div,
+                kind, kbits, g, K, hm, bt, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps)
+        return y
+
     with torch.cuda.device(x.device):
-        _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
-                kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3)
-    return y
+        if BLOCK_T > SMALL_BLOCK_T and prefill_block_t(fmt, x.device) > SMALL_BLOCK_T:
+            try:
+                return launch(BLOCK_T)
+            except OutOfResources:  # Compilation failed before writing any output.
+                mark_small_block_only(fmt, x.device)
+        return launch(SMALL_BLOCK_T)
 
 
 def _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
-            kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3):
+            kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps):
     _packed_mm_kernel[grid](
         x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, sb, e4m3,
         m, n, wpr, lev_stride, x_div, x.stride(0), y.stride(0),
         KIND=kind, KBITS=kbits, G=g, LOGK=int(round(math.log2(K))), HASH=hm,
         BLOCK_T=BLOCK_T, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, PRECISE=precise,
+        PERIOD_BITS=sum(steps), PERIOD_OFFSETS=rtr_period_offsets(steps),
     )

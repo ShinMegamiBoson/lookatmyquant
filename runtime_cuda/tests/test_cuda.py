@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 from .fixture import build_mini_packed_dir, convert_row_groups
-from runtime_cuda.inkling_cuda import device_ptx, driver as cuda_driver
+from runtime_cuda.inkling_cuda import device_ptx, driver as cuda_driver, matvec_tokens
 from runtime_cuda.inkling_cuda.device_model import Device, DeviceModel, PREFILL_CHUNK
 from runtime_cuda.inkling_cuda.driver import Cuda, F32, U32
 from runtime_cuda.inkling_cuda.model import Model, VisitCache
@@ -47,7 +47,8 @@ class PackedCudaTests(unittest.TestCase):
     def test_all_code_formats_and_routed_slots(self):
         rng = np.random.default_rng(511)
         width, rows = 1152, 17
-        x = rng.normal(size=(3, width)).astype(np.float32)
+        x_div = 3
+        x = rng.normal(size=((len(FORMATS) + x_div - 1) // x_div, width)).astype(np.float32)
         slabs = []
         routes = []
         expected = []
@@ -62,8 +63,8 @@ class PackedCudaTests(unittest.TestCase):
             route[i] = expert
             routes.append(route)
             matrix = np.stack([decoded_row(row, width, fmt, table) for row in codes[expert]])
-            expected.append((matrix @ x[i // 3]) * scales[expert])
-        result = project(x, slabs, routes, x_div=3)
+            expected.append((matrix @ x[i // x_div]) * scales[expert])
+        result = project(x, slabs, routes, x_div=x_div)
         np.testing.assert_allclose(result, expected, rtol=2e-5, atol=3e-6)
 
     def test_hadamard_roundtrip(self):
@@ -339,6 +340,19 @@ class TuringPtxTests(unittest.TestCase):
         self.assertNotIn(".target sm_80", sm75)
         self.assertNotIn("cvt.rn.bf16.f32", sm75)
         self.assertIn(".reg .b32 %bf<2>; .reg .pred %bfnan;", sm75)
+
+
+class NativeMatvecTokensTests(unittest.TestCase):
+    def test_regenerated_kernels_match_checked_in_ptx(self):
+        expected = matvec_tokens.PTX.read_bytes()
+        self.assertNotIn(b"\r", expected)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "matvec.ptx"
+            output.write_bytes(expected.replace(b"\n", b"\r\n"))
+            with patch.object(matvec_tokens, "PTX", output):
+                matvec_tokens._tokens()
+                matvec_tokens._routed()
+            self.assertEqual(output.read_bytes(), expected)
 
 
 if __name__ == "__main__":

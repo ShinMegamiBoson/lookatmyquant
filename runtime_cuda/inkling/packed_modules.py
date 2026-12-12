@@ -10,14 +10,13 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .formats import ID_TO_FMT, rht_in, rht_out
+from ..format_metadata import FMT_ID as FMT_ID
+from .artifacts import open_packed, packed_path
+from .formats import rht_in, rht_out
 from .gemv import packed_gemv
 from .triton_kernels import packed_matmul
 
 GEMV_MAX_ROWS = 2  # token rows per matrix up to which the decode GEMV beats the tensor-core kernel
-
-FMT_ID = {v: k for k, v in ID_TO_FMT.items()}
-
 
 def _t(a, device) -> torch.Tensor:
     a = np.asarray(a)
@@ -60,7 +59,8 @@ class FastPackedLinear(nn.Module):
         else:
             self.mat = _Mat(fmt, m, n, codes.reshape(1, m, -1), scales, lut=luts[fmt])
         self.signs_in = _signs(arrays[f"lin_{s}_signs_in"], device)
-        self.signs_out = _signs(arrays[f"lin_{s}_signs_out"], device) if meta.get("out_rot") else None
+        out_key = f"lin_{s}_signs_out"
+        self.signs_out = _signs(arrays[out_key], device) if meta.get("out_rot", out_key in arrays) else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
@@ -83,8 +83,11 @@ class FastPackedLMHead(nn.Module):
     ):
         super().__init__()
         meta = json.loads((packed_dir / "head_meta.json").read_text())
-        npz = np.load(packed_dir / "head_packed.npz")
-        order_full = np.asarray(npz["order"], dtype=np.int64)
+        with open_packed(packed_path(packed_dir, "head_packed")) as arrays:
+            self._load_buckets(meta, arrays, luts, device, hidden, keep_mask)
+
+    def _load_buckets(self, meta, arrays, luts, device, hidden, keep_mask):
+        order_full = np.asarray(arrays["order"], dtype=np.int64)
         self.vocab_size = int(len(order_full))
         km = np.asarray(keep_mask, dtype=np.bool_) if keep_mask is not None else None
         order_kept = order_full[km] if km is not None else order_full
@@ -95,8 +98,8 @@ class FastPackedLMHead(nn.Module):
         row_off = 0
         for bm in meta:
             kb, b_rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
-            raw_codes = npz[f"b{kb}_codes"]
-            raw_scales = npz[f"b{kb}_scales"]
+            raw_codes = arrays[f"b{kb}_codes"]
+            raw_scales = arrays[f"b{kb}_scales"]
             if km is not None:
                 km_b = km[row_off : row_off + b_rows]
                 row_off += b_rows
@@ -115,11 +118,11 @@ class FastPackedLMHead(nn.Module):
             codes = _t(codes_np, device)
             scales = _t(scales_np, device).reshape(1, rows)
             if fmt.startswith("lm"):
-                mat = _Mat(fmt, rows, hidden, codes, scales, levels=_t(npz[f"b{kb}_levels"].astype(np.float32), device))
+                mat = _Mat(fmt, rows, hidden, codes, scales, levels=_t(arrays[f"b{kb}_levels"].astype(np.float32), device))
             else:
                 mat = _Mat(fmt, rows, hidden, codes.reshape(1, rows, -1), scales, lut=luts[fmt])
             self.mats.append(mat)
-            self.signs.append(_signs(npz[f"b{kb}_signs_in"], device))
+            self.signs.append(_signs(arrays[f"b{kb}_signs_in"], device))
         self.order = torch.from_numpy(order_kept).to(device)
         inv = np.full(self.vocab_size, self.active_vocab_size, dtype=np.int64)
         inv[order_kept] = np.arange(self.active_vocab_size, dtype=np.int64)
@@ -128,8 +131,11 @@ class FastPackedLMHead(nn.Module):
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         x = h.reshape(-1, h.shape[-1])
         parts = [mat(rht_in(x, s)) for mat, s in zip(self.mats, self.signs)]
-        cat = torch.cat(parts, dim=-1)
+        return self.token_order(torch.cat(parts, dim=-1)).reshape(*h.shape[:-1], -1)
+
+    def token_order(self, cat):
+        """Gather bucket-order logits, filling excluded Latin codec tokens with -infinity."""
         if self.active_vocab_size < self.vocab_size:
             neg_inf = torch.full((cat.shape[0], 1), float("-inf"), dtype=cat.dtype, device=cat.device)
             cat = torch.cat([cat, neg_inf], dim=-1)
-        return cat[:, self.inv_order].reshape(*h.shape[:-1], -1)
+        return cat[:, self.inv_order]
