@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from .formats import FMT_PARAMS, ID_TO_FMT, NVFP4_FID, decode_lm, decode_nvfp4, decode_trellis, rht_in, rht_out
+from .artifacts import layer_lut_overrides, load_arrays, open_packed, packed_path
 from .schema import validate_packed_dir
 
 
@@ -45,12 +46,13 @@ class PackedLinear(nn.Module):
         self.fmt, self.in_features, self.out_features = fmt, n, m
         codes, scales = _t(arrays[f"lin_{s}_codes"], device), _t(arrays[f"lin_{s}_scales"], device)
         if fmt.startswith("lm"):
-            Q = decode_lm(codes, scales, _t(arrays[f"lin_{s}_levels"], device), m, n, int(meta["k"]))
+            Q = decode_lm(codes, scales, _t(arrays[f"lin_{s}_levels"], device), m, n, int(fmt[2:]))
         else:
             Q = decode_trellis(codes.reshape(m, -1), scales, _t(luts[fmt], device), n, fmt)
         self.register_buffer("Q", Q.contiguous(), persistent=False)
         self.register_buffer("signs_in", _signs(arrays[f"lin_{s}_signs_in"], device), persistent=False)
-        so = _signs(arrays[f"lin_{s}_signs_out"], device) if meta.get("out_rot") else None
+        out_key = f"lin_{s}_signs_out"
+        so = _signs(arrays[out_key], device) if meta.get("out_rot", out_key in arrays) else None
         self.register_buffer("signs_out", so, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -89,6 +91,8 @@ class PackedExperts(nn.Module):
         self.luts = {k: _t(v, device) for k, v in luts.items()}
         self.gu_signs = _signs(arrays["gu_signs_in"], device)
         self.dn_signs = _signs(arrays["dn_signs_in"], device)
+        self.gu_signs_out = _signs(arrays["gu_signs_out"], device) if "gu_signs_out" in arrays else None
+        self.dn_signs_out = _signs(arrays["dn_signs_out"], device) if "dn_signs_out" in arrays else None
 
     def decode(self, side: str, e: int) -> tuple[torch.Tensor, bool]:
         """(dense weight, whether it reads the rotated input)."""
@@ -110,10 +114,14 @@ class PackedExperts(nn.Module):
             tok, pos = torch.where(top_k_index == e)
             W, rotated = self.decode("gu", e)
             gate_up = (x_rot[tok] if rotated else hidden_states[tok].float()) @ W.T
+            if rotated and self.gu_signs_out is not None:
+                gate_up = rht_out(gate_up, self.gu_signs_out)
             gate, up = gate_up.chunk(2, dim=-1)
             act = self.act_fn(gate, up)
             W, rotated = self.decode("dn", e)
             y = (rht_in(act, self.dn_signs) if rotated else act.float()) @ W.T
+            if rotated and self.dn_signs_out is not None:
+                y = rht_out(y, self.dn_signs_out)
             out.index_add_(0, tok, y * top_k_weights[tok, pos, None].float())
         return out.to(hidden_states.dtype)
 
@@ -124,24 +132,28 @@ class _Buckets(nn.Module):
     def __init__(self, packed_dir: Path, kind: str, luts, device, dense_dtype=torch.float32):
         super().__init__()
         meta = json.loads((packed_dir / f"{kind}_meta.json").read_text())
-        npz = np.load(packed_dir / f"{kind}_packed.npz")
-        self.hidden = int(np.asarray(npz[f"b{meta[0]['kb']}_signs_in"]).shape[-1])  # one sign per input column
-        order = np.asarray(npz["order"], dtype=np.int64)
+        with open_packed(packed_path(packed_dir, f"{kind}_packed")) as arrays:
+            self._load_buckets(meta, arrays, luts, device, dense_dtype)
+
+    def _load_buckets(self, meta, arrays, luts, device, dense_dtype):
+        self.hidden = int(np.asarray(arrays[f"b{meta[0]['kb']}_signs_in"]).shape[-1])  # one sign per input column
+        order = np.asarray(arrays["order"], dtype=np.int64)
         Qs, signs, lo = [], [], 0
         self.bounds = []
         for bm in meta:
             kb, rows, fmt = bm["kb"], int(bm["rows"]), bm["opt"]
-            scales = _t(npz[f"b{kb}_scales"], device)
+            scales = _t(arrays[f"b{kb}_scales"], device)
             if fmt.startswith("lm"):
-                Q = decode_lm(_t(npz[f"b{kb}_codes"], device), scales, _t(npz[f"b{kb}_levels"], device), rows, self.hidden, bm["k"])
+                Q = decode_lm(_t(arrays[f"b{kb}_codes"], device), scales, _t(arrays[f"b{kb}_levels"], device),
+                              rows, self.hidden, int(fmt[2:]))
             else:
-                codes = _t(npz[f"b{kb}_codes"], device).reshape(rows, -1)
+                codes = _t(arrays[f"b{kb}_codes"], device).reshape(rows, -1)
                 lut = _t(luts[fmt], device)
                 # in row chunks: the decoder's int64 temporaries for a 70k-row bucket alone exceed 1 GB
                 Q = torch.cat([decode_trellis(codes[r : r + 8192], scales[r : r + 8192], lut, self.hidden, fmt)
                                for r in range(0, rows, 8192)])
             Qs.append(Q.to(dense_dtype))
-            signs.append(_signs(npz[f"b{kb}_signs_in"], device))
+            signs.append(_signs(arrays[f"b{kb}_signs_in"], device))
             self.bounds.append((lo, lo + rows))
             lo += rows
         self.Qs = Qs
@@ -222,21 +234,21 @@ def load_reference(packed_dir: str | Path, device: str | torch.device = "cuda", 
     finally:
         torch.set_default_dtype(prev)
 
-    luts = dict(np.load(packed_dir / "luts.npz"))
-    Lin = lambda meta, arrays: PackedLinear(meta, arrays, luts, device)  # noqa: E731
-    Exp = lambda arrays, act, inter: PackedExperts(arrays, luts, act, tcfg.hidden_size, inter, device)  # noqa: E731
+    luts = load_arrays(packed_dir, "luts")
     L = tcfg.num_hidden_layers
     replaced = set()
     for i in range(L):
         meta = json.loads((packed_dir / f"layer_{i:02d}_meta.json").read_text())
-        arrays = np.load(packed_dir / f"layer_{i:02d}_packed.npz")
-        arrays = {k: arrays[k] for k in arrays.files}
+        stem = f"layer_{i:02d}"
+        arrays = load_arrays(packed_dir, f"{stem}_packed")
+        layer_luts = luts | layer_lut_overrides(packed_dir, stem, arrays)
         layer = f"model.layers.{i}"
         for name in LINEAR_NAMES:
-            _set_module(model, f"{layer}.{name}", Lin(meta["linears"][name], arrays))
+            _set_module(model, f"{layer}.{name}", PackedLinear(meta["linears"][name], arrays, layer_luts, device))
             replaced.add(f"{layer}.{name}.")
         old = model.get_submodule(f"{layer}.mlp.experts")
-        _set_module(model, f"{layer}.mlp.experts", Exp(arrays, old.act_fn, old.intermediate_dim))
+        experts = PackedExperts(arrays, layer_luts, old.act_fn, tcfg.hidden_size, old.intermediate_dim, device)
+        _set_module(model, f"{layer}.mlp.experts", experts)
         replaced.add(f"{layer}.mlp.experts.")
 
     embed_norm = model.model.embed_tokens.embed_norm

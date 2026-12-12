@@ -635,14 +635,13 @@ def test_nvfp4_unified_moe_all_modes() -> None:
         rot_2, raw_2 = swiglu_rht_1152_fast(y_gu, signs, out_dtype=mx.float16, eids_flat=eids_s, also_raw=True)
         raw_ref = softcapped_swiglu(y_gu, 4.0, 25.0).astype(mx.float16)
         mx.eval(rot_ref, rot_2, raw_2, raw_ref)
+        valid = [0, 2, 3, 4, 5, 7] if use_eids else slice(None)
+        np.testing.assert_array_equal(np.array(rot_2)[valid], np.array(rot_ref)[valid])
+        actual = np.array(raw_2, dtype=np.float32)[valid]
+        expected = np.array(raw_ref, dtype=np.float32)[valid]
+        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) <= 5e-4
         if use_eids:
-            valid = np.array([0, 2, 3, 4, 5, 7])
-            assert float(np.max(np.abs(np.array(rot_2)[valid] - np.array(rot_ref)[valid]))) == 0.0
-            assert float(np.linalg.norm(np.array(raw_2)[valid] - np.array(raw_ref)[valid]) / np.linalg.norm(np.array(raw_ref)[valid])) <= 5e-4
             assert float(np.max(np.abs(np.array(raw_2)[[1, 6]]))) == 0.0
-        else:
-            assert float(np.max(np.abs(np.array(rot_2) - np.array(rot_ref)))) == 0.0
-            assert float(np.linalg.norm(np.array(raw_2) - np.array(raw_ref)) / np.linalg.norm(np.array(raw_ref))) <= 5e-4
 
     # 2. Verify `UnifiedMoESide` mixed (ht2 + nvfp4) and pure (nvfp4-only) across t1, grouped, mpp, AND v2!
     luts = {

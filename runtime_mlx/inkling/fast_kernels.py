@@ -20,14 +20,15 @@ from typing import Iterable, Sequence
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import (
+from .format_metadata import (
+    FMT_ID,
     CUSTOM_RTR_FORMATS,
     PERIODIC_RTR_KSEQ,
     _CANONICAL_PERIODIC_SLABS,
     rtr_wpr,
 )
 
-from .kernels import HASH_MULT_HEX, _TrellisWindow, hadamard_factors_mx, nvfp4_luts_mx
+from .kernels import HASH_MULT_HEX, _LM_BITS, _TrellisWindow, _lm_index, hadamard_factors_mx, nvfp4_luts_mx
 from .specevolve_kernels import (
     dense_stage_matmul_evolved,
     plan_unified_moe_evolved,
@@ -38,26 +39,6 @@ from .specevolve_kernels import (
     unified_moe_can_use_evolved,
     unified_moe_forward_evolved,
 )
-
-# Metal dispatch IDs are internal. Serialized Qwen4 IDs are translated by the loader.
-FMT_ID = {
-    "ht1": 0,
-    "ht2": 1,
-    "ht3": 2,
-    "rtr1": 3,
-    "rtr2": 4,
-    "rtr3": 5,
-    "rtr4": 6,
-    "nvfp4": 7,
-    "lm6": 10,
-    "lm8": 11,
-    "rtr1p5": 12,
-    "rtr2p25": 13,
-    "rtr2p5": 14,
-    "rtr2p75": 15,
-    "rtr3p5": 16,
-    "rtr5": 17,
-}
 
 _RTR_FORMAT = {FMT_ID[fmt]: fmt for fmt in PERIODIC_RTR_KSEQ}
 _NEW_RTR = {FMT_ID[fmt] for fmt in CUSTOM_RTR_FORMATS}
@@ -381,6 +362,9 @@ def rht_in_2304_fast(
     pad_zero_row: bool = False,
 ) -> mx.array:
     """Single-launch threadgroup Metal RHT-2304 (1 sign or N stacked signs, shared or split Q/K/V)."""
+    required = 2304 * (5 if split_qkv else n_signs)
+    if signs.size < required:
+        raise ValueError(f"RHT-2304 requires {required} sign values, got {signs.size}")
     if T is None:
         T = int(x.size) // (2304 * (3 if split_qkv else 1))
     if split_qkv:
@@ -1114,7 +1098,20 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
-    elif fid == 10:  # lm6 (16 cols = 12 bytes = 3 uint32 words)
+    elif fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+        bits = _LM_BITS[fid]
+        a(f"            const device uchar* p = (const device uchar*)({ptr_expr}) + c * {2 * bits}u;")
+        for q in range(4):
+            vals = ", ".join(f"lv[{_lm_index(bits, i)}]" for i in range(4 * q, 4 * q + 4))
+            a(f"            {{ const half4 wv = half4({vals});")
+            if mode == "dequant":
+                a(f"              *(device half4*)({dequant_out_expr} + {q * 4}u) = half4(float4(wv) * sc); }}")
+            else:
+                for b in range(t_or_c):
+                    a(f"              {acc_expr_fn(b)} += dot(float4(wv), float4({x_expr_fn(b, q)}));")
+                a("            }")
+
+    elif fid == FMT_ID["lm6"]:  # lm6 (16 cols = 12 bytes = 3 uint32 words)
         a(f"            const device uint* p = {ptr_expr} + c * 3u;")
         a("            const uint u0 = p[0], u1 = p[1], u2 = p[2];")
         a("            const uint v0 = u0 & 0xFFFFFFu;")
@@ -1136,7 +1133,7 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
-    elif fid == 11:  # lm8 (16 cols = 16 bytes = 4 uint32 words)
+    elif fid == FMT_ID["lm8"]:  # lm8 (16 cols = 16 bytes = 4 uint32 words)
         a(f"            const device uint* p = {ptr_expr} + c * 4u;")
         a("            const uint u0 = p[0], u1 = p[1], u2 = p[2], u3 = p[3];")
         if mode == "dot":
@@ -1422,9 +1419,9 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
             if fid == 3:
                 ha("    uint w_prev[RB];")
                 ha(f"    for (uint i = 0; i < RB; i++) w_prev[i] = (w_first + 1u < {wpr_c}u) ? p[i][w_first + 1u] : 0u;")
-        elif fid == 10:
+        elif fid == FMT_ID["lm6"]:
             ha("    const uint first = 8u * q * 6u, w_first = first >> 5, off = first & 31u;")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("    const uint w_first = 2u * q;")
         ha(f"    for (uint s = 0; s < {steps}u; s++) {{")
         ha("        simdgroup_half8x8 Xm[NT][4];")
@@ -1436,14 +1433,16 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
         ha("        }")
         if not scalar and fid in (0, 1, 2, 3, 4, 5, 6):
             ha(f"        const uint wi = w_first - s * {k}u;")
-        elif fid == 10:
+        elif fid == FMT_ID["lm6"]:
             ha("        const uint wi = w_first + s * 6u;")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("        const uint wi = w_first + s * 8u;")
         ha("        #pragma unroll")
         ha("        for (uint i = 0; i < RB; i++) {")
         ha("            simdgroup_half8x8 Am;")
-        if not scalar:
+        if fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+            ha(f"            const device uchar* bytes = (const device uchar*)p[i] + (s * 4u + q) * {_LM_BITS[fid]}u;")
+        elif not scalar:
             ha("            const device uint* pw = p[i] + wi;")
         mac = lambda j_idx: (
             f"simdgroup_multiply_accumulate(Acc[i][0], Am, Xm[0][{j_idx}], Acc[i][0]);"
@@ -1491,14 +1490,18 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
                 ex0 = f"extract_bits(w0, {b0}u, 12u)" if b0 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b0}u, {32-b0}u), w1, {32-b0}u, {12-(32-b0)}u)"
                 ex1 = f"extract_bits(w0, {b1}u, 12u)" if b1 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b1}u, {32-b1}u), w1, {32-b1}u, {12-(32-b1)}u)"
                 ha(f"            ELEMS_H2(Am.thread_elements()) = half2(scalar_luts[{ex0}], scalar_luts[{ex1}]); {mac(j)}")
-        elif fid == 10:
+        elif fid in (FMT_ID["lm4"], FMT_ID["lm5"]):
+            for j in range(4):
+                first, second = (_lm_index(_LM_BITS[fid], 2 * j + i, "bytes") for i in (0, 1))
+                ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[{first}], lv[{second}]); {mac(j)}")
+        elif fid == FMT_ID["lm6"]:
             ha("            const uint w0 = pw[0], w1 = pw[1];")
             ha("            const uint lo = (off == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u)), hi = (off == 0u) ? w1 : (w1 >> 16u);")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[lo & 63u], lv[(lo >> 6u) & 63u]); {mac(0)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 12u) & 63u], lv[(lo >> 18u) & 63u]); {mac(1)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 24u) & 63u], lv[((lo >> 30u) | (hi << 2u)) & 63u]); {mac(2)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(hi >> 4u) & 63u], lv[(hi >> 10u) & 63u]); {mac(3)}")
-        elif fid == 11:
+        elif fid == FMT_ID["lm8"]:
             ha("            const uint w0 = pw[0], w1 = pw[1];")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[w0 & 255u], lv[(w0 >> 8u) & 255u]); {mac(0)}")
             ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(w0 >> 16u) & 255u], lv[(w0 >> 24u) & 255u]); {mac(1)}")
@@ -1567,7 +1570,7 @@ class DenseStage:
         self.n = int(n)
         self.fast_luts = fast_luts
         self._matrix_luts = any(
-            FMT_ID[it["fmt"]] in _NEW_RTR or (it.get("lut") is not None and it["fmt"] not in ("lm6", "lm8"))
+            FMT_ID[it["fmt"]] in _NEW_RTR or (it.get("lut") is not None and not it["fmt"].startswith("lm"))
             for it in items
         )
         codes_parts, scales_parts, levels_parts, signs_parts = [], [], [], []
@@ -1581,8 +1584,8 @@ class DenseStage:
             fid = FMT_ID[fmt]
             fids.add(fid)
             m_rows = int(it["m"])
-            if fmt in ("lm6", "lm8"):
-                raw_u8 = np.ascontiguousarray(np.array(it["codes"], dtype=np.uint8)).reshape(m_rows, -1)
+            if fid in _LM_BITS:
+                raw_u8 = np.ascontiguousarray(it["codes"]).view(np.uint8).reshape(m_rows, -1)
                 assert raw_u8.shape[1] % 4 == 0
                 c_u32 = raw_u8.view(np.uint32)
                 table = it.get("lut")
@@ -2922,10 +2925,11 @@ class UnifiedMoESide:
         ml = np.array(map_loc, dtype=np.uint32)
         n_exp = int(mf.shape[0])
         self.n_experts = n_exp
-        slab_by_fid = {int(fid): (np.array(c, dtype=np.uint32), np.array(s, dtype=np.float16)) for fid, c, s, _, _ in slabs}
+        slab_by_fid = {int(fid): (np.ascontiguousarray(c).view(np.uint32), np.asarray(s, dtype=np.float16))
+                       for fid, c, s, _, _ in slabs}
         if self.has_nvfp4:
             c_nv, s_nv_u8, out_nv_f32 = nvfp4_slab
-            c_nv_np = np.ascontiguousarray(np.array(c_nv, dtype=np.uint32)).reshape(-1, rg_rows, self.n_cols // 8)
+            c_nv_np = np.ascontiguousarray(c_nv).view(np.uint32).reshape(-1, rg_rows, self.n_cols // 8)
             slab_by_fid[7] = (c_nv_np, np.zeros((1, 64), dtype=np.float16))
         codes_parts, scales_parts = [], []
         fid_code_base, fid_scale_base, fid_wpr = {}, {}, {}
@@ -3014,6 +3018,12 @@ class UnifiedMoESide:
             self._nv_args = []
             self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
+
+    def nv_mask(self, eids: mx.array) -> mx.array | None:
+        """One native-format flag per route; a pruned route may have ID 0xffffffff."""
+        if not self.has_nvfp4:
+            return None
+        return (self.exp_fid[mx.minimum(eids, self.n_experts - 1)] == FMT_ID["nvfp4"])[:, None]
 
     def __call__(
         self,
@@ -6270,39 +6280,25 @@ def _make_embed_lookup_kernel():
     if (j >= 2304u) return;
     const uint tok = (uint)ids[t];
     const uint pos = inv_order[tok];
-    // Find bucket (<= 8 buckets)
     const uint nb = meta[0];
     uint bi = 0u;
     while (bi + 1u < nb && pos >= b_hi[bi]) bi++;
-    const device uint* d = b_dims + bi * 6u; // [fid, k, wpr, c_off, s_off, l_off]
-    const uint fid = d[0], k = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5];
-    const uint r = pos - ((bi == 0u) ? 0u : b_hi[bi - 1u]);
-    const float sc = (float)scales[s_off + r];
-    const device uint* p = codes + c_off + (ulong)r * wpr;
-    float v = 0.0f;
-    if (fid == 10u) { // lm6: 4 cols = 3 bytes -> bit offset = j * 6
-        const uint bit = j * 6u, wi = bit >> 5, off = bit & 31u;
-        uint s = p[wi] >> off;
-        if (off + 6u > 32u) s |= p[wi + 1u] << (32u - off);
-        v = (float)levels[l_off + (s & 63u)];
-    } else if (fid == 11u) { // lm8
-        const uint wi = j >> 2, off = (j & 3u) * 8u;
-        v = (float)levels[l_off + ((p[wi] >> off) & 255u)];
-    } else { // RowTrellisCode (rtr1..rtr4: g=1, L=12)
-        const uint bit = (2303u - j) * k, wi = bit >> 5, off = bit & 31u;
-        uint s = p[wi] >> off;
-        if (off + 12u > 32u && wi + 1u < wpr) s |= p[wi + 1u] << (32u - off);
-        s &= 4095u;
-        // Lookup in lut_rtr_flat[fid_idx * 4096 + s] where fid_idx = fid - 3 (rtr1=0, rtr2=1, rtr3=2, rtr4=3)
-        v = (float)rtr_luts[(fid - 3u) * 4096u + s];
-    }
-    q_out[(ulong)t * 2304u + j] = v * sc;
+    const device uint* d = b_dims + bi * 6u;
+    const uint wpr = d[0], row = pos - (bi ? b_hi[bi - 1u] : 0u);
+    const device uint* p = codes + d[1] + (ulong)row * wpr;
+    const uint bit = bit_offsets[bi * 2304u + j], wi = bit >> 5, off = bit & 31u;
+    uint field = p[wi] >> off;
+    if (off && wi + 1u < wpr) field |= p[wi + 1u] << (32u - off);
+    uint index = field & d[3];
+    if (d[4]) index = ((index * HASH_MULT) >> d[4]) * d[5] + j % d[5];
+    q_out[(ulong)t * 2304u + j] = (float)levels[d[2] + index] * (float)scales[pos];
     if (j == 0u) b_idx_out[t] = bi;
     """
     return mx.fast.metal_kernel(
         name="ink_embed_lookup_gpu",
-        input_names=["ids", "inv_order", "b_hi", "b_dims", "codes", "scales", "levels", "rtr_luts", "meta"],
+        input_names=["ids", "inv_order", "b_hi", "b_dims", "codes", "scales", "levels", "bit_offsets", "meta"],
         output_names=["q_out", "b_idx_out"],
+        header=f"#define HASH_MULT {HASH_MULT_HEX}\n",
         source=src,
     )
 
@@ -6315,12 +6311,12 @@ def embed_lookup_gpu(
     codes: mx.array,
     scales: mx.array,
     levels: mx.array,
-    rtr_luts: mx.array,
+    bit_offsets: mx.array,
     nb: int,
 ) -> tuple[mx.array, mx.array]:
     T = int(ids.size)
     return _make_embed_lookup_kernel()(
-        inputs=[ids.reshape(-1).astype(mx.int32), inv_order, b_hi, b_dims, codes, scales, levels, rtr_luts, _u32(nb)],
+        inputs=[ids.reshape(-1).astype(mx.int32), inv_order, b_hi, b_dims, codes, scales, levels, bit_offsets, _u32(nb)],
         grid=(2304, T, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(T, 2304), (T,)],

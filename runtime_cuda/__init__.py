@@ -143,17 +143,25 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
     if drafter is False or drafter == "none":
         drafter = None
+    from .format_metadata import CUSTOM_RTR_FORMATS
     from .inkling.kv_policy import _default_global_kv_mode
     from .inkling.schema import validate_packed_dir
 
     eff_kv = _default_global_kv_mode(global_kv)
     formats = validate_packed_dir(path, deep=False)
     compressed_kv = eff_kv not in ("auto", "fp16")
-    needs_triton = "experts:nvfp4" in formats or compressed_kv
+    triton_formats = CUSTOM_RTR_FORMATS | {"lm4", "lm5", "nvfp4"}
+    triton_features = sorted(
+        name for name in formats if name in {"experts:out_rot", "layer_luts", "packed:safetensors"}
+        or name.rsplit(":", 1)[-1] in triton_formats
+    )
+    needs_triton = bool(triton_features) or compressed_kv
     if engine == "auto":
         engine = "native" if drafter is not None and not needs_triton else "triton"
     if engine == "native" and "experts:nvfp4" in formats:
         raise ValueError("NVFP4 packs require the Triton CUDA engine")
+    if engine == "native" and triton_features:
+        raise ValueError(f"{', '.join(triton_features)} require the Triton CUDA engine")
     if engine == "native" and compressed_kv:
         raise ValueError(f"--global-kv {eff_kv} requires the Triton CUDA engine (--engine triton)")
     if engine == "triton" and drafter is not None:

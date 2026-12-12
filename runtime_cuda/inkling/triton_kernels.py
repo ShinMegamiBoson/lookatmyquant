@@ -1,7 +1,7 @@
 """Triton kernels: fused decode + matmul straight from LookAtMyQuant packed codes.
 
 `packed_matmul` computes `Y[p, r] = scale[e, r] * sum_j X[row(p), j] * Q[e, r, j]` where `Q` is decoded tile by tile
-from trellis codes (`ht*`, `rtr*`) or Lloyd-Max codes (`lm6`, `lm8`) inside the kernel and fed to `tl.dot`.
+from trellis codes (`ht*`, `rtr*`) or 4/5/6/8-bit Lloyd-Max indices inside the kernel and fed to `tl.dot`.
 Rows of `X` are already rotated (`rht_in`). One launch handles either a dense matrix (one "expert") or a set of
 experts with tokens grouped per expert, as in a fused MoE: `block_expert[b]` names the expert of block `b` and
 `block_pairs[b * BLOCK_T + i]` the output row it fills (-1 = padding).
@@ -16,7 +16,7 @@ import triton.language as tl
 
 from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_period_offsets, rtr_wpr
 
-KIND_TRELLIS, KIND_LM8, KIND_LM6, KIND_NVFP4 = 0, 1, 2, 3
+KIND_TRELLIS, KIND_LM8, KIND_LM_PACKED, KIND_NVFP4 = 0, 1, 2, 3
 
 
 @triton.jit
@@ -68,23 +68,25 @@ def _packed_mm_kernel(
                 idx = s
             w = tl.load(LUT + idx * G + (cols % G)[None, :]).to(tl.float32)
         elif KIND == 1:
-            b = tl.load(C + (e * M + rows_c[:, None]) * N + cols[None, :]).to(tl.int32) & 0xFF
+            b = tl.load(C + (e * M + rows_c[:, None]) * N + cols[None, :],
+                        mask=cols[None, :] < N, other=0).to(tl.int32)
             w = tl.load(LEV + e * LEV_STRIDE + b).to(tl.float32)
         elif KIND == 3:  # NVFP4: E2M1 nibble (low first) x E4M3 scale of its 16-weight block
             rbase = e * M + rows_c[:, None]
-            byte = tl.load(C + rbase * (N // 2) + (cols // 2)[None, :]).to(tl.int32) & 0xFF
+            byte = tl.load(C + rbase * (N // 2) + (cols // 2)[None, :], mask=cols[None, :] < N, other=0).to(tl.int32)
             nib = (byte >> ((cols % 2) * 4)[None, :]) & 15
-            sb = tl.load(SB + rbase * (N // 16) + (cols // 16)[None, :]).to(tl.int32) & 0xFF
+            sb = tl.load(SB + rbase * (N // 16) + (cols // 16)[None, :], mask=cols[None, :] < N, other=0).to(tl.int32)
             w = tl.load(LUT + nib) * tl.load(E4M3 + sb)
         else:
-            flat = (e * M + rows_c[:, None]) * N + cols[None, :]  # index of the weight in the row-major code stream
-            grp = flat // 4
-            sub = (flat % 4).to(tl.int32)
-            b0 = tl.load(C + grp * 3).to(tl.int32) & 0xFF
-            b1 = tl.load(C + grp * 3 + 1).to(tl.int32) & 0xFF
-            b2 = tl.load(C + grp * 3 + 2).to(tl.int32) & 0xFF
-            v = b0 | (b1 << 8) | (b2 << 16)
-            q = (v >> (sub * 6)) & 63
+            base = C + (e * M + rows_c[:, None]) * (N * KBITS // 8)
+            bits = cols * KBITS
+            off = (bits // 8)[None, :]
+            shift = (bits % 8)[None, :]
+            lo = tl.load(base + off, mask=cols[None, :] < N, other=0).to(tl.int32)
+            if KBITS != 4:
+                hi = tl.load(base + off + 1, mask=(cols[None, :] < N) & (shift + KBITS > 8), other=0).to(tl.int32)
+                lo |= hi << 8
+            q = (lo >> shift) & ((1 << KBITS) - 1)
             w = tl.load(LEV + e * LEV_STRIDE + q).to(tl.float32)
         x = tl.load(X + xrow[:, None] * stride_x + cols[None, :],
                     mask=t_valid[:, None] & (cols[None, :] < N), other=0.0).to(tl.float32)
@@ -94,7 +96,8 @@ def _packed_mm_kernel(
         if PRECISE:  # x = xh + xl and w = wh + wl in two float16 parts each: ~float32 products on tensor cores
             xl = (x - xh.to(tl.float32)).to(tl.float16)
             acc = tl.dot(xl, tl.trans(wh), acc)
-            if KIND == 1 or KIND == 2:  # trellis tables and NVFP4 products are exact in float16; Lloyd-Max levels are float32
+            # Lloyd-Max levels and layer-local trellis tables can be stored in full precision.
+            if KIND == 1 or KIND == 2 or (KIND == 0 and LUT.dtype.element_ty == tl.float32):
                 wl = (w - wh.to(tl.float32)).to(tl.float16)
                 acc = tl.dot(xh, tl.trans(wl), acc)
 
@@ -170,8 +173,9 @@ def packed_matmul(
         lev = lut_arg
         sb, scales = scales, levels  # block scales via SB; the per-expert outer scale takes S's place
     elif fmt.startswith("lm"):
-        kind = KIND_LM8 if fmt == "lm8" else KIND_LM6
+        kind = KIND_LM8 if fmt == "lm8" else KIND_LM_PACKED
         kbits, g, K, hm = int(fmt[2:]), 1, 2, 0
+        codes = codes.view(torch.uint8)
         lev = levels.reshape(-1, levels.shape[-1]) if levels.dim() > 1 else levels[None]
         lev_stride, lut_arg, wpr = lev.shape[-1] if lev.shape[0] > 1 else 0, lev, 0
     else:

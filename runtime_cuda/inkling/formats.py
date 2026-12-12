@@ -7,13 +7,13 @@ A port of the format as `runtime_mlx/inkling/kernels.py` and `model.py` define i
   the 4,096-entry table directly. For a fixed-width hashed group ending at column `last`, the state starts at
   `(n - 1 - last) * k` and indexes the table via `(state * 0x9E3779B1 mod 2^32) >> (32 - log2 K)`.
   Both decoders multiply the table values by the row scale in float32.
-- Lloyd-Max codes (`lm6`, `lm8`): one index per weight, row-major; `lm6` packs 4 indices into 3 bytes. The value is
+- Lloyd-Max codes (`lm4`, `lm5`, `lm6`, `lm8`): one index per weight in a little-endian bit stream. The value is
   `levels[idx]` times the row scale.
 - NVFP4 experts (format id 7, upstream 5106923): row-major E2M1 nibbles, low nibble first (`[E, m, n/2]` uint8), one
   E4M3 scale byte per 16 weights (`[E, m, n/16]`) and one float32 outer scale per expert. They read the activation
   WITHOUT the Hadamard rotation that trellis experts get.
 - Randomized Hadamard transforms: a linear computes `y = rht_out(rht_in(x, signs_in) @ Q.T, signs_out)`, with the
-  output rotation only when the meta says `out_rot`. Experts and the LM head use only the input rotation.
+  output rotation when requested. Trellis experts optionally rotate their outputs before activation or combination.
 
 Everything here is plain PyTorch and meant to be exact, not fast.
 """
@@ -185,7 +185,7 @@ def lm_indices(codes: torch.Tensor, m: int, n: int, k: int) -> torch.Tensor:
         wi, off = bp >> 5, bp & 31
         pair = u[:, wi] | (u[:, wi + 1] << 32)
         return (pair >> off) & 31
-    c = codes.reshape(-1).to(torch.int64) & 0xFF
+    c = codes.reshape(-1).view(torch.uint8).to(torch.int64)
     if k == 8:
         return c.reshape(m, n)
     if k == 4:

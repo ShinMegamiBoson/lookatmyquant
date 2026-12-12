@@ -56,9 +56,15 @@ def normalized_hadamard(size: int) -> np.ndarray:
 
 
 # Inkling's on-disk IDs. Qwen4 packs have a separate numbering in qwen4/codec.py.
-ID_TO_FMT = {0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4"}
+ID_TO_FMT = {
+    0: "ht1", 1: "ht2", 2: "ht3", 3: "rtr1", 4: "rtr2", 5: "rtr3", 6: "rtr4",
+    8: "rtr1p5", 9: "rtr2p25", 10: "rtr2p5", 11: "rtr2p75", 12: "rtr3p5", 13: "rtr5",
+}
 NVFP4_FID = 7  # experts only; not a trellis format, so not in ID_TO_FMT / FMT_PARAMS
 EXPERT_FIDS = {**ID_TO_FMT, NVFP4_FID: "nvfp4"}
+# Lloyd-Max matrices use named buckets on disk and distinct dispatch IDs in the dense kernels.
+FMT_ID = {fmt: fid for fid, fmt in EXPERT_FIDS.items()}
+FMT_ID.update(lm4=14, lm5=15, lm6=16, lm8=17)
 # fmt -> (average bits per weight, weights per state, table entries, hash multiplier)
 FMT_PARAMS = {
     "ht1": (1, 4, 512, HASH_MULT_U32),
@@ -67,6 +73,15 @@ FMT_PARAMS = {
     **{fmt: (steps[0] if len(steps) == 1 else sum(steps) / len(steps), 1, 4096, 0)
        for fmt, steps in PERIODIC_RTR_KSEQ.items()},
 }
+
+
+def embedded_lut_format(key: str) -> str | None:
+    """Resolve a layer tensor named lut_<format> or luts.<format>."""
+    for prefix in ("lut_", "luts."):
+        if key.startswith(prefix):
+            fmt = key[len(prefix):]
+            return fmt if fmt in FMT_PARAMS else None
+    return None
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 

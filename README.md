@@ -37,34 +37,38 @@ Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the outpu
 
 ### Inkling-2-Mini (3.9 GB to 12.8 GB, plus 3.9+5.6 GB flash split)
 
-Six all-in-memory builds and one memory-and-disk flash split of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active, 18.89 GB of native text weights / 52.8 GB in BF16) spanning 8 GB phones up to BF16 teacher parity. They combine 4 KB SRAM hashed block-vector trellis codes, row trellis codes, per-row-group Fisher outlier allocation, exact native `NVFP4` passthrough on the highest-sensitivity expert buckets at 8.9–12.8 GB, and chat-templated proximal polish (v5).
+Six all-in-memory versions (`3.9 GB` to `12.8 GB`) and one mobile memory-and-disk split (`3.9+5.6 GB`) of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B parameters, 5.4B active across 48 logical layer visits, 18.89 GB native text weights) compiled with LookAtMyQuant v4 (`lookatmyquant >= 0.8.0`). All six all-in-memory tiers pack cleanly into `.safetensors` with zero steering-adapter overhead, retain the untouched 636.6 MB BF16 vision tower, and run natively on Apple Silicon (MLX) and NVIDIA CUDA with optional lossless speculative decoding via the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter).
 
-All six all-in-memory builds were evaluated directly on the shipped packed artifacts against the BF16 teacher (`max_new_tokens = 1,536`, greedy, `reasoning_effort="none"`) on `openai/gsm8k` (`test[:200]`), all 164 `openai/openai_humaneval` problems (strict `<|content_text|>` execution), and 13-language / 6-class chat-templated KL divergence windows. At low bit rates, most remaining HumanEval misses happen when long `<|content_thinking|>` traces exhaust the 1,536-token limit before answering; passing `--max-thinking-tokens 960` closes thinking cleanly at a sentence or newline boundary so the model finishes its answer. Below, unmodified → cap 960 shows scores without and with that cap:
+All six builds share one 24-layer, 48-visit candidate library with 4 KB SRAM hashed block-vector and row-trellis codes, loop-aware Hessians across all three recurrent passes of layers 6–17, and exact native `NVFP4` passthrough on high-sensitivity expert buckets at `8.9–12.8 GB`, allocated under exact byte budgets by multi-visit Rate-Constrained Optimization (RCO). Because three recurrent loop passes magnify quantization error below two bits per weight, the `5.4 GB`, `4.7 GB`, and `3.9 GB` builds add a 160-step zero-byte distillation pass (`qad_spine`) over continuous spine parameters, bounded MoE routers, and existing FP16 row scales while freezing all quantized codes.
 
-| Build | Text size (GB) | Bits per parameter | Raw KL (English / 13-lang, nats) | 6-class KL (nats) | GSM8K (200) | HumanEval (164) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Original BF16 teacher** | 18.89 | 5.80 | 0.0000 / 0.0000 | 0.0000 | 94.0% → 94.5% | 89.6% → 97.0% |
-| **[12.8 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB)** | 12.74 | 3.92 | 0.0084 / 0.0209 | 0.0465 | 94.5% → 96.0% | 90.9% → 95.7% |
-| **[11.2 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB)** | 11.16 | 3.43 | 0.0131 / 0.0315 | 0.0461 | 95.0% → 97.5% | 88.4% → 95.1% |
-| **[8.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB)** | 8.85 | 2.72 | 0.0278 / 0.0628 | 0.0530 | 95.0% → 96.5% | 84.8% → 94.5% |
-| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.0859 / 0.2659 | 0.1440 | 92.5% → 93.5% | 76.8% → 85.4% |
-| **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1179 / 0.3731 | 0.1668 | 90.5% → 94.5% | 67.1% → 78.0% |
-| **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2189 / 0.6058 | 0.2329 | 86.5% → 88.5% | 59.2% → 70.7% |
+That single compiler refresh cuts 13-language KL divergence by 21% to 38% across every tier relative to the earlier v5 releases while dropping their 121.8 MB steering adapters:
 
-All six keep the untouched 637 MB BF16 vision tower (4/4 visual question answering) and run through `lamq` with unified Metal kernels (including SpecEvolve-optimized Metal 4 kernels on Apple M5) and optional lossless speculative decoding using the 179 MB [4-bit DSpark drafters](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter). The updated default drafter is jointly distilled across 12.8 GB and 5.4 GB with an embedded 32,768-token empirical frequency shortlist (+22.9% offline 8-token block acceptance on 12.8 GB and +20.0% on 5.4 GB over stock), and `lamq` defaults to lossless Bayes-optimal EAGLE-2 adaptive trees up to `T=16` with 32-token suffix copy (+5.7% to +6.2% faster paired 7-domain decoding on Apple M5 Max with identical greedy output). Baseline card timings measured on an Apple M5 Max with the drafter loaded:
+| Build | Text size (GB) | Bits per parameter | General English KL (nats) | 13-Language KL (nats) | 6-Class Templated KL (nats) | Held-Out Thinking KL (nats) | Method |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Original BF16 teacher** | 18.89 | 5.80 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | Untouched teacher |
+| **[12.8 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB)** | 12.74 | 3.91 | 0.0106 | **0.0159** | 0.0597 | **0.0101** | One-shot v4 RCO + NVFP4 |
+| **[11.2 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB)** | 11.16 | 3.42 | 0.0166 | **0.0243** | 0.0741 | **0.0151** | One-shot v4 RCO + NVFP4 |
+| **[8.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB)** | 8.85 | 2.72 | 0.0348 | **0.0497** | 0.0930 | **0.0296** | One-shot v4 RCO + NVFP4 |
+| **[5.4 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB)** | 5.38 | 1.65 | 0.1169 | **0.1657** | 0.1591 | **0.1107** | v4 RCO + 160-step zero-byte QAD |
+| **[4.7 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB)** | 4.72 | 1.45 | 0.1735 | **0.2518** | 0.1987 | **0.1506** | v4 RCO + 160-step zero-byte QAD |
+| **[3.9 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB)** | 3.85 | 1.18 | 0.2590 | **0.3935** | 0.2467 | **0.2469** | v4 RCO + 160-step zero-byte QAD |
 
-| Build | Active / peak RAM (GB) | Prefill (T=512) | Serial | Drafted (math / code) | Notes |
-|---|---:|---:|---:|---:|---|
-| **12.8 GB** | 12.73 / 13.51 | 1,556 tok/s | 53.8 tok/s | 125.9 / 75.5 tok/s | Teacher parity (16/16 16k recall) |
-| **11.2 GB** | 11.14 / 11.97 | 1,540 tok/s | 53.1 tok/s | 116.9 / 87.7 tok/s | Highest cap-960 mean (96.3%) |
-| **8.9 GB** | 8.84 / 9.68 | 1,784 tok/s | 56.0 tok/s | 139.7 / 96.2 tok/s | 15/16 16k recall |
-| **5.4 GB** | 5.34 / 6.41 | 1,552 tok/s | 66.3 tok/s | 115.5 / 105.0 tok/s | Best sub-2 bpp quality |
-| **4.7 GB** | 4.67 / 5.75 | 1,497 tok/s | 68.3 tok/s | 126.3 / 100.3 tok/s | Fits 12 GB iPhones with drafter |
-| **3.9 GB** | 3.81 / 4.91 | 1,353 tok/s | 75.2 tok/s | 118.3 / 96.3 tok/s | Fits 8 GB devices with drafter |
+On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-token budget, `temp = 1.0`), non-thinking tasks, 16K multi-needle recall, and vision, the `5.4 GB` v4 build solves **938 / 1,206 items (77.8%)** versus **766 / 1,206 (63.5%)** for v5 (`+211` wins / `-39` losses, paired sign test `p = 9.6e-30`), lifting AIME from `10.0%` to `48.3%`, GPQA from `18.7%` to `46.0%`, MMLU-Pro from `58.0%` to `74.5%`, MATH-500 from `62.0%` to `77.5%`, and restoring `16 / 16` 16K recall. Compared with Majorana-1 (`5.59 GB`, full end-to-end QAT), `5.4 GB` v4 is `214 MB` smaller, cuts 13-language KL divergence in half (`0.1657` vs `0.3310` nats), ties AIME (`48.3%`), and edges ahead on MMLU-Pro (`74.5%` vs `73.0%`):
 
-Each model's Hugging Face card has per-class KL divergence and 16k recall breakdowns.
+| Suite (Items) | Untouched BF16 (18.89 GB) | LookAtMyQuant v4 5.4 GB (5.38 GB) | Previous v5 5.4 GB (5.38 GB) | Majorana-1 (5.59 GB) |
+|---|---:|---:|---:|---:|
+| **AIME (60, high effort)** | 53.3% (32/60) | **48.3% (29/60)** | 10.0% (6/60) | 48.3% (29/60) |
+| **MATH-500 (200, high effort)** | 77.0% (154/200) | **77.5% (155/200)** | 62.0% (124/200) | 78.0% (156/200) |
+| **GPQA (198, high effort)** | 57.6% (114/198) | **46.0% (91/198)** | 18.7% (37/198) | 54.0% (107/198) |
+| **HumanEval (164, high effort)** | 97.6% (160/164) | **92.1% (151/164)** | 83.5% (137/164) | 96.3% (158/164) |
+| **MMLU-Pro (200, high effort)** | 75.5% (151/200) | **74.5% (149/200)** | 58.0% (116/200) | 73.0% (146/200) |
+| **GSM8K (200, no thinking)** | 96.0% (192/200) | **96.0% (192/200)** | 93.5% (187/200) | 97.0% (194/200) |
+| **HumanEval (164, no thinking)** | 97.0% (159/164) | **92.1% (151/164)** | 86.0% (141/164) | 93.9% (154/164) |
+| **16K Multi-Needle Recall (16)** | 100.0% (16/16) | **100.0% (16/16)** | 87.5% (14/16) | 100.0% (16/16) |
+| **Vision VQA (4)** | 100.0% (4/4) | **100.0% (4/4)** | 100.0% (4/4) | 100.0% (4/4) |
+| **Total Solved (1,206)** | **81.4% (982/1,206)** | **77.8% (938/1,206)** | 63.5% (766/1,206) | 79.9% (964/1,206) |
 
-**Memory-and-disk flash split ([3.9+5.6 GB](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB)):** Packs 1,059 hot experts and all dense layers into **3.9 GB of RAM** (3.88 GB total including a 256 MB cold-expert LRU cache and 16K key–value cache) and streams the remaining **5.6 GB** (5.37 GB cold experts and 0.23 GB layer-18 flash memory, plus 0.46 GB memory-mapped int8 embeddings and 14.2 MB dual mode-switched `effort = 0` routers; 9.46 GB total download) on demand from flash storage. Trained flash-aware routers and layer-18 flash memory cut cold reads 3× (100.7 → 33.8 MB/token) while keeping **78.78%** high-effort macro-4 accuracy (**96.5%** of 52.8 GB BF16, vs. 46.68% for all-in-RAM 3.9 GB) and **100% (16/16)** 16K multi-needle recall. Runs natively in both `runtime_mlx` (macOS) and [`runtime_swift`](runtime_swift/README.md) (**8.5–11.0 tok/s**, **1.59–3.56 s** time to first token, **3.84 GB** peak RAM on iPhone Air, matching macOS MLX 304/304 tokens exact).
+The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
 ### Sovereign (Inkling-2-Mini, 12.8 GB)
 

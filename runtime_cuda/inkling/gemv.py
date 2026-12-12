@@ -688,12 +688,13 @@ class MoESideGEMV:
     """One device-side dispatch for up to eight trellis slabs and an optional NVFP4 slab."""
 
     # For older routing tensors, index 4 still selects NVFP4 when there are at most four trellis slabs.
-    NV_SLAB = 8
+    MAX_SLABS = 8
+    NV_SLAB = MAX_SLABS
 
     def __init__(self, slabs, slab_of: torch.Tensor, loc_of: torch.Tensor, m: int, n: int, BLOCK_M: int | None = None,
                  BLOCK_C: int | None = None, nvfp4=None, num_warps: int | None = None, num_stages: int | None = None,
                  groups: int = 1):
-        assert len(slabs) <= self.NV_SLAB and (slabs or nvfp4 is not None)
+        assert len(slabs) <= self.MAX_SLABS and (slabs or nvfp4 is not None)
         bm, bc, nwarp, nst = tuning_for(slab_of.device).gemv_cfg("moe")
         self.m, self.n, self.BLOCK_M, self.BLOCK_C = m, n, BLOCK_M or bm, BLOCK_C or bc
         self.groups = groups
