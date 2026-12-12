@@ -118,15 +118,37 @@ _rot_masked = mx.fast.metal_kernel(name="lamq_rot_masked", input_names=["x", "s"
                                    output_names=["y"], source="#define LAMQ_ROT_MASKED\n" + _ROT_SRC)
 
 
+@lru_cache(maxsize=128)
+def _rot_dims(n, A, p, srows):
+    return mx.array([n, A, p, srows], dtype=mx.uint32)
+
+
 def rot_apply(x, s, Pm, A, p, transpose, mask=None):
     """Rotate x (..., n) with signs (n,) or (slices, n). An optional boolean per vector bypasses rotation when false."""
     n = x.shape[-1]
     shp = x.shape
     nvec = int(np.prod(shp[:-1])) if len(shp) > 1 else 1
+    if not nvec:
+        return x.astype(mx.float32)
     srows = 1 if s.ndim == 1 else s.shape[0]
     buf, maxn = mx.float32, 8192  # threadgroup memory is 32 KB; larger rotations use the compiled path
-    dims = mx.array([n, A, p, srows], dtype=mx.uint32)
-    inputs = [x.astype(mx.float32).reshape(nvec, n), s.astype(mx.float32), Pm, dims]
+    x = x.astype(mx.float32).reshape(nvec, n)
+    s = s.astype(mx.float32)
+    if mx.default_device() != mx.gpu or n > maxn:
+        if srows > 1 and srows != nvec:
+            s = s[mx.arange(nvec) % srows]
+        if p == 1:
+            # The CPU compiler rounds a captured 1/sqrt(n) constant. Let the
+            # transform normalize internally to keep the full float32 scale.
+            y = mx.hadamard_transform(x if transpose else x * s)
+            if transpose:
+                y = y * s
+        else:
+            y = _rot_fn(A, p, n, transpose)(x, s, Pm.reshape(p, p))
+        if mask is not None:
+            y = mx.where(mask.reshape(nvec, 1), y, x)
+        return y.reshape(shp)
+    inputs = [x, s, Pm, _rot_dims(n, A, p, srows)]
     kernel = _rot
     if mask is not None:
         inputs.append(mask.reshape(nvec))
@@ -134,6 +156,115 @@ def rot_apply(x, s, Pm, A, p, transpose, mask=None):
     y = kernel(inputs=inputs, template=[("BUF", buf), ("MAXN", maxn), ("TRANSPOSE", int(transpose))],
                grid=(256 * nvec, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(nvec, n)], output_dtypes=[mx.float32])[0]
     return y.reshape(shp)
+
+
+_ROT_POW2_WIDTHS = (256, 512, 1024, 2048, 4096, 8192)
+
+# Keep the low-to-high butterfly order of _ROT_SRC. Each SIMD group transforms
+# 32*R adjacent values. After the barrier a thread owns one column across all
+# C groups, so all remaining butterflies are local to that thread.
+_ROT_POW2_SRC = """
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup;
+    constexpr uint NT = 32 * C, R = N / NT;
+    const uint base = simdgroup_index_in_threadgroup * (32 * R) + lane;
+    const uint srows = s_ndim == 1 ? 1 : s_shape[0];
+    const uint sb = (row % srows) * N;
+    threadgroup float buf[N];
+    float a[R];
+    #pragma unroll
+    for (uint j = 0; j < R; ++j) {
+        const uint i = base + 32 * j;
+        const float v = rot_read(x, row, N, i);
+        a[j] = TRANSPOSE ? v : v * float(s[sb + i]);
+    }
+    #pragma unroll
+    for (uint h = 1; h < 32; h <<= 1) {
+        #pragma unroll
+        for (uint j = 0; j < R; ++j) {
+            const float other = simd_shuffle_xor(a[j], (ushort)h);
+            a[j] = (lane & h) ? other - a[j] : a[j] + other;
+        }
+    }
+    rot_butterflies(a);
+    #pragma unroll
+    for (uint j = 0; j < R; ++j) buf[base + 32 * j] = a[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float norm = rsqrt(float(N));
+    #pragma unroll
+    for (uint k = 0; k < R / C; ++k) {
+        const uint col = tid + k * NT;
+        float b[C];
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) b[j] = buf[col + 32 * R * j];
+        rot_butterflies(b);
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            const uint i = col + 32 * R * j;
+            // Preserve the sign of zero from the reference's 0 + value * Pm[0].
+            const float v = (0.0f + b[j]) * norm;
+            const float out = TRANSPOSE ? v * float(s[sb + i]) : v;
+            if constexpr (OUT_HALF) y[row * N + i] = half(out);
+            else y[row * N + i] = out;
+        }
+    }
+"""
+
+_ROT_POW2_HEADER = """
+    template <uint K>
+    inline void rot_butterflies(thread float (&a)[K]) {
+        #pragma unroll
+        for (uint h = 1; h < K; h <<= 1) {
+            #pragma unroll
+            for (uint j = 0; j < K; ++j) if (!(j & h)) {
+                const float u = a[j], w = a[j | h];
+                a[j] = u + w;
+                a[j | h] = u - w;
+            }
+        }
+    }
+"""
+
+
+def _make_rot_pow2_kernel(name, read):
+    return mx.fast.metal_kernel(
+        name=name, input_names=["x", "s"], output_names=["y"],
+        source=_ROT_POW2_SRC, header=_ROT_POW2_HEADER + read,
+    )
+
+
+_rot_pow2 = _make_rot_pow2_kernel("lamq_rot_pow2", """
+    template <typename T>
+    inline float rot_read(const device T* x, uint row, uint n, uint i) {
+        return float(x[row * n + i]);
+    }
+""")
+
+
+def _launch_rot_pow2(kernel, x, s, n, transpose, out_half):
+    # Largest power of two C with 32*C*C <= N, so R/C is one or two.
+    groups = 1 << ((n.bit_length() - 6) // 2)
+    threads = 32 * groups
+    shape = (*x.shape[:-1], n)
+    dtype = mx.float16 if out_half else mx.float32
+    if not x.size:
+        return mx.zeros(shape, dtype)
+    return kernel(
+        inputs=[x, s], template=[("N", n), ("C", groups), ("TRANSPOSE", transpose), ("OUT_HALF", out_half)],
+        grid=(threads * (x.size // x.shape[-1]), 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[shape], output_dtypes=[dtype],
+    )[0]
+
+
+def rot_pow2_apply(x, s, transpose=False, out_half=False):
+    """Rotate power-of-two vectors, reading the activation dtype directly on Metal."""
+    n = x.shape[-1]
+    if n in _ROT_POW2_WIDTHS and mx.default_device() == mx.gpu:
+        return _launch_rot_pow2(_rot_pow2, x, s, n, transpose, out_half)
+    if n & (n - 1):
+        raise ValueError(f"expected a power-of-two width, got {n}")
+    y = rot_apply(x, s, mx.ones((1,), mx.float32), n, 1, transpose)
+    return y.astype(mx.float16) if out_half else y
 
 
 _MANY_SRC = """

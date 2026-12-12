@@ -15,7 +15,7 @@ import json
 import math
 import time
 import weakref
-from functools import lru_cache
+from functools import lru_cache, partial
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
@@ -61,8 +61,11 @@ from ..inkling.fast_kernels import (
     _make_unified_moe_kernel,
     _moe_kernel_fids,
     _moe_scalar_fids,
+    _run_moe_prefill,
     _u32,
+    _use_moe_prefill_mpp,
     build_fast_luts,
+    compute_moe_sorted_offsets,
 )
 from ..inkling.kernels import trellis_dense_matmul
 from ..inkling.model import logits_to_probs
@@ -70,7 +73,8 @@ from ..inkling.model import logits_to_probs
 if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
 
-_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
+_LM_DENSE_FMTS = {"lm5", "lm6", "lm8"}
+_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, *_LM_DENSE_FMTS}
 _FAST_MOE_FMTS = {*PERIODIC_RTR_KSEQ, "nvfp4r"}
 
 _E2M1_MX: mx.array | None = None
@@ -94,9 +98,13 @@ def _u32_view(arr: mx.array, m: int) -> mx.array:
 _ROT_P_CACHE: dict[tuple[int, bool], tuple[int, int, mx.array]] = {}
 
 
-def _rot_apply_vec(x: mx.array, signs: mx.array, transpose: bool = False, mask: mx.array | None = None) -> mx.array:
+def _rot_apply_vec(
+    x: mx.array, signs: mx.array, transpose: bool = False, mask: mx.array | None = None, out_half: bool = False,
+) -> mx.array:
     """Single-launch Metal normalized randomized Hadamard (`x`: `[..., n]`, `signs`: `[n]` or `[S, n]`)."""
     n = x.shape[-1]
+    if mask is None and n in L._ROT_POW2_WIDTHS:
+        return L.rot_pow2_apply(x, signs, transpose, out_half)
     key = (n, transpose)
     ent = _ROT_P_CACHE.get(key)
     if ent is None:
@@ -107,7 +115,8 @@ def _rot_apply_vec(x: mx.array, signs: mx.array, transpose: bool = False, mask: 
         Pm = mx.array((P.T if transpose else P).reshape(-1))
         ent = _ROT_P_CACHE[key] = (A, p, Pm)
     A, p, Pm = ent
-    return L.rot_apply(x.astype(mx.float32), signs.astype(mx.float32), Pm, A, p, transpose, mask)
+    y = L.rot_apply(x, signs, Pm, A, p, transpose, mask)
+    return y.astype(mx.float16) if out_half else y
 
 
 def _rotate_expert_output(y, eids, signs, mask):
@@ -125,6 +134,97 @@ def _block16_rht_in_mx(x: mx.array, s_blk: mx.array) -> mx.array:
     else:
         xb = x.astype(mx.float32).reshape(-1, n // 16, 16) * s_blk.astype(mx.float32)[None, None, :]
     return (xb @ H16.T).reshape(orig)
+
+
+_q4_group_sum_k = mx.fast.metal_kernel(
+    name="q4_group_sum", input_names=["x"], output_names=["out"],
+    source="""
+        #pragma clang fp contract(off)
+        uint row = threadgroup_position_in_grid.x;
+        uint base = row * D + 4 * thread_index_in_threadgroup;
+        threadgroup float buf[D / 128];
+        float sum = 0.f;
+        for (uint j = 0; j < 4; ++j) {
+            float a = float(x[base + j]);
+            sum += a * a;
+        }
+        sum = simd_sum(sum);
+        uint lane = thread_index_in_simdgroup;
+        if (lane == 0) buf[simdgroup_index_in_threadgroup] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdgroup_index_in_threadgroup == 0) {
+            sum = simd_sum(lane < D / 128 ? buf[lane] : 0.f);
+            if (lane == 0) out[row] = sum;
+        }
+    """,
+)
+
+
+@mx.compile
+def _q4_group_norm(x, weight, eps, group_size):
+    # Read four values per thread in MLX reduction order, without writing
+    # expanded FP32 activations or their squares. Let MLX apply its own
+    # reciprocal and rsqrt so the last BF16 rounding matches mx.mean.
+    sums = _q4_group_sum_k(
+        inputs=[x], template=[("D", group_size)],
+        grid=(x.size // 4, 1, 1), threadgroup=(group_size // 4, 1, 1),
+        output_shapes=[(x.size // group_size, 1)], output_dtypes=[mx.float32],
+    )[0]
+    xg = x.astype(mx.float32).reshape(-1, group_size)
+    out = (xg * mx.rsqrt(sums * (1.0 / group_size) + eps)).reshape(x.shape)
+    return (out * (1.0 + weight.astype(mx.float32))).astype(x.dtype)
+
+
+_q4_hc_mix_k = mx.fast.metal_kernel(
+    name="q4_hc_mix", input_names=["x", "gate"], output_names=["out"],
+    source="""
+        #pragma clang fp contract(off)
+        uint t = thread_position_in_grid.x;
+        uint base = (t / H) * (4 * H) + t % H;
+        ACT total = ACT(0);
+        for (uint i = 0; i < 4; ++i) {
+            uint idx = base + i * H;
+            ACT g = gate[idx];
+            const auto z = 1 / (1 + metal::precise::exp(metal::abs(g)));
+            ACT w = g < 0 ? z : 1 - z;
+            ACT v = w * x[idx];
+            total += v;
+        }
+        out[t] = ACT(total * ACT(0.25f));
+    """,
+)
+
+
+def _q4_hc_mix(gate, x, h):
+    return _q4_hc_mix_k(
+        inputs=[x, gate], template=[("H", h), ("ACT", x.dtype)],
+        grid=(x.size // 4, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(*x.shape[:-1], h)], output_dtypes=[x.dtype],
+    )[0]
+
+
+_q4_moe_sum_k = mx.fast.metal_kernel(
+    name="q4_moe_sum", input_names=["x", "weights", "shared"], output_names=["out"],
+    source="""
+        #pragma clang fp contract(off)
+        uint t = thread_position_in_grid.x;
+        uint row = t / H;
+        uint base = row * (8 * H) + t % H;
+        float total = 0.f;
+        for (uint i = 0; i < 8; ++i) {
+            total += x[base + i * H] * weights[row * 8 + i];
+        }
+        out[t] = ACT(total) + shared[t];
+    """,
+)
+
+
+def _q4_moe_sum(x, weights, shared):
+    return _q4_moe_sum_k(
+        inputs=[x, weights, shared], template=[("H", shared.shape[-1]), ("ACT", shared.dtype)],
+        grid=(shared.size, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[shared.shape], output_dtypes=[shared.dtype],
+    )[0]
 
 
 @mx.compile
@@ -146,6 +246,8 @@ def _rms_norm_group_c(x: mx.array, weight: mx.array, eps: float, group_size: int
 
 
 def qwen4_rms_norm_mx(x: mx.array, weight: mx.array, eps: float = 1e-6, group_size: int | None = None) -> mx.array:
+    if group_size == 2048 and mx.default_device() == mx.gpu:
+        return _q4_group_norm(x, weight, eps, group_size)
     if group_size is not None:
         return _rms_norm_group_c(x, weight, eps, group_size)
     return _rms_norm_plain_c(x, weight, eps)
@@ -181,9 +283,16 @@ def _hc_silu_div_c(x: mx.array, inv_c: float) -> mx.array:
 
 
 @mx.compile
-def _hc_mix_c(up_out: mx.array, h_norm: mx.array, hc_count: int, hidden_size: int) -> mx.array:
+def _hc_mix_reference(up_out: mx.array, h_norm: mx.array, hc_count: int, hidden_size: int) -> mx.array:
     w = mx.sigmoid(up_out).reshape(*h_norm.shape[:-1], hc_count, hidden_size)
     return mx.mean(w * h_norm.reshape(*h_norm.shape[:-1], hc_count, hidden_size), axis=-2)
+
+
+def _hc_mix_c(up_out, h_norm, hc_count, hidden_size):
+    if (hc_count == 4 and h_norm.dtype == up_out.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu):
+        return _q4_hc_mix(up_out, h_norm, hidden_size)
+    return _hc_mix_reference(up_out, h_norm, hc_count, hidden_size)
 
 
 @mx.compile
@@ -199,6 +308,28 @@ def _hc_combine_c(hyper_in: mx.array, delta: mx.array, inj: mx.array) -> mx.arra
 @mx.compile
 def _pc_swiglu_c(gu: mx.array, inter: int) -> mx.array:
     return nn.silu(gu[..., :inter]) * gu[..., inter:]
+
+
+_qwen4_swiglu_rht512_k = L._make_rot_pow2_kernel("qwen4_swiglu_rht512", """
+    template <typename T>
+    inline float rot_read(const device T* gu, uint row, uint n, uint i) {
+        const uint idx = row * (2 * n) + i;
+        const T g = gu[idx];
+        // Match MLX Sigmoid and round each product in the activation dtype.
+        const auto z = 1 / (1 + metal::exp(metal::abs(g)));
+        const T sigmoid = g < 0 ? z : 1 - z;
+        const T silu = g * sigmoid;
+        const T mid = silu * gu[idx + n];
+        return float(mid);
+    }
+""")
+
+
+def _qwen4_swiglu_rht512(gu: mx.array, signs: mx.array) -> mx.array:
+    """Fuse SwiGLU and signed rotation of each expert slot into one half-precision output."""
+    if mx.default_device() == mx.gpu and gu.shape[-1] == 1024:
+        return L._launch_rot_pow2(_qwen4_swiglu_rht512_k, gu, signs, 512, False, True)
+    return _rot_apply_vec(_pc_swiglu_c(gu, gu.shape[-1] // 2), signs, out_half=True)
 
 
 @mx.compile
@@ -245,70 +376,120 @@ def _apply_partial_rope_mx(q: mx.array, k: mx.array | None, cos: mx.array, sin: 
     return _rope_pair_c(q, k, cos, sin, axis)
 
 
-# ---------------------------------------------------------------------------
-# 3-kernel fused Metal GatedDeltaNet for T=1 decode (supports sigmoid & silu)
-# ---------------------------------------------------------------------------
-_QWEN4_GDN_PRE_SRC = """
-    // Fused conv1d(k=4) + SiLU + Q/K L2-norm + conv-state shift for 1 token.
-    // Threadgroup = one head (DK channels). Layout: [Q (HK*DK) | K (HK*DK) | V (HV*DV)].
+# Three Metal launches for GatedDeltaNet, from one-token decode through batched prefill.
+# One threadgroup per (batch, token, head). Round the convolution to activation
+# precision before normalizing Q/K, as in the unfused path.
+_q4_gdn_pre_batch_k = mx.fast.metal_kernel(
+    name="qwen4_gdn_pre_batch",
+    input_names=["qkv", "cs", "w", "ab", "A_exp_neg", "dt_bias"],
+    output_names=["out", "cs_out", "gates"],
+    source="""
     const uint c = thread_position_in_grid.x;
-    const uint head = c / DK;
-    float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c], s3 = qkv[c];
+    const uint t = thread_position_in_grid.y;
+    const uint b = thread_position_in_grid.z;
+    const uint T = qkv_shape[1];
+    const uint row = b * T + t;
+    const uint i = row * CD + c;
+    const uint j = b * 3 * CD + c;
+    const float s0 = t >= 3 ? float(qkv[i - 3 * CD]) : float(cs[j + t * CD]);
+    const float s1 = t >= 2 ? float(qkv[i - 2 * CD]) : float(cs[j + (t + 1) * CD]);
+    const float s2 = t >= 1 ? float(qkv[i - CD]) : float(cs[j + 2 * CD]);
+    const float s3 = float(qkv[i]);
     float v = s0 * w[c] + s1 * w[CD + c] + s2 * w[2 * CD + c] + s3 * w[3 * CD + c];
     v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
-    cs_out[c] = s1;
-    cs_out[CD + c] = s2;
-    cs_out[2 * CD + c] = s3;
-    threadgroup float red[DK / 32];
-    float ss = simd_sum(v * v);
-    if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    ss = 0.0f;
-    for (uint i = 0; i < DK / 32; i++) ss += red[i];
+    if (HIST || t == T - 1) {
+        const uint dst = HIST ? (t * qkv_shape[0] + b) * 3 * CD + c : j;
+        cs_out[dst] = ACT(s1);
+        cs_out[dst + CD] = ACT(s2);
+        cs_out[dst + 2 * CD] = ACT(s3);
+    }
+    const uint head = c / DK;
     if (head < 2 * HK) {
+        threadgroup float red[DK / 32];
+        float ss = simd_sum(v * v);
+        if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ss = 0.0f;
+        for (uint k = 0; k < DK / 32; k++) ss += red[k];
         v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
     }
-    out[c] = v;
-"""
+    out[i] = v;
 
-_QWEN4_GDN_STEP_SRC = """
-    // Fused GDN recurrence for 1 token in registers (zero intermediate state writes).
-    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
-    const uint hv = thread_position_in_grid.z;
+    // Compute each gate once, shared by all DV rows of its value head.
+    if (c < HV) {
+        const uint a = row * 2 * HV + c;
+        const float sp = float(ab[a]) + dt_bias[c];
+        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
+        const uint g = (row * HV + c) * 2;
+        gates[g] = metal::precise::exp(A_exp_neg[c] * softp);
+        gates[g + 1] = 1.0f / (1.0f + metal::precise::exp(-float(ab[a + HV])));
+    }
+    """,
+)
+
+
+@lru_cache(maxsize=None)
+def _q4_gdn_prefill_k(n_states: int):
+    # Separate output buffers let rollback free rejected states immediately.
+    # Long histories use one time-major buffer to stay within Metal's binding limit.
+    states = [f"state_out{i}" for i in range(n_states)]
+    src = """
+    // Each SIMD group owns one row of [B, HV, DV, DK] across the entire sequence.
+    device float* states[] = {STATE_OUTPUTS};
+    constexpr uint buffers = sizeof(states) / sizeof(states[0]);
+    const uint bh = thread_position_in_grid.z;
+    const uint hv = bh % HV;
     const uint hk = hv / (HV / HK);
-    constexpr int n_per_t = DK / 32;
-    const device float* q_ = x + hk * DK;
-    const device float* k_ = x + HK * DK + hk * DK;
-    const uint dk_idx = thread_position_in_threadgroup.x;
-    const uint dv_idx = thread_position_in_grid.y;
-    const device float* i_state = state_in + (hv * DV + dv_idx) * DK;
-    device float* o_state = state_out + (hv * DV + dv_idx) * DK;
-    const float sp = a_p[hv] + dt_bias[hv];
-    const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-    const float g = metal::precise::exp(A_exp_neg[hv] * softp);
-    const float beta = 1.0f / (1.0f + metal::precise::exp(-b_p[hv]));
-    float st[n_per_t];
-    float kv_mem = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-        const uint s_idx = n_per_t * dk_idx + i;
-        st[i] = i_state[s_idx] * g;
-        kv_mem += st[i] * k_[s_idx];
-    }
-    kv_mem = simd_sum(kv_mem);
-    const float delta = (x[2 * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
-    float o = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-        const uint s_idx = n_per_t * dk_idx + i;
-        st[i] = st[i] + k_[s_idx] * delta;
-        o += st[i] * q_[s_idx];
-        o_state[s_idx] = st[i];
-    }
-    o = simd_sum(o);
-    if (thread_index_in_simdgroup == 0) y[hv * DV + dv_idx] = o;
-"""
+    const uint dv = thread_position_in_grid.y;
+    const uint T = buffers > 1 ? buffers : x_shape[1];
+    constexpr uint CD = 2 * HK * DK + HV * DV;
+    constexpr uint N = DK / 32;
+    const uint lane = thread_index_in_simdgroup * N;
+    const uint idx = (bh * DV + dv) * DK + lane;
+    float st[N];
+    for (uint i = 0; i < N; ++i) st[i] = state_in[idx + i];
 
-_QWEN4_GDN_POST_SRC = """
-    // Fused per-head RMSNorm + sigmoid/silu(z) gate for 1 token. Threadgroup = one head (DV).
+    for (uint t = 0; t < T; ++t) {
+        const uint row = (bh / HV) * T + t;
+        const uint h = row * HV + hv;
+        const device float* q = x + row * CD + hk * DK + lane;
+        const device float* k = q + HK * DK;
+        const float v = x[row * CD + 2 * HK * DK + hv * DV + dv];
+        const float g = gates[2 * h], beta = gates[2 * h + 1];
+        float kv_mem = 0.0f;
+        for (uint i = 0; i < N; ++i) {
+            st[i] *= g;
+            kv_mem += st[i] * k[i];
+        }
+        const float delta = (v - simd_sum(kv_mem)) * beta;
+        float o = 0.0f;
+        for (uint i = 0; i < N; ++i) {
+            st[i] += k[i] * delta;
+            o += st[i] * q[i];
+            if (HIST) {
+                if (buffers > 1) states[t][idx + i] = st[i];
+                else states[0][t * x_shape[0] * HV * DV * DK + idx + i] = st[i];
+            }
+        }
+        o = simd_sum(o);
+        if (thread_index_in_simdgroup == 0) y[h * DV + dv] = o;
+    }
+    if (!HIST) {
+        for (uint i = 0; i < N; ++i) states[0][idx + i] = st[i];
+    }
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_gdn_prefill_{n_states}",
+        input_names=["x", "gates", "state_in"],
+        output_names=["y", *states],
+        source=src.replace("STATE_OUTPUTS", ", ".join(states)),
+    )
+
+
+@lru_cache(maxsize=None)
+def _q4_gdn_post_batch_k(eps: float, gate_sigmoid: bool):
+    # Flatten B, T and HV into the grid. Each DV threads normalize one head.
+    src = """
     const uint i = thread_position_in_grid.x;
     const float v = float(ACT(y[i]));
     threadgroup float red[DV / 32];
@@ -317,37 +498,17 @@ _QWEN4_GDN_POST_SRC = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ss = 0.0f;
     for (uint j = 0; j < DV / 32; j++) ss += red[j];
-    const float zz = z[i];
+    const float zz = float(z[i]);
     const float g = GATE_SIGMOID ? (1.0f / (1.0f + metal::precise::exp(-zz))) : (zz / (1.0f + metal::precise::exp(-zz)));
     const ACT norm = ACT(v * metal::precise::rsqrt(ss / (float)DV + EPS));
-    out[i] = float(ACT(float(norm) * w[i % DV])) * g;
-"""
-
-_q4_gdn_pre_k = mx.fast.metal_kernel(
-    name="qwen4_gdn_pre", input_names=["qkv", "cs", "w"], output_names=["out", "cs_out"], source=_QWEN4_GDN_PRE_SRC
-)
-_q4_gdn_step_k = mx.fast.metal_kernel(
-    name="qwen4_gdn_step",
-    input_names=["x", "a_p", "b_p", "A_exp_neg", "dt_bias", "state_in"],
-    output_names=["y", "state_out"],
-    source=_QWEN4_GDN_STEP_SRC,
-)
-_q4_gdn_post_ks: dict[tuple[float, bool], Any] = {}
-
-
-def _get_q4_gdn_post_k(eps: float, gate_sigmoid: bool):
-    key = (eps, gate_sigmoid)
-    k = _q4_gdn_post_ks.get(key)
-    if k is None:
-        src = _QWEN4_GDN_POST_SRC.replace("EPS", f"{eps!r}f").replace("GATE_SIGMOID", "1" if gate_sigmoid else "0")
-        k = mx.fast.metal_kernel(
-            name=f"qwen4_gdn_post_{int(gate_sigmoid)}_{len(_q4_gdn_post_ks)}",
-            input_names=["y", "z", "w"],
-            output_names=["out"],
-            source=src,
-        )
-        _q4_gdn_post_ks[key] = k
-    return k
+    out[i] = ACT(float(ACT(float(norm) * float(w[i % DV]))) * g);
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_gdn_post_batch_{int(gate_sigmoid)}",
+        input_names=["y", "z", "w"],
+        output_names=["out"],
+        source=src.replace("EPS", f"{eps!r}f").replace("GATE_SIGMOID", "1" if gate_sigmoid else "0"),
+    )
 
 
 def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
@@ -356,7 +517,7 @@ def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
 
 def _dense_stage_item(fmt, m, tensors, luts):
     item = {"fmt": fmt, "m": m, "codes": tensors["codes"], "scales": tensors["scales"]}
-    if fmt in ("lm6", "lm8"):
+    if fmt in _LM_DENSE_FMTS:
         item["levels"] = tensors.get("lut", luts.get(fmt))
     elif "lut" in tensors:
         item["lut"] = tensors["lut"]
@@ -364,22 +525,23 @@ def _dense_stage_item(fmt, m, tensors, luts):
 
 
 class _Qwen4DenseStage(DenseStage):
+    # The evolved path is tuned for Inkling's projection widths.
+    _use_evolved = False
+
     def matmul_rotated_f16(self, x_rot_f16, T, W_cached=None):
-        # The 2..8-row and prefill kernels decode weights at different precision.
-        # Keep chunk tails on the tiled prefill kernel.
-        if 1 < T <= 8:
-            pad = [(0, 0)] * x_rot_f16.ndim
-            pad[-2] = (0, 16 - T)
-            return super().matmul_rotated_f16(mx.pad(x_rot_f16, pad), 16, W_cached)[:T]
+        # Keep low-rank projections on one reduction order across chunks.
+        # GEMM rounds the weights to half before accumulating, unlike sg8.
+        if W_cached is None and self.total_out < 256:
+            return self.matmul_rotated_sg8_f16(self._pack_x_for_sg8(x_rot_f16, T, 1), T=T)
         return super().matmul_rotated_f16(x_rot_f16, T, W_cached)
 
 
 def _dense_linear(x: mx.array, w: mx.array) -> mx.array:
-    # Use the same matrix-tile accumulation for short tails and full prefill
-    # chunks. Metal's single-vector kernel can round a BF16 result differently.
+    # The FP32 block-rotation path needs the same reduction order as prefill.
+    # Plain FP16/BF16 projections can use Metal's vector kernel for decode.
     rows = x.reshape(-1, x.shape[-1])
     n = rows.shape[0]
-    if n < 16:
+    if n < 16 and (n > 1 or w.dtype == mx.float32):
         rows = mx.pad(rows, [(0, 16 - n), (0, 0)])
     return (rows @ w.T)[:n].reshape(*x.shape[:-1], w.shape[0])
 
@@ -426,7 +588,7 @@ def _packed_matvec_mx(
         W = (vals * bs[..., None]).reshape(m, n) * outer.astype(mx.float32).reshape(1, 1)
         return _dense_linear(xr, W).astype(dt).reshape(*orig, m)
 
-    xr = x2 if pre_rotated else _rot_apply_vec(x2, s_in, transpose=False)
+    xr = x2 if pre_rotated else _rot_apply_vec(x2, s_in, out_half=dense_stage is not None)
     if dense_stage is not None:
         y = dense_stage.matmul_rotated_f16(xr.astype(mx.float16), T)
     elif fmt in CUSTOM_RTR_FORMATS:
@@ -488,7 +650,7 @@ class PackedQwen4LinearMLX:
         # Keep individual projection and Q8 repack entry points usable as views
         # of the owning stage. DenseStage appends four read-ahead words.
         words = padded_codes[:-4].reshape(self.m, -1)
-        self.codes = words.view(mx.uint8) if self.fmt in ("lm6", "lm8") else words
+        self.codes = words.view(mx.uint8) if self.fmt in _LM_DENSE_FMTS else words
         self.scales = scales
         self._stage_item.update(codes=self.codes, scales=scales)
         if self._stage is not None:
@@ -528,7 +690,7 @@ class FusedDenseStageMLX:
             self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
             word = 0
             for lin, (lo, hi) in zip(linears, self.stage.slices):
-                n_words = lin.codes.size // 4 if lin.fmt in ("lm6", "lm8") else lin.codes.size
+                n_words = lin.codes.size // 4 if lin.fmt in _LM_DENSE_FMTS else lin.codes.size
                 lin._use_stage_storage(self.stage.codes[word:word + n_words + 4], self.stage.scales[lo:hi])
                 word += n_words
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]
@@ -552,7 +714,7 @@ class FusedDenseStageMLX:
         nm = len(self.linears)
         # Note: L.rot_apply indexes signs by (v % srows), so tile [T, nm, n] -> rot -> transpose [nm, T, n]
         x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.n))
-        xr = _rot_apply_vec(x_tnm, self.s_in_stack, transpose=False).transpose(1, 0, 2).astype(mx.float16)
+        xr = _rot_apply_vec(x_tnm, self.s_in_stack, out_half=True).transpose(1, 0, 2)
         if self.all_same_m_rot:
             m0 = self.linears[0].m
             y_all = self.stage.matmul_rotated_f16(xr, T)  # [T, nm * m0]
@@ -702,7 +864,7 @@ class PackedQwen4LMHeadMLX:
             if g["kind"] == "stage":
                 nm = g["n_mats"]
                 x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
-                xr = _rot_apply_vec(x_tnm, g["s_in"], transpose=False).transpose(1, 0, 2).astype(mx.float16)
+                xr = _rot_apply_vec(x_tnm, g["s_in"], out_half=True).transpose(1, 0, 2)
                 parts.append(g["stage"].matmul_rotated_f16(xr, T))
             else:
                 bk = g["bucket"]
@@ -743,6 +905,8 @@ class _StreamedMoESide:
         by_id = {FK_FMT_ID[f]: f for f in formats if is_rtr_fmt(f)}
         self.fids = _moe_kernel_fids(by_id, n)
         self.tables = _lut_inputs(fast_luts)
+        self.prefill_mpp = _use_moe_prefill_mpp(n, m, self.fids)
+        self.prefill_tables = _lut_inputs(fast_luts, staged=not self.prefill_mpp)
         self.nv_tables = [fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"]]
         scalar_fids = _moe_scalar_fids(self.fids)
         if scalar_fids:
@@ -751,6 +915,7 @@ class _StreamedMoESide:
                 luts[by_id[fid]].astype(mx.float16).reshape(4096) if fid in by_id else empty
                 for fid in scalar_fids
             ])
+            self.prefill_tables[-1] = self.tables[-1]
             mx.eval(self.tables[-1])
 
     def __call__(self, xr, fmt, weights, routed_slots):
@@ -764,6 +929,14 @@ class _StreamedMoESide:
         else:
             fid = FK_FMT_ID[fmt]
             fids, scales, extra = self.fids, weights["scales"].astype(mx.float16), []
+        if routed_slots > _MAX_ROUTED_SLOTS:
+            units = [(0, i, min(32, count - i)) for i in range(0, count, 32)]
+            plan = (mx.array(units, mx.uint32).reshape(-1), _u32(len(units)), len(units))
+            return _run_moe_prefill(
+                self.n, self.m, fids, x, weights["codes"].view(mx.uint32), scales,
+                _u32(fid), _u32(0), _u32(0), self.prefill_tables, extra,
+                plan, _u32(0), count, 1, use_mpp=self.prefill_mpp, sorted_in=True, sorted_out=True,
+            )
         if routed_slots <= 8:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
             kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg)
@@ -780,6 +953,89 @@ class _StreamedMoESide:
             grid=(ntg * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
             output_shapes=[(count, self.m)], output_dtypes=[mx.float32],
         )[0]
+
+
+_qwen4_softmax_top8_norm_k = mx.fast.metal_kernel(
+    name="qwen4_softmax_top8_norm",
+    input_names=["logits"], output_names=["ids", "weights"],
+    source="""
+        uint lane = thread_index_in_simdgroup, row = threadgroup_position_in_grid.x;
+        // Pair the two 128-element reductions used by MLX softmax. Select on
+        // rounded probabilities (including underflow), breaking ties by index.
+        float p[8], m = -INFINITY;
+        for (uint i = 0; i < 8; ++i) {
+            uint id = 4 * lane + (i & 3) + (i / 4) * 128;
+            p[i] = logits[row * 256 + id];
+            m = max(m, p[i]);
+        }
+        m = simd_max(m);
+        float sums[2] = {};
+        for (uint i = 0; i < 8; ++i) {
+            p[i] = fast::exp(p[i] - m);
+            sums[i / 4] += p[i];
+        }
+        float inv = 1.f / (simd_sum(sums[0]) + simd_sum(sums[1]));
+        for (uint i = 0; i < 8; ++i) p[i] *= inv;
+        float w[8];
+        for (uint j = 0; j < 8; ++j) {
+            float best = -1.f;
+            uint idx = 0;
+            for (uint i = 0; i < 8; ++i) {
+                if (p[i] > best) { best = p[i]; idx = i; }
+            }
+            w[j] = simd_max(best);
+            uint id = 4 * lane + (idx & 3) + (idx / 4) * 128;
+            uint winner = simd_min(best == w[j] ? id : 256u);
+            if (id == winner) p[idx] = -1.f;
+            if (lane == 0) ids[row * 8 + j] = winner;
+        }
+        float total = 0.f;
+        for (uint j = 0; j < 8; ++j) total += w[j];
+        if (lane < 8) weights[row * 8 + lane] = w[lane] / total;
+    """,
+)
+
+
+def _qwen4_softmax_top8_norm(logits):
+    rows = logits.shape[0]
+    return _qwen4_softmax_top8_norm_k(
+        inputs=[logits], grid=(32 * rows, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(rows, 8)] * 2, output_dtypes=[mx.uint32, mx.float32],
+    )
+
+
+def _can_repack_hc_q8(down, up):
+    """Keep the existing native 8-bit policy confined to lm6/lm8 mixer pairs."""
+    return all(lin.fmt in ("lm6", "lm8") and lin._stage is not None
+               and lin.m >= 256 and lin.n >= 256 and lin.n % 64 == 0 and lin.lora_A is None
+               for lin in (down, up))
+
+
+def _linear_weight_bf16(lin):
+    """Undo the packed layer's input and output rotations before quantization."""
+    if lin._stage is None:
+        raise ValueError("Repacking requires a dense stage")
+    W = lin._stage.dequant_f16().astype(mx.float32)
+    if lin.s_in is not None:
+        W = _rot_apply_vec(W, lin.s_in, transpose=True)
+    if lin.s_out is not None:
+        W = _rot_apply_vec(W.T, lin.s_out, transpose=True).T
+    if lin.row_scale is not None:
+        W = W * lin.row_scale.astype(mx.float32)[:, None]
+    return W.astype(mx.bfloat16)
+
+
+def _repack_packed_linear_to_mlx_q8(lin: PackedQwen4LinearMLX, extra_rows_bf16: mx.array | None = None):
+    w = _linear_weight_bf16(lin)
+    if extra_rows_bf16 is not None:
+        w = mx.concatenate([w, extra_rows_bf16.astype(mx.bfloat16)], axis=0)
+    packed = mx.quantize(w, group_size=64, bits=8)
+    mx.eval(*packed)
+    return packed
+
+
+def _q8_matmul(x, packed):
+    return mx.quantized_matmul(x, *packed, transpose=True, group_size=64, bits=8)
 
 
 class PackedQwen4MoEMLX:
@@ -910,7 +1166,7 @@ class PackedQwen4MoEMLX:
 
             map_fid = np.zeros(self.E, dtype=np.int32)
             map_loc = np.zeros(self.E, dtype=np.uint32)
-            s_in_np = np.ones((self.E, n_dim), dtype=np.float32) if has_s_in else None
+            s_in_np = np.ones((self.E, n_dim), dtype=np.int8) if has_s_in else None
             s_blk_np = np.ones((self.E, 16), dtype=np.float32) if has_nv else None
 
             # Pre-extract numpy sign tables once during load
@@ -918,7 +1174,7 @@ class PackedQwen4MoEMLX:
             expert_fmts = [ID_TO_FMT[int(fid)] for fid in fmt_arr]
             rotate_out = np.array([f in s_out_cache for f in expert_fmts], dtype=bool)
             s_out_np = np.ones((self.E, m_dim), dtype=np.float32) if rotate_out.any() else None
-            s_in_cache = {f: np.array(sd["s_in"], dtype=np.float32) for f, sd in slabs_dict.items() if f != "nvfp4r"} if has_s_in else {}
+            s_in_cache = {f: np.array(sd["s_in"], dtype=np.int8) for f, sd in slabs_dict.items() if f != "nvfp4r"} if has_s_in else {}
             s_blk_cache = np.array(slabs_dict["nvfp4r"]["s_blk"], dtype=np.float32) if has_nv else None
 
             for e, f in enumerate(expert_fmts):
@@ -1002,30 +1258,37 @@ class PackedQwen4MoEMLX:
         return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts)
 
     def _fast_experts(self, x, part, top_w, sh):
-        """Apply the routed experts to at most 256 token/expert pairs."""
+        """Reuse one expert ordering for both tiled projections."""
         k = part.shape[1]
         eids = part.reshape(-1).astype(mx.uint32)
-        xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
+        order = compute_moe_sorted_offsets(eids, self.E) if eids.size > _MAX_ROUTED_SLOTS else None
+        xr_gu = _rot_apply_vec(x, self.gu_s_in, out_half=True)
 
         if self._gu_s_blk_all is not None:
             x_rep = mx.repeat(x, k, axis=0)
             xr_rep = mx.repeat(xr_gu, k, axis=0)
             x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
-            gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv)
+            gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv, sorted_cache=order)
         else:
-            gu_y = self._gu_side(xr_gu, eids, x_div=k)
+            gu_y = self._gu_side(xr_gu, eids, x_div=k, sorted_cache=order)
         gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
 
-        mid = _pc_swiglu_c(gu_out, self.I)
-        xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
+        signs = self._dn_s_in_all[eids]
+        if self.I == 512 and self._dn_s_blk_all is None and self._gu_s_out_all is None:
+            xr_dn = _qwen4_swiglu_rht512(gu_out, signs)
+        else:
+            mid = _pc_swiglu_c(gu_out, self.I)
+            xr_dn = _rot_apply_vec(mid, signs, out_half=True)
 
         if self._dn_s_blk_all is not None:
             mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-            dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv)
+            dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv, sorted_cache=order)
         else:
-            dn_y = self._dn_side(xr_dn, eids, x_div=1)
+            dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=order)
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
+        if k == 8 and dn_out.dtype == top_w.dtype == mx.float32 and mx.default_device() == mx.gpu:
+            return _q4_moe_sum(dn_out, top_w, sh)
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
@@ -1040,23 +1303,26 @@ class PackedQwen4MoEMLX:
         sh = mx.sigmoid(_steering_linear(x, self.shared_gate_w)) * sh
 
         logits = x.astype(mx.float32) @ self.router_w.T
-        probs = mx.softmax(logits, axis=-1)
-        part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
-        top_w = mx.take_along_axis(probs, part, axis=-1)
-        if self.cfg.norm_topk_prob:
-            top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
+        if self.E == 256 and k == 8 and self.cfg.norm_topk_prob and mx.default_device() == mx.gpu:
+            part, top_w = _qwen4_softmax_top8_norm(logits)
+        else:
+            probs = mx.softmax(logits, axis=-1)
+            part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
+            top_w = mx.take_along_axis(probs, part, axis=-1)
+            if self.cfg.norm_topk_prob:
+                top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
         run = self._fast_experts if self._fast_moe else self._stream_experts
-        chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._fast_moe or self._streamed_sides else N
+        chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._streamed_sides else N
         if N <= chunk_n:
             return run(x, part, top_w, sh).reshape(B, T, H)
         chunks = []
         for start in range(0, N, chunk_n):
             rows = slice(start, start + chunk_n)
-            chunks.append(run(x[rows], part[rows], top_w[rows], sh[rows]))
+            chunks.append(self._stream_experts(x[rows], part[rows], top_w[rows], sh[rows], N * k))
         return mx.concatenate(chunks).reshape(B, T, H)
 
-    def _stream_experts(self, x, part, top_w, sh):
+    def _stream_experts(self, x, part, top_w, sh, routed_slots=None):
         N, H = x.shape
         k = part.shape[1]
         # Stream one expert at a time, then restore router order for the same reduction as whole packs.
@@ -1066,7 +1332,7 @@ class PackedQwen4MoEMLX:
         for e in np.unique(ids):
             pos = np.flatnonzero(ids == e)
             tok = mx.array(pos // k, dtype=mx.int32)
-            y = self._run_one_expert(e, x[tok], xr_all[tok], N * k).astype(mx.float32)
+            y = self._run_one_expert(e, x[tok], xr_all[tok], routed_slots or N * k).astype(mx.float32)
             if self.gu_slot[e] < 0:
                 # Break the lazy graph's references to cold weights before staging another expert.
                 mx.eval(y)
@@ -1075,24 +1341,6 @@ class PackedQwen4MoEMLX:
         order = mx.array(np.argsort(np.concatenate(positions)), dtype=mx.int32)
         routed = mx.concatenate(outputs)[order]
         return _moe_reduce_c(routed, top_w, sh, N, k, H)
-
-
-def _repack_packed_linear_to_mlx_q8(lin: PackedQwen4LinearMLX, extra_rows_bf16: mx.array | None = None) -> tuple[mx.array, mx.array, mx.array]:
-    """Decode an `lm6`/`lm8` rotated linear once at load time and repack to native Metal 4 bf16 8-bit (`group_size=64`)."""
-    cw = _u32_view(lin.codes, lin.m)
-    W = L.lm_dequant(cw, lin.lut, lin.scales.astype(mx.float16), lin.m, lin.n, int(lin.fmt[2:]), dtype=mx.float16).astype(mx.float32)
-    if lin.s_in is not None:
-        W = _rot_apply_vec(W, lin.s_in, transpose=True)
-    if lin.s_out is not None:
-        W = _rot_apply_vec(W.T, lin.s_out, transpose=True).T
-    if lin.row_scale is not None:
-        W = W * lin.row_scale.astype(mx.float32)[:, None]
-    W_bf = W.astype(mx.bfloat16)
-    if extra_rows_bf16 is not None:
-        W_bf = mx.concatenate([W_bf, extra_rows_bf16.astype(mx.bfloat16)], axis=0)
-    wq, sc, bi = mx.quantize(W_bf, group_size=64, bits=8)
-    mx.eval(wq, sc, bi)
-    return wq, sc, bi
 
 
 class Qwen4GatedResidualMLX:
@@ -1132,19 +1380,16 @@ class Qwen4GatedResidualMLX:
                 )
             dn = _mk("input_mix_weight_down")
             up = _mk("input_mix_weight_up")
-            # Repack real-size (>=256) lm6/lm8 HC down+inject & up into native Metal 4 bf16 8-bit (zero RHT overhead, +0.06% RAM)
-            if (
-                not native and dn.fmt in ("lm6", "lm8") and up.fmt in ("lm6", "lm8")
-                and dn.m >= 256 and dn.n >= 256 and (dn.n % 64) == 0
-                and up.m >= 256 and up.n >= 256 and (up.n % 64) == 0
-                and dn.lora_A is None and up.lora_A is None
-            ):
+            if not native and _can_repack_hc_q8(dn, up):
                 self._down_m = dn.m
                 self._dn_q8 = _repack_packed_linear_to_mlx_q8(dn, extra_rows_bf16=self.block_inject)
                 self._up_q8 = _repack_packed_linear_to_mlx_q8(up)
                 self._fast_q8 = True
                 self.down = None
                 self.up = None
+                self.block_inject = None
+                del dn, up
+                mx.clear_cache()
             else:
                 self.down = dn
                 self.up = up
@@ -1152,11 +1397,9 @@ class Qwen4GatedResidualMLX:
     def __call__(self, hyper_input: mx.array):
         h_norm = qwen4_rms_norm_mx(hyper_input, self.hc_norm, self.eps, group_size=self.hidden_size)
         if self._fast_q8:
-            wq_d, sc_d, bi_d = self._dn_q8
-            wq_u, sc_u, bi_u = self._up_q8
-            dn_all = mx.quantized_matmul(h_norm, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=8)
+            dn_all = _q8_matmul(h_norm, self._dn_q8)
             mix_w = _hc_silu_div_c(dn_all[..., : self._down_m], self.inv_hc)
-            up_out = mx.quantized_matmul(mix_w, wq_u, sc_u, bi_u, transpose=True, group_size=64, bits=8)
+            up_out = _q8_matmul(mix_w, self._up_q8)
             mixed = _hc_mix_c(up_out, h_norm, self.hc_count, self.hidden_size)
             if not self.use_combine:
                 return mixed
@@ -1374,66 +1617,178 @@ def _gather_kv(parts, indices: mx.array, bits: int) -> mx.array:
     return _unpack_kv(rows, bits)
 
 
+@lru_cache(None)
+def _q4_qsa_sparse_sdpa_k(bits: int):
+    # K and V share the same packing. MLX affine dequantization rounds the
+    # fused multiply-add once to the scale dtype, before the FP32 dot product.
+    names = ["q", "selected", "params", "keys", "values"]
+    if bits:
+        names += ["ks", "kb", "vs", "vb"]
+        load = """
+            uint word = ix / (32 / BITS);
+            uint group = ix / 32;
+            uint kw = keys[word], vw = values[word];
+            constexpr uint mask = (1u << BITS) - 1u;
+            for (uint u = 0; u < VEC; ++u) {
+                uint shift = u * BITS;
+                float k = float((kw >> shift) & mask);
+                float v = float((vw >> shift) & mask);
+                tk[j + u] = KV(fma(k, float(ks[group]), float(kb[group])));
+                tv[j + u] = KV(fma(v, float(vs[group]), float(vb[group])));
+            }
+        """
+    else:
+        load = """
+            tk[j] = keys[ix];
+            tv[j] = values[ix];
+        """
+    source = """
+        constexpr uint W = (D + 31) / 32;
+        constexpr uint NT = NS * 32;
+        threadgroup KV tk[BK * D], tv[BK * D];
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint b = threadgroup_position_in_grid.z;
+        uint t = threadgroup_position_in_grid.y;
+        uint kvh = threadgroup_position_in_grid.x / ((R + NS - 1) / NS);
+        uint h = threadgroup_position_in_grid.x % ((R + NS - 1) / NS) * NS + sg;
+        uint qh = kvh * R + h;
+        uint length = q_shape[2], keep = selected_shape[2];
+        uint qbase = ((b * q_shape[1] + qh) * length + t) * D;
+        uint kbase = (b * keys_shape[1] + kvh) * keys_shape[2];
+        uint count = params[0] + t + 1;
+        uint complete = count / GS;
+        uint picked = min(complete, keep) * GS;
+        uint n = picked + count % GS;
+        const auto sel = selected + (b * length + t) * keep;
+        float query[W], acc[W] = {};
+        for (uint i = 0; i < W; ++i) {
+            uint c = i * 32 + lane;
+            query[i] = h < R && c < D ? float(q[qbase + c]) * rsqrt(float(D)) : 0.f;
+        }
+        float m = -INFINITY, l = 0.f;
+        for (uint base = 0; base < n; base += BK) {
+            uint rows = min(uint(BK), n - base);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = thread_index_in_threadgroup * VEC; j < BK * D; j += VEC * NT) {
+                // Duplicate a valid row for padding. Its score is masked below,
+                // keeping the entire dot product and value loop branch-free.
+                uint s = min(base + j / D, n - 1);
+                uint pos = (s < picked ? sel[s / GS] : complete) * GS + s % GS;
+                uint ix = (kbase + pos) * D + j % D;
+    """ + load + """
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // One rescale per tile. No partial probabilities leave the group.
+            float scores[BK], next_m = m;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < BK; ++r) {
+                float a = 0.f;
+                for (uint i = 0; i < W; ++i) {
+                    uint c = i * 32 + lane;
+                    if (c < D) a += query[i] * float(tk[r * D + c]);
+                }
+                a = simd_sum(a);
+                scores[r] = r < rows ? a : -INFINITY;
+                next_m = max(next_m, scores[r]);
+            }
+            float decay = fast::exp(m - next_m);
+            l *= decay;
+            for (uint i = 0; i < W; ++i) acc[i] *= decay;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < BK; ++r) {
+                float weight = fast::exp(scores[r] - next_m);
+                l += weight;
+                for (uint i = 0; i < W; ++i) {
+                    uint c = i * 32 + lane;
+                    if (c < D) acc[i] += weight * float(tv[r * D + c]);
+                }
+            }
+            m = next_m;
+        }
+        for (uint i = 0; i < W; ++i) {
+            uint c = i * 32 + lane;
+            if (h < R && c < D) out[qbase + c] = Q(acc[i] / l);
+        }
+    """
+    return mx.fast.metal_kernel(name=f"q4_qsa_sparse_sdpa_{bits}", input_names=names,
+                                output_names=["out"], source=source)
+
+
+def _qsa_sparse_metal(q, selected, k_parts, v_parts, start, gs, bits):
+    b, heads, length, dim = q.shape
+    kv_heads = k_parts[0].shape[1]
+    ratio = heads // kv_heads
+    ns = min(ratio, 8)
+    dtype = k_parts[1 if bits else 0].dtype
+    # The two on-chip tiles together take at most 16 KiB.
+    bk = min(16, (8192 // dim) // (4 if dtype == mx.float32 else 2))
+    return _q4_qsa_sparse_sdpa_k(bits)(
+        inputs=[q, selected, _u32(start), k_parts[0], v_parts[0], *k_parts[1:], *v_parts[1:]],
+        template=[("D", dim), ("R", ratio), ("NS", ns), ("BK", bk), ("GS", gs),
+                  ("BITS", bits), ("VEC", 32 // bits if bits else 1), ("KV", dtype), ("Q", q.dtype)],
+        grid=(kv_heads * ((ratio + ns - 1) // ns) * ns * 32, length, b),
+        threadgroup=(ns * 32, 1, 1), output_shapes=[q.shape], output_dtypes=[q.dtype],
+    )[0]
+
+
 def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budget: int, bits: int):
     b, heads, length, dim = q.shape
     end = start + length
     scale = dim ** -0.5
-    if end <= budget:
+    # The Metal matrix SDPA rounds scores for both BF16 and FP32 (including
+    # 256-wide heads). Use one FP32 pass over all groups in that case. The
+    # vector kernel and CPU do not need this workaround.
+    precise = (mx.default_device() == mx.gpu and length > 8 and dim <= 2048
+               and q.dtype in (mx.bfloat16, mx.float32))
+    if end <= budget and not precise:
         k, v = (_unpack_kv([a[:, :, :end] for a in parts], bits) for parts in (k_parts, v_parts))
-        # Metal's vector SDPA (up to eight queries) accumulates at the same
-        # precision as the gathered decode path. "causal" aligns to the right.
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale,
+                                                    mask="causal" if length > 1 else None)
+
+    # Rank only completed groups, with stable ties at the budget boundary.
+    # Incomplete groups are added separately, including for a one-token query.
+    n_groups = end // gs
+    keep = min(budget // gs, n_groups)
+    candidates = mx.arange(n_groups, dtype=mx.uint32)
+    if keep == n_groups:
+        selected = mx.broadcast_to(candidates, (b, length, keep))
+    else:
+        keys = groups[:, :n_groups].astype(mx.float32).transpose(0, 2, 1)
         tiles = []
-        for t in range(0, length, 8):
-            hi = min(t + 8, length)
-            tiles.append(mx.fast.scaled_dot_product_attention(q[:, :, t:hi], k[:, :, :start + hi],
-                                                              v[:, :, :start + hi], scale=scale,
-                                                              mask="causal" if hi - t > 1 else None))
-        return tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=2)
+        for t in range(0, length, 128):
+            n = min(128, length - t)
+            complete = mx.arange(start + t + 1, start + t + n + 1)[None, :, None] // gs
+            iq_tile = iq[:, t:t + n].reshape(b, n * iq.shape[2], -1).astype(mx.float32)
+            scores = mx.maximum(iq_tile @ keys, 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
+            scores = mx.where(candidates < complete, scores, -mx.inf)
+            tiles.append(mx.argsort(-scores, axis=-1)[..., :keep])
+        selected = tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=1)
+
+    if mx.default_device() == mx.gpu and bits in (0, 4, 8) and dim <= 2048:
+        return _qsa_sparse_metal(q, selected, k_parts, v_parts, start, gs, bits)
 
     offsets = mx.arange(gs)
     outputs = []
-    # At production head dimensions, gathering 16 queries' K and V together
-    # would use 64 MiB. Rank 16 at once, then materialize only what fits.
     row_bytes = sum(a.shape[-1] * a.itemsize for parts in (k_parts, v_parts) for a in parts)
     if bits:
         row_bytes += 2 * dim * q.itemsize
     gather_bytes = b * k_parts[0].shape[1] * (budget + gs) * row_bytes
     gather_tile = max(1, min(16, (16 << 20) // gather_bytes))
-    keys = (groups[:, :end // gs].astype(mx.float32).transpose(0, 2, 1)
-            if end // gs > budget // gs else None)
-    # Each query has a different gather. Fold the query tile into the SDPA batch.
-    for t in range(0, length, 16):
-        n = min(16, length - t)
+    for t in range(0, length, gather_tile):
+        n = min(gather_tile, length - t)
         counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
         complete = counts // gs
-        n_groups = (start + t + n) // gs
-        keep = min(budget // gs, n_groups)
-        candidates = mx.arange(n_groups)
-        if keep == n_groups:
-            selected = mx.broadcast_to(candidates, (b, n, keep))
-        else:
-            # [B, tile * indexer heads, D] avoids broadcasting all keys across queries.
-            iq_tile = iq[:, t:t + n].reshape(b, n * iq.shape[2], -1).astype(mx.float32)
-            scores = mx.maximum(iq_tile @ keys[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
-            scores = mx.where(candidates < complete, scores, -mx.inf)
-            # Stable ties select the same groups regardless of prefill chunk boundaries.
-            selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
-        tokens = (selected[..., None] * gs + offsets).reshape(b, n, keep * gs)
+        tokens = (selected[:, t:t + n, :, None].astype(mx.int32) * gs + offsets).reshape(b, n, keep * gs)
         tails = mx.broadcast_to(complete * gs + offsets, (b, n, gs))
-        indices = mx.concatenate([tokens, tails], axis=-1)
+        indices = mx.minimum(mx.concatenate([tokens, tails], axis=-1), end - 1)
         valid = mx.concatenate([tokens < complete * gs, tails < counts], axis=-1)
-        indices = mx.minimum(indices, end - 1)
-        for lo in range(0, n, gather_tile):
-            hi = min(lo + gather_tile, n)
-            batch = b * (hi - lo)
-            qt = q[:, :, t + lo:t + hi].transpose(0, 2, 1, 3).reshape(batch, heads, 1, dim)
-            kt, vt = (_gather_kv(parts, indices[:, lo:hi], bits) for parts in (k_parts, v_parts))
-            out = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=scale,
-                                                       mask=valid[:, lo:hi].reshape(batch, 1, 1, -1))
-            if length > gather_tile:
-                mx.eval(out)
-            outputs.append(out.reshape(b, hi - lo, heads, dim).transpose(0, 2, 1, 3))
-            del kt, vt
+        qt = q[:, :, t:t + n].transpose(0, 2, 1, 3).reshape(b * n, heads, 1, dim)
+        kt, vt = (_gather_kv(parts, indices, bits) for parts in (k_parts, v_parts))
+        out = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=scale, mask=valid.reshape(b * n, 1, 1, -1))
+        if length > gather_tile:
+            mx.eval(out)
+        outputs.append(out.reshape(b, n, heads, dim).transpose(0, 2, 1, 3))
     return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
 
 
@@ -1494,8 +1849,10 @@ class Qwen4DecoderLayerMLX:
             self.in_proj_z = _mk("linear_attn.in_proj_z")
             self.qkvz_fused = FusedDenseStageMLX([self.in_proj_qkv, self.in_proj_z], fast_luts)
             self.out_proj = _mk("linear_attn.out_proj")
-            self.in_proj_a = steering[f"{pref}.linear_attn.in_proj_a.weight"].astype(mx.bfloat16)
-            self.in_proj_b = steering[f"{pref}.linear_attn.in_proj_b.weight"].astype(mx.bfloat16)
+            self.in_proj_ab = mx.concatenate([
+                steering[f"{pref}.linear_attn.in_proj_a.weight"].astype(mx.bfloat16),
+                steering[f"{pref}.linear_attn.in_proj_b.weight"].astype(mx.bfloat16),
+            ], axis=0)
             self.conv_w = steering[f"{pref}.linear_attn.conv1d.weight"].squeeze(1).T.astype(mx.float32)
             self.A_log = steering[f"{pref}.linear_attn.A_log"].astype(mx.float32)
             self.A_exp_neg = -mx.exp(self.A_log)
@@ -1518,12 +1875,22 @@ class Qwen4DecoderLayerMLX:
                 self.k_proj = _mk("self_attn.k_proj")
                 self.v_proj = _mk("self_attn.v_proj")
                 self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
+                if all(p.fmt == "fp16" and p.lora_A is None and p.row_scale is None
+                       for p in (self.k_proj, self.v_proj)):
+                    self.kv_weight = mx.concatenate([self.k_proj.codes, self.v_proj.codes], axis=0)
+                    self.k_proj.codes, self.v_proj.codes = mx.split(self.kv_weight, 2, axis=0)
             self.o_proj = _mk("self_attn.o_proj")
             self.q_norm = attn_weight("q_norm")
             self.k_norm = attn_weight("k_norm")
             self.idx_qk_w = attn_weight("indexer.index_qk_proj")
             self.idx_q_norm = attn_weight("indexer.q_layernorm")
             self.idx_k_norm = attn_weight("indexer.k_layernorm")
+
+        # Capture the fixed-shape, resident layer only. A weak reference avoids
+        # keeping the packed weights alive after the decoder is released.
+        self._decode_step = None
+        if self.layer_type == "linear_attention" and self.mlp._fast_moe:
+            self._decode_step = mx.compile(partial(type(self)._gdn_step, weakref.proxy(self)))
 
     @staticmethod
     def _depthwise_causal_conv1d(x_btc: mx.array, w_kc: mx.array, state: mx.array | None, dilation: int) -> tuple[mx.array, mx.array]:
@@ -1583,73 +1950,75 @@ class Qwen4DecoderLayerMLX:
     def _run_gdn(self, x: mx.array, cache: Qwen4CacheMLX | None, *, record_hist: bool = False) -> mx.array:
         B, T, _ = x.shape
         mixed_qkv, z_raw = self.qkvz_fused(x)
-        b_p = x @ self.in_proj_b.T
-        a_p = x @ self.in_proj_a.T
 
         HK = self.cfg.linear_num_key_heads
         HV = self.cfg.linear_num_value_heads
         DK = self.cfg.linear_key_head_dim
         DV = self.cfg.linear_value_head_dim
 
-        # Keep verification through five proposals on the same recurrence as one-token decode.
         if (
-            B == 1
-            and 1 <= T <= 6
+            B >= 1 and T >= 1
             and mx.default_device() == mx.gpu
-            and cache is not None
             and self.cfg.linear_conv_kernel_dim == 4
             and DK == DV
-            and (DK % 32) == 0
-            and (HV % HK) == 0
+            and DK % 32 == 0
+            and HV % HK == 0
         ):
+            # A single batched matrix-vector product keeps the gate reduction
+            # identical to one-token decode regardless of the prefill chunk size.
+            ab = (self.in_proj_ab @ x[..., None]).squeeze(-1)
             CD = mixed_qkv.shape[-1]
-            c_st = cache.gdn_conv.get(self.layer_idx)
-            c_st_f = mx.zeros((3, CD), dtype=mx.float32) if c_st is None else c_st[0].astype(mx.float32)
-            S = cache.gdn_rec.get(self.layer_idx)
-            S_in = mx.zeros((HV, DV, DK), dtype=mx.float32) if S is None else S[0]
-            post_k = _get_q4_gdn_post_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
-            nw_f = self.gdn_norm_w.astype(mx.float32)
+            c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
+            S = cache.gdn_rec.get(self.layer_idx) if cache is not None else None
+            if c_st is None:
+                c_st = mx.zeros((B, 3, CD), dtype=mixed_qkv.dtype)
+            if S is None:
+                S = mx.zeros((B, HV, DV, DK), dtype=mx.float32)
 
-            c_hist: list[mx.array] = []
-            s_hist: list[mx.array] = []
-            cores: list[mx.array] = []
-            for t in range(T):
-                x_gdn, c_st_f = _q4_gdn_pre_k(
-                    inputs=[mixed_qkv[0, t].astype(mx.float32), c_st_f, self.conv_w],
-                    template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
-                    grid=(CD, 1, 1),
-                    threadgroup=(DK, 1, 1),
-                    output_shapes=[(CD,), (3, CD)],
-                    output_dtypes=[mx.float32, mx.float32],
-                )
-                y_gdn, S_in = _q4_gdn_step_k(
-                    inputs=[x_gdn, a_p[0, t].astype(mx.float32), b_p[0, t].astype(mx.float32), self.A_exp_neg, self.dt_bias, S_in],
-                    template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-                    grid=(32, DV, HV),
-                    threadgroup=(32, 1, 1),
-                    output_shapes=[(HV * DV,), (HV, DV, DK)],
-                    output_dtypes=[mx.float32, mx.float32],
-                )
-                (core_f,) = post_k(
-                    inputs=[y_gdn, z_raw[0, t].astype(mx.float32), nw_f],
-                    template=[("DV", DV), ("ACT", x.dtype)],
-                    grid=(HV * DV, 1, 1),
-                    threadgroup=(DV, 1, 1),
-                    output_shapes=[(HV * DV,)],
-                    output_dtypes=[mx.float32],
-                )
-                cores.append(core_f.astype(x.dtype))
+            hist = record_hist and cache is not None and T > 1
+            steps = (T,) if hist else ()
+            dims = [("HK", HK), ("HV", HV), ("DK", DK), ("HIST", hist)]
+            x_gdn, conv, gates = _q4_gdn_pre_batch_k(
+                inputs=[mixed_qkv, c_st, self.conv_w, ab, self.A_exp_neg, self.dt_bias],
+                template=dims + [("CD", CD), ("ACT", mixed_qkv.dtype)],
+                grid=(CD, T, B),
+                threadgroup=(DK, 1, 1),
+                output_shapes=[mixed_qkv.shape, steps + (B, 3, CD), (B, T, HV, 2)],
+                output_dtypes=[mx.float32, mixed_qkv.dtype, mx.float32],
+            )
+            # Verification uses at most five proposals plus the anchor.
+            n_states = T if hist and T <= 6 else 1
+            state_shape = (B, HV, DV, DK) if n_states > 1 else steps + (B, HV, DV, DK)
+            y, *states = _q4_gdn_prefill_k(n_states)(
+                inputs=[x_gdn, gates, S],
+                template=dims + [("DV", DV)],
+                grid=(32, DV, B * HV),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(B, T, HV * DV)] + [state_shape] * n_states,
+                output_dtypes=[mx.float32] * (1 + n_states),
+            )
+            post_k = _q4_gdn_post_batch_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
+            (core,) = post_k(
+                inputs=[y, z_raw, self.gdn_norm_w],
+                template=[("DV", DV), ("ACT", x.dtype)],
+                grid=(B * T * HV * DV, 1, 1),
+                threadgroup=(DV, 1, 1),
+                output_shapes=[y.shape],
+                output_dtypes=[x.dtype],
+            )
+            if cache is not None:
                 if record_hist:
-                    c_hist.append(mx.expand_dims(c_st_f, axis=0).astype(mixed_qkv.dtype))
-                    s_hist.append(mx.expand_dims(S_in, axis=0))
-            cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_f, axis=0).astype(mixed_qkv.dtype)
-            cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_in, axis=0)
-            if record_hist:
-                cache.gdn_conv_hist[self.layer_idx] = c_hist
-                cache.gdn_rec_hist[self.layer_idx] = s_hist
-            core_all = cores[0].reshape(1, 1, HV * DV) if T == 1 else mx.stack(cores, axis=0).reshape(1, T, HV * DV)
-            return self.out_proj(core_all)
+                    c_hist = [mx.array(conv[t]) for t in range(T)] if hist else [conv]
+                    if hist and n_states == 1:
+                        states = [mx.array(states[0][t]) for t in range(T)]
+                    cache.gdn_conv_hist[self.layer_idx] = c_hist
+                    cache.gdn_rec_hist[self.layer_idx] = states
+                    conv = c_hist[-1]
+                cache.gdn_conv[self.layer_idx] = conv
+                cache.gdn_rec[self.layer_idx] = states[-1]
+            return self.out_proj(core)
 
+        a_p, b_p = mx.split(x @ self.in_proj_ab.T, 2, axis=-1)
         z = z_raw.reshape(B, T, HV, DV)
         c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
         if record_hist and cache is not None and B == 1:
@@ -1679,7 +2048,7 @@ class Qwen4DecoderLayerMLX:
         beta = mx.sigmoid(b_p.astype(mx.float32))
         g = self.A_exp_neg * nn.softplus(a_p.astype(mx.float32) + self.dt_bias)
 
-        # Shared [B, HV, DV, DK] layout matches Metal _q4_gdn_step_k with zero transpose!
+        # Same [B, HV, DV, DK] state layout as Metal.
         S = cache.gdn_rec.get(self.layer_idx) if cache is not None else None
         if S is None:
             S = mx.zeros((B, HV, DV, DK), dtype=mx.float32)
@@ -1738,7 +2107,11 @@ class Qwen4DecoderLayerMLX:
         custom_rope: bool = False,
     ) -> mx.array:
         B, T, _ = x.shape
-        q_raw, k_raw, v_raw = self.qkv_fused(x)
+        if hasattr(self, "kv_weight"):
+            q_raw = self.q_proj(x)
+            k_raw, v_raw = mx.split(x @ self.kv_weight.astype(x.dtype).T, 2, axis=-1)
+        else:
+            q_raw, k_raw, v_raw = self.qkv_fused(x)
 
         q_raw = q_raw.reshape(B, T, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
         q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, T, -1)
@@ -1818,6 +2191,21 @@ class Qwen4DecoderLayerMLX:
         attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
         return self.o_proj(attn_out)
 
+    def _finish_layer(self, hyper_in, a_out, inj):
+        hidden_states = _hc_combine_c(hyper_in, a_out, inj)
+        h_in, hyper_in, inj = self.mlp_hc(hidden_states)
+        return _hc_combine_c(hyper_in, self.mlp(h_in), inj)
+
+    def _gdn_step(self, hidden, conv, state):
+        # This local cache exists only while tracing. State is passed explicitly
+        # so retracing or switching between independent prompts is unnecessary.
+        cache = Qwen4CacheMLX(self.cfg)
+        li = self.layer_idx
+        cache.gdn_conv[li], cache.gdn_rec[li] = conv, state
+        h_in, hyper_in, inj = self.attn_hc(hidden)
+        y = self._finish_layer(hyper_in, self._run_gdn(h_in, cache), inj)
+        return y, cache.gdn_conv[li], cache.gdn_rec[li]
+
     def forward_pass1(
         self,
         hidden_states: mx.array,
@@ -1835,6 +2223,15 @@ class Qwen4DecoderLayerMLX:
         if self.has_ple:
             hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
 
+        li = self.layer_idx
+        if (self._decode_step is not None and not record_hist and hidden_states.shape[1] == 1
+                and cache is not None and li in cache.gdn_rec and li in cache.gdn_conv
+                and mx.default_device() == mx.gpu):
+            y, cache.gdn_conv[li], cache.gdn_rec[li] = self._decode_step(
+                hidden_states, cache.gdn_conv[li], cache.gdn_rec[li],
+            )
+            return y
+
         h_in, hyper_in, inj = self.attn_hc(hidden_states)
         if self.layer_type == "linear_attention":
             a_out = self._run_gdn(h_in, cache, record_hist=record_hist)
@@ -1843,11 +2240,7 @@ class Qwen4DecoderLayerMLX:
                 h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
                 custom_rope=custom_rope,
             )
-        hidden_states = _hc_combine_c(hyper_in, a_out, inj)
-
-        h_in, hyper_in, inj = self.mlp_hc(hidden_states)
-        m_out = self.mlp(h_in)
-        return _hc_combine_c(hyper_in, m_out, inj)
+        return self._finish_layer(hyper_in, a_out, inj)
 
 
 class _Qwen4RotaryMLX:
@@ -2054,9 +2447,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         h = mx.tile(x, (1, 1, self.config.hc_count))
 
         custom_rope = position_ids_3d is not None or delta != 0
+        # Overlap decode with construction of the following layers.
+        submit = T <= 6 and not self.is_split and mx.default_device() == mx.gpu
         for layer in self.layers:
             h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope)
+            if submit:
+                mx.async_eval(h)
         if cache is not None:
             cache.seen_tokens += T
             cache.rope_delta = delta
@@ -2215,8 +2612,8 @@ def _drafter_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> m
     if mx.default_device() == mx.gpu:
         try:
             return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal", force_fused=True)
-        except ValueError as exc:
-            if "no fused kernel" not in str(exc):
+        except (TypeError, ValueError) as exc:
+            if "force_fused" not in str(exc) and "no fused kernel" not in str(exc):
                 raise
 
     # CPU and head sizes without a Metal flash-attention kernel. Merge key tiles

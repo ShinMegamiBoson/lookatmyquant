@@ -929,9 +929,9 @@ class PeriodicModelParityTest(unittest.TestCase):
                             head = np.array(model.lm_head(mx.array(head_input[:t].numpy())))
                             np.testing.assert_allclose(head, expected_head[:t], atol=1e-4, rtol=0)
                         rotate = mlx_model._rot_apply_vec
-                        def input_only(x, signs, transpose=False):
+                        def input_only(x, signs, transpose=False, **kwargs):
                             self.assertFalse(transpose, "unexpected MoE output transform")
-                            return rotate(x, signs, transpose)
+                            return rotate(x, signs, transpose, **kwargs)
                         with patch.object(mlx_model, "_rot_apply_vec", input_only):
                             mx.eval(model.layers[0].mlp(got[None, :5]))
                     cache = model.make_cache()
@@ -1462,11 +1462,28 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
                 self.assertLessEqual(batch * kv_heads * tokens * 256 * 2 * 2, 16 << 20)
                 widths.append(tokens)
                 return mx.dequantize(*parts, group_size=32, bits=width)
-            with patch.object(mlx_model, "_unpack_kv", side_effect=unpack):
-                out = mlx_model._qsa_attention(q, iq, groups, kq, vq, start=length - 17,
-                                               gs=gs, budget=budget, bits=bits)
-                self.assertTrue(mx.all(mx.isfinite(out)).item())
+            def attend():
+                return mlx_model._qsa_attention(q, iq, groups, kq, vq, start=length - 17,
+                                                 gs=gs, budget=budget, bits=bits)
+
+            mx.eval(q, iq, groups, kq, vq)
+            if mx.default_device() == mx.gpu:
+                mx.reset_peak_memory()
+                active = mx.get_active_memory()
+                with (patch.object(mlx_model, "_unpack_kv", side_effect=AssertionError("unpacked cache")),
+                      patch.object(mlx_model, "_gather_kv", side_effect=AssertionError("gathered cache"))):
+                    out = attend()
+                    mx.eval(out)
+                self.assertLess(mx.get_peak_memory() - active, 16 << 20)
+            # Exercise the bounded fallback on the same stream. CPU affine
+            # dequantization rounds differently from Metal on BF16 caches.
+            with (patch.object(mx, "default_device", return_value=mx.cpu),
+                  patch.object(mlx_model, "_unpack_kv", side_effect=unpack)):
+                ref = attend()
+                self.assertTrue(mx.all(mx.isfinite(ref)).item())
             self.assertTrue(widths and max(widths) == budget + gs)
+            if mx.default_device() == mx.gpu:
+                self.assertLessEqual(mx.max(mx.abs(out.astype(mx.float32) - ref)).item(), 2e-3)
 
     def test_verify_ring_at_every_group_offset(self):
         seq = [(29 * t + 3) % 239 for t in range(32)]

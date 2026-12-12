@@ -120,11 +120,10 @@ def _exact_inputs(n, width):
     return x
 
 
-@pytest.mark.parametrize(("batch", "length", "k", "rows_per_launch"), [
-    (1, 1, 8, [8]), (1, 32, 8, [256]), (1, 37, 8, [256, 40]), (2, 35, 8, [256, 256, 48]),
-    (1, 37, 16, [256, 256, 80]),
+@pytest.mark.parametrize(("batch", "length", "k"), [
+    (1, 1, 8), (1, 32, 8), (1, 37, 8), (1, 64, 8), (2, 35, 8), (1, 37, 16),
 ])
-def test_fused_expert_chunks_and_bitwise_parity(routed_layer, monkeypatch, batch, length, k, rows_per_launch):
+def test_fused_expert_chunks_and_bitwise_parity(routed_layer, monkeypatch, batch, length, k):
     moe, weights, signs, router = routed_layer
     monkeypatch.setattr(moe.cfg, "num_experts_per_tok", k)
     assert moe._fast_moe
@@ -141,8 +140,11 @@ def test_fused_expert_chunks_and_bitwise_parity(routed_layer, monkeypatch, batch
         got = np.array(moe(mx.array(x.reshape(batch, length, moe.H))))
         for side in (gu, dn):
             ids = [np.array(call.args[1]) for call in side.call_args_list]
-            assert [v.size for v in ids] == rows_per_launch
+            assert [v.size for v in ids] == [batch * length * k]
             np.testing.assert_array_equal(np.sort(np.concatenate(ids).reshape(-1, k)), np.sort(chosen))
+        if batch * length * k > 256:
+            order = gu.call_args.kwargs["sorted_cache"]
+            assert order is not None and order is dn.call_args.kwargs["sorted_cache"]
     assert got.shape == (batch, length, moe.H)
     np.testing.assert_array_equal(got.reshape(x.shape).view(np.uint32), expected.view(np.uint32))
 
