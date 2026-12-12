@@ -22,7 +22,9 @@ from runtime_cuda.inkling.formats import (  # noqa: E402
     effective_weight,
     hadamard_factors_np,
     rht_in,
+    rht_in_stack,
     rht_out,
+    rht_out_stack,
     trellis_states,
 )
 from runtime_cuda.qwen4.codec import FMT_TO_ID, PERIODIC_RTR_KSEQ, decode_trellis_np, rtr_wpr
@@ -84,6 +86,45 @@ def test_fixed_width_trellis_compatibility():
 
 
 @pytest.mark.skipif(DEV.type != "cuda", reason="requires NVIDIA hardware and Triton")
+@pytest.mark.parametrize("fmt", ["rtr2p75", "lm4", "lm5"])
+def test_large_prefill_with_output_rotation(fmt):
+    from runtime_cuda.inkling.packed_modules import FastPackedLinear
+    from runtime_cuda.tests.inkling_v080_fixture import linear_case
+
+    meta, arrays, luts, x, expected = linear_case(fmt, out_rot=True)
+    linear = FastPackedLinear(meta, arrays, {name: _t(table) for name, table in luts.items()}, DEV)
+    # 66 rows exercise both the 64-row tile and its masked tail on Ampere and newer.
+    actual = linear(_t(np.tile(x, (2, 1))))
+    np.testing.assert_allclose(actual.cpu(), np.tile(expected, (2, 1)), atol=1e-4, rtol=0)
+
+
+def test_grouped_prefill_retry_preserves_pairs(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("triton")
+    from runtime_cuda.inkling import triton_kernels as kernels
+
+    monkeypatch.setattr(kernels, "_SMALL_BLOCK_ONLY", set())
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    kernel = MagicMock()
+    monkeypatch.setattr(kernels, "_packed_mm_kernel", kernel)
+    launch = kernel.__getitem__.return_value
+    launch.side_effect = [kernels.OutOfResources(2, 1, "shared memory"), None]
+    x = torch.zeros(70, 128)
+    be, bp = kernels.group_by_expert(torch.arange(len(x)) % 2, 2, 64)
+    kernels.packed_matmul(x, x, x, "rtr2p75", 32, 128, lut=x, block_expert=be, block_pairs=bp,
+                          n_pairs=len(x), BLOCK_T=64, BLOCK_M=32, BLOCK_N=32)
+    large, small = launch.call_args_list
+    assert [call.kwargs["BLOCK_T"] for call in (large, small)] == [64, 16]
+    assert torch.equal(small.args[6].repeat_interleave(16), be.repeat_interleave(64))
+    assert torch.equal(small.args[7], bp)
+    assert kernels.prefill_block_t("rtr2p75", x.device) == 16
+    assert kernels.prefill_block_t("rtr2p5", x.device) == 64
+    assert kernels.prefill_block_t("nvfp4", x.device) == 16
+
+
+@pytest.mark.skipif(DEV.type != "cuda", reason="requires NVIDIA hardware and Triton")
 @pytest.mark.parametrize("n", [256, 512, 2048])
 def test_periodic_cuda_stages_and_graph(n):
     """Route eight slabs for one and five tokens, then replay with different experts."""
@@ -140,6 +181,42 @@ def _t(a: np.ndarray) -> torch.Tensor:
     if a.dtype == np.uint32:
         a = a.view(np.int32)
     return torch.from_numpy(np.ascontiguousarray(a)).to(DEV)
+
+
+def _exact_hadamard_matmul(x: np.ndarray, s: np.ndarray, A: np.ndarray, B: np.ndarray, *, out: bool) -> np.ndarray:
+    """Exact float64 Kronecker-factored RHT: equivalent to x @ R.T (in) or x @ R (out) without materializing n x n."""
+    n = x.shape[-1]
+    a, b = A.shape[0], B.shape[0]
+    inv_sqrt = 1.0 / math.sqrt(n)
+    if not out:
+        xs = (x * s).reshape(-1, a, b)
+        return (A @ xs @ B.T).reshape(x.shape) * inv_sqrt
+    z = (A.T @ x.reshape(-1, a, b) @ B).reshape(x.shape)
+    return z * (s * inv_sqrt)
+
+
+@pytest.mark.parametrize("rows", [3, 200])  # under and over RHT_KERNEL_MAX_ROWS: Triton kernel, then the matmul form
+@pytest.mark.parametrize("n", [2304, 3072, 5120, 6144, 17408])  # Inkling and Qwen3.5/3.8 widths
+def test_rht_paths_match_kron(n, rows):
+    A, B = hadamard_factors_np(n)
+    rng = np.random.default_rng(n + rows)
+    s = rng.choice([-1.0, 1.0], size=(2, n))
+    x = rng.standard_normal((2, rows, n))
+    if n <= 3072:
+        R = [np.kron(A, B) * si[None, :] / math.sqrt(n) for si in s]
+        want_in = [x[i] @ R[i].T for i in range(2)]
+        want_out = [x[i] @ R[i] for i in range(2)]
+    else:
+        # Materializing 17408x17408 float64 takes >2.4 GB per matrix; use the exact factored float64 Kronecker product.
+        want_in = [_exact_hadamard_matmul(x[i], s[i], A, B, out=False) for i in range(2)]
+        want_out = [_exact_hadamard_matmul(x[i], s[i], A, B, out=True) for i in range(2)]
+    xs, ss = _t(x.astype(np.float32)), _t(s.astype(np.float32))
+    assert np.abs(rht_in(xs[0], ss[0]).double().cpu().numpy() - want_in[0]).max() < 1e-4
+    assert np.abs(rht_out(xs[0], ss[0]).double().cpu().numpy() - want_out[0]).max() < 1e-4
+    got = rht_in_stack(xs, ss).double().cpu().numpy()
+    assert max(np.abs(got[i] - want_in[i]).max() for i in range(2)) < 1e-4
+    got = rht_out_stack(xs, ss).double().cpu().numpy()
+    assert max(np.abs(got[i] - want_out[i]).max() for i in range(2)) < 1e-4
 
 
 @pytest.mark.parametrize("n", [2304, 1152, 3072, 1024, 384])

@@ -353,15 +353,26 @@ def anthropic_to_openai(req: dict) -> dict:
     if not isinstance(raw_msgs, list) or not raw_msgs:
         raise RequestError(400, "messages must be a non-empty list")
     out_msgs: list[dict[str, Any]] = []
-    if req.get("system") is not None:
-        sys_text = _anthropic_content(req["system"])
-        if sys_text:
-            out_msgs.append({"role": "system", "content": sys_text})
+    system_parts = []
+
+    def add_system(content):
+        # Keep image blocks intact for normalize_messages, which knows whether vision is enabled.
+        parts = _anthropic_content(content)
+        if parts:
+            if system_parts:
+                system_parts.append("\n\n")
+            system_parts.extend(parts if isinstance(parts, list) else [parts])
+
+    add_system(req.get("system"))
     for m in raw_msgs:
         if not isinstance(m, dict):
             raise RequestError(400, "each message must be an object")
         role = m.get("role")
         content = m.get("content")
+        if role == "system":
+            # Some clients put system instructions between turns. Templates expect them first.
+            add_system(content)
+            continue
         if role not in ("user", "assistant"):
             raise RequestError(400, f"unsupported Anthropic role: {role!r}")
         if isinstance(content, str) or content is None:
@@ -422,6 +433,8 @@ def anthropic_to_openai(req: dict) -> dict:
             if user_parts or not out_msgs or out_msgs[-1]["role"] != "tool":
                 out_msgs.append({"role": "user", "content": _anthropic_content(user_parts)})
 
+    if system_parts:
+        out_msgs.insert(0, {"role": "system", "content": _anthropic_content(system_parts)})
     oai: dict[str, Any] = {"messages": out_msgs, "_endpoint": "messages"}
     if "max_tokens" in req:
         oai["max_tokens"] = req["max_tokens"]

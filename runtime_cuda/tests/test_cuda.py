@@ -7,8 +7,9 @@ from unittest.mock import patch
 import numpy as np
 
 from .fixture import build_mini_packed_dir, convert_row_groups
+from runtime_cuda.inkling_cuda import device_ptx, driver as cuda_driver, matvec_tokens
 from runtime_cuda.inkling_cuda.device_model import Device, DeviceModel, PREFILL_CHUNK
-from runtime_cuda.inkling_cuda.driver import Cuda
+from runtime_cuda.inkling_cuda.driver import Cuda, F32, U32
 from runtime_cuda.inkling_cuda.model import Model, VisitCache
 from runtime_cuda.inkling_cuda.packed import FORMATS, Slab, project, rotate
 
@@ -281,6 +282,77 @@ class PackedCudaTests(unittest.TestCase):
                         np.testing.assert_array_equal(verify.step(token), serial.step(token))
             finally:
                 model.close()
+
+    def test_hadamard_paley_matches_legacy_hadamard_bit_for_bit(self):
+        rng = np.random.default_rng(79)
+        dev = Device(self.cuda)
+        try:
+            for width in (384, 1152, 2304, 3072):
+                x = rng.normal(size=(4, width)).astype(np.float32)
+                signs = rng.choice([-1, 1], size=width).astype(np.float32)
+                src, dev_signs = self.cuda.upload(x), dev.weight(signs)
+                with self.cuda.temporary(x.nbytes, x.nbytes) as (out_new, out_old):
+                    for inverse in (False, True):
+                        dev.rotate(src, dev_signs, out_new, inverse, rows=4)
+                        base, table = dev.bases[width]
+                        dev.launch("hadamard", (src, dev_signs.ptr, table, out_old, U32(width), U32(base),
+                                                U32(inverse), F32(width ** -0.5)), (4, 1, 1), shared=4 * width)
+                        np.testing.assert_array_equal(
+                            self.cuda.read(out_new, np.empty_like(x)),
+                            self.cuda.read(out_old, np.empty_like(x)),
+                        )
+        finally:
+            dev.close()
+
+    def test_batched_matvec_matches_per_token_with_row_groups(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            build_mini_packed_dir(path)
+            convert_row_groups(path, mixed=True)
+            model = DeviceModel(path, self.cuda)
+            try:
+                prefix = tuple(np.random.default_rng(101).integers(0, 500, PREFILL_CHUNK + 3).tolist())
+                proposals = (17, 92, 67, 124, 5, 19, 42, 88)
+                with patch.object(cuda_driver, "MATVEC_TOKENS", False):
+                    with model.session(64) as ref:
+                        ref.prefill(prefix)
+                        ref_preds, _ = ref.predict_block(proposals, all_tokens=True)
+                        ref_next = ref.step(33)
+                with patch.object(cuda_driver, "MATVEC_TOKENS", True):
+                    with model.session(64) as fast:
+                        fast.prefill(prefix)
+                        fast_preds, _ = fast.predict_block(proposals, all_tokens=True)
+                        fast_next = fast.step(33)
+                np.testing.assert_array_equal(fast_preds, ref_preds)
+                np.testing.assert_array_equal(fast_next, ref_next)
+            finally:
+                model.close()
+
+
+class TuringPtxTests(unittest.TestCase):
+    def test_sm75_ptx_retarget_replaces_bf16_conversion(self):
+        sm80 = device_ptx.source((8, 0))
+        sm75 = device_ptx.source((7, 5))
+        self.assertIn(".target sm_80", sm80)
+        self.assertIn("cvt.rn.bf16.f32", sm80)
+        self.assertIn(".visible .entry hadamard_paley", sm80)
+        self.assertIn(".target sm_75", sm75)
+        self.assertNotIn(".target sm_80", sm75)
+        self.assertNotIn("cvt.rn.bf16.f32", sm75)
+        self.assertIn(".reg .b32 %bf<2>; .reg .pred %bfnan;", sm75)
+
+
+class NativeMatvecTokensTests(unittest.TestCase):
+    def test_regenerated_kernels_match_checked_in_ptx(self):
+        expected = matvec_tokens.PTX.read_bytes()
+        self.assertNotIn(b"\r", expected)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "matvec.ptx"
+            output.write_bytes(expected.replace(b"\n", b"\r\n"))
+            with patch.object(matvec_tokens, "PTX", output):
+                matvec_tokens._tokens()
+                matvec_tokens._routed()
+            self.assertEqual(output.read_bytes(), expected)
 
 
 if __name__ == "__main__":

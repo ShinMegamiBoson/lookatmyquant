@@ -13,6 +13,7 @@ steps (position lives on the device), so `generate.py` can capture a step in a C
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -60,7 +61,7 @@ from .gemv import DenseStageGEMV, MoESideGEMV
 from .rht import rht
 from .schema import validate_packed_dir
 from .tuning import tuning_for
-from .triton_kernels import group_by_expert, packed_matmul
+from .triton_kernels import SMALL_BLOCK_T, group_by_expert, packed_matmul, prefill_block_t
 
 
 @dataclass
@@ -148,8 +149,36 @@ _COMPILE = os.environ.get("LAMQ_CUDA_COMPILE", "1") != "0"
 torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
 
 
+def _cuda_device_index(args, kwargs) -> int | None:
+    for v in (*args, *kwargs.values()):
+        if isinstance(v, torch.Tensor) and v.is_cuda:
+            return v.device.index
+    return None
+
+
 def _fused(fn):
-    return torch.compile(fn, fullgraph=True, dynamic=True) if _COMPILE else fn
+    if not _COMPILE:
+        return fn
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    eager_devices: set[int] = set()
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        # Inductor skips some bf16 graphs below SM 80. Keep the fallback local to this helper and GPU.
+        if eager_devices and _cuda_device_index(args, kwargs) in eager_devices:
+            return fn(*args, **kwargs)
+        try:
+            return compiled(*args, **kwargs)
+        except RuntimeError as error:
+            if "found no compiled frames" not in str(error):
+                raise
+            index = _cuda_device_index(args, kwargs)
+            if index is None or torch.cuda.get_device_capability(index)[0] >= 8:
+                raise
+            eager_devices.add(index)
+            return fn(*args, **kwargs)
+
+    return run
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -764,7 +793,7 @@ class PackedMoE:
     """Sigmoid top-8 router + packed experts. Small batches use one block per (token, expert) pair, built on the
     device without a host sync (capturable); large batches group pairs by expert first."""
 
-    BLOCK_T = 16
+    BLOCK_T = SMALL_BLOCK_T
 
     def __init__(self, arrays, luts, router_w, router_bias, cfg: Inkling2Config, device):
         self.cfg = cfg
@@ -852,13 +881,16 @@ class PackedMoE:
             pairs = torch.nonzero(loc >= 0).squeeze(1)
             if pairs.numel() == 0:
                 continue
-            be, bp = group_by_expert(loc[pairs].long(), n_local, self.BLOCK_T)
+            fmt = "nvfp4" if mat is None else mat.fmt
+            # Only step up to 64-token blocks once experts average >32 pairs; sparse short prompts are 2.5x slower at 64.
+            bt = prefill_block_t(fmt, x_raw.device) if pairs.numel() > n_local * 32 else self.BLOCK_T
+            be, bp = group_by_expert(loc[pairs].long(), n_local, bt)
             bp = torch.where(bp >= 0, pairs.to(torch.int32)[bp.clamp(min=0).long()], bp)
             if mat is None:
-                packed_matmul(xin, nv[0], nv[1], "nvfp4", m, n, levels=nv[2], block_expert=be, block_pairs=bp,
-                              n_pairs=P, x_div=x_div, out=y)
+                packed_matmul(xin, nv[0], nv[1], fmt, m, n, levels=nv[2], block_expert=be, block_pairs=bp,
+                              n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
             else:
-                mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, out=y)
+                mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:

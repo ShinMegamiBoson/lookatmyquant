@@ -379,6 +379,36 @@ def test_engine_keeps_a_model_thread_across_clients():
     assert not engine.model_thread.is_alive()
 
 
+def test_anthropic_system_role_messages_join_the_system_prompt() -> None:
+    """Claude Code sends system-role messages; templates take system text only first."""
+    oai = anthropic_to_openai({"system": "S0", "max_tokens": 8, "messages": [
+        {"role": "system", "content": "S1"}, {"role": "user", "content": "hi"},
+        {"role": "system", "content": [{"type": "text", "text": "S2"}]}, {"role": "user", "content": "q"}]})
+    assert [m["role"] for m in oai["messages"]] == ["system", "user", "user"]
+    assert oai["messages"][0]["content"] == "S0\n\nS1\n\nS2"
+    oai = anthropic_to_openai({"max_tokens": 8, "messages": [{"role": "system", "content": "S1"}, {"role": "user", "content": "hi"}]})
+    assert oai["messages"][0] == {"role": "system", "content": "S1"}
+
+    from runtime_mlx.vision_common import IMAGE_PLACEHOLDER
+
+    first = {"type": "image", "source": {"type": "url", "url": "https://example.org/first.png"}}
+    second = {"type": "image", "source": {"type": "url", "url": "https://example.org/second.png"}}
+    user = {"role": "user", "content": "hi"}
+    empty = [{"role": "system", "content": c} for c in (None, "", [], [{"type": "text", "text": ""}])]
+    assert anthropic_to_openai({"system": [], "messages": [*empty, user]})["messages"] == [user]
+    msgs = anthropic_to_openai({
+        "system": [{"type": "text", "text": "A"}, first],
+        "messages": [user, *empty, {"role": "system", "content": [second, {"type": "text", "text": "B"}]},
+                     {"role": "system", "content": "C"}],
+    })["messages"]
+    images = []
+    normalized = normalize_messages(msgs, images=images)
+    assert normalized == [{"role": "system", "content": f"A{IMAGE_PLACEHOLDER}\n\n{IMAGE_PLACEHOLDER}B\n\nC"}, user]
+    assert images == [first["source"]["url"], second["source"]["url"]]
+    omitted = "[image omitted: this server is text-only]"
+    assert normalize_messages(msgs)[0]["content"] == f"A{omitted}\n\n{omitted}B\n\nC"
+
+
 def test_anthropic_messages_endpoint() -> None:
     srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "inkling-test", api_key="secret", loopback=False))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -854,6 +884,7 @@ def main() -> None:
     test_network_auth_and_generation_admission()
     test_ui_page_and_same_origin_requests()
     test_engine_keeps_a_model_thread_across_clients()
+    test_anthropic_system_role_messages_join_the_system_prompt()
     test_anthropic_messages_endpoint()
     test_openai_responses_endpoint()
     test_repetition_guard()

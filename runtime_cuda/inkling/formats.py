@@ -102,10 +102,19 @@ def _rht_out(y, signs, A, B):
     return z * (signs.float() * (1.0 / math.sqrt(m)))
 
 
+# The Triton kernel (rht.py) is built for decode: one program per row. From this many rows (prefill) the same transform
+# as two float32 matmuls, A X Bᵀ, is far faster (17 ms -> under 1 ms a call on 2,048 x 5,120) and at least as exact.
+RHT_KERNEL_MAX_ROWS = 64
+
+
+def _use_kernel(x: torch.Tensor) -> bool:
+    return x.is_cuda and x.numel() // x.shape[-1] < RHT_KERNEL_MAX_ROWS
+
+
 def rht_in_stack(xs: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """`xs[i] @ R_in(signs[i]).T` for a stack `xs` `[S, T, n]` and `signs` `[S, n]`: one batched rotation, as the
     MLX runtime's multi-sign `rht_in_2304_fast` (the five attention matrices that read the same input)."""
-    if xs.is_cuda:
+    if _use_kernel(xs):
         from .rht import rht
         return rht(xs, signs, False)
     A, B = _factors(xs.shape[-1], xs.device)
@@ -113,7 +122,7 @@ def rht_in_stack(xs: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 
 def rht_out_stack(ys: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
-    if ys.is_cuda:
+    if _use_kernel(ys):
         from .rht import rht
         return rht(ys, signs, True)
     A, B = _factors(ys.shape[-1], ys.device)
@@ -122,7 +131,7 @@ def rht_out_stack(ys: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 def rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """`x @ R_in.T` with `R_in = H diag(signs) / sqrt(n)` (MLX `rht_apply_in`). Computes in float32."""
-    if x.is_cuda:  # one Triton launch, tf32x3 tensor cores (rht.py)
+    if _use_kernel(x):  # one Triton launch, tf32x3 tensor cores (rht.py)
         from .rht import rht
         return rht(x.reshape(-1, x.shape[-1]), signs, False).reshape(x.shape)
     A, B = _factors(x.shape[-1], x.device)
@@ -131,7 +140,7 @@ def rht_in(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 def rht_out(y: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     """`y @ R_out` (MLX `rht_apply_out`). Computes in float32."""
-    if y.is_cuda:
+    if _use_kernel(y):
         from .rht import rht
         return rht(y.reshape(-1, y.shape[-1]), signs, True).reshape(y.shape)
     A, B = _factors(y.shape[-1], y.device)

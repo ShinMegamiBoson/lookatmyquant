@@ -13,10 +13,42 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.errors import OutOfResources
 
 from ..format_metadata import FMT_PARAMS, PERIODIC_RTR_KSEQ, rtr_period_offsets, rtr_wpr
 
 KIND_TRELLIS, KIND_LM8, KIND_LM_PACKED, KIND_NVFP4 = 0, 1, 2, 3
+
+# Token rows one program shares each decoded weight tile with. 16 re-decodes every weight once per 16 tokens, which
+# made the decode the bulk of an Inkling prefill; 64 measured 453 -> 673 tok/s on 8k tokens (RTX 3090 Ti), same tokens.
+# 128 needs 120 KB of shared memory against a 99 KB limit. A format whose 64-row tile does not fit falls back to 16.
+PREFILL_BLOCK_T = 64
+SMALL_BLOCK_T = 16
+_SMALL_BLOCK_ONLY: set[tuple[str, torch.device]] = set()
+_LARGE_BLOCK_CAPABLE: dict[torch.device, bool] = {}
+
+
+def _device_key(device: torch.device | str | None) -> torch.device:
+    dev = torch.device("cuda" if device is None else device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def prefill_block_t(fmt: str, device: torch.device | str | None = None) -> int:
+    dev = _device_key(device)
+    if fmt == "nvfp4" or (fmt, dev) in _SMALL_BLOCK_ONLY:
+        return SMALL_BLOCK_T
+    if dev.type == "cuda" and torch.cuda.is_available():
+        if dev not in _LARGE_BLOCK_CAPABLE:
+            _LARGE_BLOCK_CAPABLE[dev] = torch.cuda.get_device_capability(dev)[0] >= 8
+        if not _LARGE_BLOCK_CAPABLE[dev]:
+            return SMALL_BLOCK_T  # Turing spills registers at 64.
+    return PREFILL_BLOCK_T
+
+
+def mark_small_block_only(fmt: str, device: torch.device | str | None = None) -> None:
+    _SMALL_BLOCK_ONLY.add((fmt, _device_key(device)))
 
 
 @triton.jit
@@ -141,7 +173,7 @@ def packed_matmul(
     block_pairs: torch.Tensor | None = None,
     n_pairs: int | None = None,
     x_div: int = 1,
-    BLOCK_T: int = 16,
+    BLOCK_T: int | None = None,
     BLOCK_M: int | None = None,
     BLOCK_N: int | None = None,
     out: torch.Tensor | None = None,
@@ -149,19 +181,19 @@ def packed_matmul(
 ) -> torch.Tensor:
     """See module doc. `codes` is `[E, m, wpr]` int32 (trellis) or `[E, m*n*k/8]` uint8 (lm); `scales` `[E, m]`.
     `fmt="nvfp4"`: codes `[E, m, n/2]` uint8, `scales` the block scales `[E, m, n/16]` uint8, `levels` the outer
-    scales `[E]` float32; X is the UNROTATED activation."""
+    scales `[E]` float32; X is the UNROTATED activation. Dense calls default to 16 rows below 64 tokens.
+    For grouped calls `BLOCK_T` describes the caller's padded pair layout (16 by default)."""
+    if block_expert is None:
+        n_pairs = x.shape[0]
+        if BLOCK_T is None:
+            BLOCK_T = PREFILL_BLOCK_T if n_pairs >= PREFILL_BLOCK_T else SMALL_BLOCK_T
+    elif BLOCK_T is None:
+        BLOCK_T = SMALL_BLOCK_T
     if BLOCK_M is None or BLOCK_N is None:
         from .tuning import tuning_for
 
         bm, bn = tuning_for(x.device).prefill
         BLOCK_M, BLOCK_N = BLOCK_M or bm, BLOCK_N or bn
-    if block_expert is None:  # dense: one expert, X rows = output rows
-        T = x.shape[0]
-        n_pairs = T
-        nb = triton.cdiv(T, BLOCK_T)
-        block_expert = torch.zeros(nb, dtype=torch.int32, device=x.device)
-        bp = torch.arange(nb * BLOCK_T, dtype=torch.int32, device=x.device)
-        block_pairs = torch.where(bp < T, bp, -1)
     y = out if out is not None else torch.empty(n_pairs, m, dtype=torch.float32, device=x.device)
     sb = e4m3 = scales  # dummies unless NVFP4
     steps = PERIODIC_RTR_KSEQ.get(fmt, ())
@@ -184,11 +216,29 @@ def packed_matmul(
         wpr = rtr_wpr(n, fmt) if steps else n * kbits // 32
         kbits = steps[0] if steps else kbits
         lev, lev_stride, lut_arg = lut, 0, lut
-    grid = (triton.cdiv(m, BLOCK_M), block_expert.numel())
+
+    def launch(bt):
+        if block_expert is None:
+            nb = triton.cdiv(n_pairs, bt)
+            experts = torch.zeros(nb, dtype=torch.int32, device=x.device)
+            bp = torch.arange(nb * bt, dtype=torch.int32, device=x.device)
+            pairs = torch.where(bp < n_pairs, bp, -1)
+        else:
+            # Split a padded expert block on retry without re-sorting or moving pairs.
+            experts = block_expert if bt == BLOCK_T else block_expert.repeat_interleave(BLOCK_T // bt)
+            pairs = block_pairs
+        grid = (triton.cdiv(m, BLOCK_M), experts.numel())
+        _launch(grid, x, codes, scales, lut_arg, lev, y, experts, pairs, m, n, wpr, lev_stride, x_div,
+                kind, kbits, g, K, hm, bt, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps)
+        return y
+
     with torch.cuda.device(x.device):
-        _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
-                kind, kbits, g, K, hm, BLOCK_T, BLOCK_M, BLOCK_N, precise, sb, e4m3, steps)
-    return y
+        if BLOCK_T > SMALL_BLOCK_T and prefill_block_t(fmt, x.device) > SMALL_BLOCK_T:
+            try:
+                return launch(BLOCK_T)
+            except OutOfResources:  # Compilation failed before writing any output.
+                mark_small_block_only(fmt, x.device)
+        return launch(SMALL_BLOCK_T)
 
 
 def _launch(grid, x, codes, scales, lut_arg, lev, y, block_expert, block_pairs, m, n, wpr, lev_stride, x_div,
