@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from runtime_cuda import bounded_recall as br
 from runtime_cuda.bounded_recall import (
     BoundedCacheTorch,
     BoundedRecallSessionTorch,
@@ -14,6 +15,7 @@ from runtime_cuda.bounded_recall import (
     fit_projection,
     pack_signs,
 )
+from runtime_cuda.tests.bounded_recall_cases import RecallCases
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
     double_hadamard_basis_np,
@@ -95,6 +97,70 @@ def tiny(arch, device="cpu", trained=32):
         )
         model = Qwen3_5ForCausalLM(cfg)
     return model.eval().to(device)
+
+
+class TestCompactRecall(RecallCases):
+    cfg = CFG
+    array = staticmethod(torch.tensor)
+    backend = br
+    other_framework = "mlx"
+    keys = br.NoPEKeyIndexTorch
+    reverse = br.ReverseAnchorIndexTorch
+
+    @staticmethod
+    def session(arch, cfg, projections=None):
+        return BoundedRecallSessionTorch(tiny(arch), Tokenizer(), cfg, projections)
+
+
+def test_nope_masks():
+    from types import SimpleNamespace
+
+    partial = SimpleNamespace(inv_freq=torch.ones(32))
+    tail = br.nope_mask_for_rope_torch(partial, 256)
+    assert tail.sum() == 192 and tail[64:].all()
+    freq = torch.tensor([1] * 64 + [0] * 190 + [torch.inf, torch.nan])
+    rope = SimpleNamespace(full_attention_inv_freq=freq, inv_freq=torch.ones(256))
+    mask = br.nope_mask_for_rope_torch(rope, 512)
+    assert mask.sum() == 384 and mask[64:256].all() and mask[320:].all()
+
+
+@pytest.mark.parametrize("bits", [0, 2])
+def test_archive_preserves_native_prefill_chunks(bits):
+    cfg = replace(CFG, qk_bits=bits)
+    s = BoundedRecallSessionTorch(tiny("qwen"), Tokenizer(), cfg)
+    expected = s._fresh_cache()
+    ids = list(range(8, 68))
+    for part in s._chunks(ids, 7):
+        expected.step(part)
+    s.archive(ids, chunk_size=7)
+    for i, field in s.cache.fields.items():
+        for x, y in zip(field.state, expected.fields[i].state, strict=True):
+            assert torch.equal(x, y)
+    if bits:
+        assert all(pages[0][0].shape[1] == len(ids) for pages in s.qk_index._pages.values())
+
+
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+def test_opening_question_runtime(arch):
+    from types import SimpleNamespace
+
+    from runtime_cuda import generate_stream
+
+    model = SimpleNamespace(
+        target=tiny(arch),
+        engine="lamq_torch",
+        global_kv="recall_qk2",
+        bounded_cfg=replace(CFG, qk_bits=2),
+        bounded_session=None,
+        tokenizer=Tokenizer(),
+        drafter=None,
+    )
+    ids = [2, *range(8, 68)]
+    stats = {}
+    assert len(list(generate_stream(model, ids, explicit_query_end=7, stats_out=stats, max_tokens=1))) == 1
+    assert stats["reverse_anchor_bytes"] > 0
+    assert model.bounded_session.index.cold_ids.tolist() == ids[7:]
+    assert model.bounded_session.query_prefix_skip == 1
 
 
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
@@ -190,6 +256,10 @@ def test_cuda_turn_boundary(monkeypatch):
     engine.args, engine.tokenizer = args, tok
     engine.bounded = engine.supports_sampling_filters = True
     engine.is_inkling = engine.is_qwen4 = False
+    engine.model = SimpleNamespace(bounded_cfg=CFG)
+    top = [{"role": "user", "content": "question document"}]
+    job = engine.prepare({"messages": top, "anchor_query_tokens": 8})
+    assert job["ids"][job["query_prefix_skip"] : job["explicit_query_end"]] == tok.encode("question")
     model = SimpleNamespace(engine="lamq_torch", global_kv="recall")
     monkeypatch.setattr("runtime_cuda.open_model", lambda *a, **kw: nullcontext((model, tok)))
     monkeypatch.setattr("runtime_cuda.eos_ids", lambda *a: {1})
@@ -399,6 +469,10 @@ def test_open_stream_reset_and_server(tmp_path, arch):
         assert list(stream_tokens(model, ids, eos_ids={first[0]}, **kw)) == first[:1]
         model.reset_bounded_session()
         assert model.bounded_session is None
+    with open_model(tmp_path, device="cpu", global_kv="recall_qk") as (model, _):
+        stats = {}
+        assert len(list(stream_tokens(model, ids * 20, max_tokens=2, explicit_query_end=8, stats_out=stats))) == 2
+        assert stats["qk_index_bytes"] > 0 and stats["reverse_anchor_bytes"] > 0
     with open_model(tmp_path, device="cpu") as (stock, _), pytest.raises(ValueError, match="context"):
         list(stream_tokens(stock, ids, max_tokens=1))
     with pytest.raises(ValueError, match="global-kv"), open_model(tmp_path, device="cpu", global_kv="bad"):

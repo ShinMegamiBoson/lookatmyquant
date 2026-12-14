@@ -20,6 +20,7 @@ from functools import partial
 
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
+    add_anchor_query_arg,
     add_benchmark_command,
     add_drafter_args,
     add_lora_args,
@@ -35,7 +36,7 @@ from runtime_cuda.cli import (
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
-from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode
+from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
 from .runtime import (
     Chunk,
     Runtime,
@@ -43,6 +44,7 @@ from .runtime import (
     encode_messages,
     encode_prompt,
     inspect_model,
+    prompt_query_options,
 )
 
 
@@ -238,6 +240,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         adaptive=not args.no_adaptive,
         prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
+        **({"explicit_query_end": args.anchor_query_tokens} if getattr(args, "anchor_query_tokens", None) else {}),
         **({"images": args.image} if args.image else {}),
     )) as chunks:
         return _write_generation(args, chunks)
@@ -252,7 +255,11 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
         else:
             ids = encode_prompt(tokenizer, prompt, system=args.system, thinking=args.thinking)
-        yield from stream(ids)
+        options = prompt_query_options(
+            tokenizer, ids, prompt, getattr(args, "anchor_query_tokens", None),
+            chat=not args.raw, system=args.system, thinking=args.thinking,
+        )
+        yield from stream(ids, **options)
 
 
 @contextmanager
@@ -273,7 +280,7 @@ def _cuda_session(args: argparse.Namespace):
 
         bounded = is_bounded_kv_mode(getattr(model, "global_kv", None) or args.global_kv)
 
-        def stream(ids, messages=None):
+        def stream(ids, messages=None, **query_options):
             nonlocal drafter
             visual = {}
             if getattr(args, "image", None):
@@ -300,7 +307,7 @@ def _cuda_session(args: argparse.Namespace):
                 model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
                 drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temp,
                 seed=args.seed, top_p=args.top_p, top_k=args.top_k, stats_out=stats, prefill_chunk=args.prefill_chunk,
-                **visual,
+                **visual, **query_options,
             )) as tokens:
                 for tid in tokens:
                     if tid in stop_ids:
@@ -574,6 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
+    add_anchor_query_arg(p_gen)
     add_vision_args(p_gen)
     p_gen.add_argument("--image", action="append", metavar="SOURCE",
                        help="image path, URL, or base64 image data URI (repeat for multiple images)")
@@ -641,6 +649,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if getattr(args, "anchor_query_tokens", None) is not None:
+        if args.anchor_query_tokens <= 0:
+            parser.error("--anchor-query-tokens must be positive")
+        if args.global_kv and not getattr(parse_bounded_kv_config(args.global_kv), "enable_recall", False):
+            parser.error("--anchor-query-tokens requires a recall mode")
     try:
         validate_draft_args(args)
         validate_lora_args(args)

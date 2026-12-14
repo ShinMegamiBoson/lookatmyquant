@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import partial
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -17,7 +18,11 @@ from runtime_mlx._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    NoPEKeyIndex,
     RecallSession,
+    ReverseAnchorIndex,
+    bos_token,
+    dimension_selector,
     query_input,
     residual_layers,
 )
@@ -25,10 +30,28 @@ from runtime_mlx._bounded_common import (
     Projection as BaseProjection,
 )
 from runtime_mlx.bounded_kv_config import (
+    LEVELS_2BIT,
+    RHT_C1,
+    RHT_C2,
+    THRESHOLD_2BIT,
     double_hadamard_basis_np,
     parse_bounded_kv_config,
     resolve_base_kind,
 )
+
+
+def nope_mask_for_rope_torch(rope, head_dim):
+    """Global rotary pairs with zero frequency and the unrotated head tail."""
+    freq = getattr(rope, "full_attention_inv_freq", None)
+    if freq is None:
+        freq = rope.inv_freq
+    freq = freq.detach().float().cpu().numpy().reshape(-1)
+    d = 2 * len(freq)
+    if d > head_dim:
+        raise ValueError("Invalid rotary dimension")
+    mask = np.arange(head_dim) >= d
+    mask[:d] = np.tile((freq == 0) | ~np.isfinite(freq), 2)
+    return mask
 
 
 class Projection(BaseProjection):
@@ -84,10 +107,27 @@ def _sync(*xs):
         torch.cuda.synchronize(xs[0].device)
 
 
-class ResidualBinaryIndexTorch(BinaryIndex):
-    _fit = staticmethod(fit_projection)
+class _TorchOps:
     _cat = staticmethod(torch.cat)
-    _sync = staticmethod(_sync)
+    _stack = staticmethod(torch.stack)
+    _max = staticmethod(torch.amax)
+    _maximum = staticmethod(torch.maximum)
+    _where = staticmethod(torch.where)
+    _span_scores = staticmethod(span_scores)
+    _half = staticmethod(torch.Tensor.half)
+    _float = staticmethod(torch.Tensor.float)
+
+    @staticmethod
+    def _array(x, like):
+        return torch.as_tensor(x, device=like.device)
+
+    @staticmethod
+    def _numpy(x):
+        return x.detach().cpu().numpy()
+
+    @staticmethod
+    def _pad(x, left, right, value):
+        return F.pad(x, (left, right), value=value)
 
     @staticmethod
     def _buffer(x):
@@ -97,24 +137,88 @@ class ResidualBinaryIndexTorch(BinaryIndex):
     def _realize(*xs):
         pass
 
+    _schedule = _realize
+
+
+class NoPEKeyIndexTorch(_TorchOps, NoPEKeyIndex):
+    @staticmethod
+    def _rotate(x, matrix):
+        return x.float() @ matrix
+
+    @staticmethod
+    def _quantize(x, bits):
+        rms = x.square().mean(-1, keepdim=True).sqrt()
+        if bits == 1:
+            if x.size(-1) % 8:
+                x = F.pad(x, (0, -x.size(-1) % 8), value=-1)
+            return pack_signs(x), (rms / RHT_C1).half()
+        z = x / rms.clamp_min(1e-12)
+        symbols = (z >= -THRESHOLD_2BIT).byte() + (z >= 0) + (z >= THRESHOLD_2BIT)
+        if z.size(-1) % 4:
+            symbols = F.pad(symbols, (0, -z.size(-1) % 4))
+        shifts = torch.arange(0, 8, 2, dtype=torch.uint8, device=x.device)
+        codes = (symbols.unflatten(-1, (-1, 4)) << shifts).sum(-1, dtype=torch.uint8)
+        return codes, (rms / RHT_C2).half()
+
+    @staticmethod
+    def _unpack(codes, scales, bits, d):
+        shifts = torch.arange(0, 8, bits, dtype=torch.uint8, device=codes.device)
+        symbols = ((codes[..., None] >> shifts) & ((1 << bits) - 1)).flatten(-2)[..., :d]
+        if bits == 2:
+            levels = torch.tensor(LEVELS_2BIT, device=codes.device, dtype=torch.float16)
+            values = levels[symbols.long()]
+        else:
+            values = symbols.half().mul_(2).sub_(1)
+        return values * scales
+
+
+class ReverseAnchorIndexTorch(_TorchOps, ReverseAnchorIndex):
+    pass
+
+
+class ResidualBinaryIndexTorch(_TorchOps, BinaryIndex):
+    _fit = staticmethod(fit_projection)
+    _sync = staticmethod(_sync)
+    _pack_signs = staticmethod(pack_signs)
+    _normalize = staticmethod(partial(F.normalize, dim=-1))
+
+    @staticmethod
+    def _dense(q):
+        return unpack_signs(q) / math.sqrt(q.size(-1) * 8) if q.dtype == torch.uint8 else q
+
+    @staticmethod
+    def _fit_block_centroids(x, cap, sink_skip):
+        x = x[:, sink_skip:]
+        n = x.size(1)
+        if n <= cap:
+            return F.pad(x.half(), (0, 0, 0, cap - n))
+        old = None
+        batch = min(n, 256)
+        decay = math.exp(-1 / math.sqrt(math.ceil(n / batch)))
+        for start in range(0, n, batch):
+            k = x[None, :, start : start + batch].float()
+            zeros = k.new_zeros(k.shape[:-1])
+            if old is not None:
+                old.mass = old.mass * decay
+            old = emeans(old, Centroids(k, zeros[..., None], torch.ones_like(zeros), zeros), cap)
+        return old.k[0].half()
+
     @staticmethod
     def _pack(proj, x):
         return pack_signs((x.float() - proj.mean) @ proj.matrix)
 
+    def _maxima(self, query, i, sink_skip=0):
+        binary = query.dtype == torch.uint8
+        q = unpack_signs(query, torch.bfloat16 if query.is_cuda else torch.float32) if binary else query.float()
+        divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
+        reduced = []
+        for j, page in enumerate(self._pages):
+            sim = (q @ unpack_signs(page[i], q.dtype).T) / divisor
+            reduced.append(self._pool(sim, self.span_size, skip=max(0, sink_skip - j * self.page_size)))
+        return torch.cat(reduced, -1).float()
+
     def score_spans(self, queries, eligible):
-        scores = 0
-        for i, query in enumerate(queries):
-            binary = query.dtype == torch.uint8
-            q = unpack_signs(query, torch.bfloat16 if query.is_cuda else torch.float32) if binary else query.float()
-            divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
-            reduced = []
-            for page in self._pages:
-                sim = (q @ unpack_signs(page[i], q.dtype).T) / divisor
-                if sim.size(-1) % self.span_size:
-                    sim = F.pad(sim, (0, -sim.size(-1) % self.span_size), value=-torch.inf)
-                reduced.append(sim.unflatten(-1, (-1, self.span_size)).amax(-1))
-            scores = scores + span_scores(torch.cat(reduced, -1).float(), eligible, self.cfg.tau)
-        return scores
+        return sum(span_scores(self._maxima(q, i), eligible, self.cfg.tau) for i, q in enumerate(queries))
 
     def _rank(self, queries, eligible, count):
         mask = torch.as_tensor(eligible, device=queries[0].device)
@@ -206,7 +310,7 @@ def _rotate(x, cos, sin):
 class _GlobalField(BoundedField):
     @staticmethod
     def _alloc(x, n):
-        return x.new_empty((*x.shape[:-2], n, x.shape[-1]))
+        return x.new_zeros((*x.shape[:-2], n, x.shape[-1]))
 
     @staticmethod
     def _join(xs):
@@ -372,6 +476,7 @@ class BoundedCacheTorch:
         self.trained = config.max_position_embeddings
         self.device = next(base.parameters()).device
         self.position = 0
+        self.observer = None
         self.cache = DynamicCache(config=config)
         self.cache_arg = _cache_key(base)
         self.fields, self.owners = {}, {}
@@ -437,10 +542,15 @@ class BoundedCacheTorch:
             v = raw if a.v_proj is None else a.v_proj(hidden_states).view(shape)
             if hasattr(a, "v_norm"):
                 v = a.v_norm(v)
-            read = field.update(a.k_norm(raw).transpose(1, 2), v.transpose(1, 2))
+            k = a.k_norm(raw).transpose(1, 2)
+            if self.observer is not None:
+                self.observer(i, q, k)
+            read = field.update(k, v.transpose(1, 2))
             if getattr(a, "store_full_length_kv", False):
                 shared_kv_states["full_attention"] = read
         else:
+            if self.observer is not None:
+                self.observer(i, q)
             read = shared_kv_states["full_attention"]
         out = field.attend(q, read, a.scaling).transpose(1, 2).reshape(b, t, -1)
         if gate is not None:
@@ -488,20 +598,35 @@ class BoundedCacheTorch:
 
 
 class BoundedRecallSessionTorch(RecallSession):
+    _binary_class = ResidualBinaryIndexTorch
+    _key_class = NoPEKeyIndexTorch
+    _reverse_class = ReverseAnchorIndexTorch
+
     def __init__(self, model, tokenizer, cfg, projections=None):
         self.model, self.tokenizer, self.cfg = model, tokenizer, cfg
         self.projections = projections
         self.taps = residual_layers(len(_backbone(model).layers))
         self.reset()
 
-    def reset(self):
-        self.cache = self._fresh_cache()
-        self.cfg, self.trained = self.cache.cfg, self.cache.trained
-        self.index = ResidualBinaryIndexTorch(self.cfg, self.projections, taps=self.taps)
-        self.archived_ids = []
-
     def _fresh_cache(self):
-        return BoundedCacheTorch(self.model, self.cfg)
+        cache = BoundedCacheTorch(self.model, self.cfg)
+        self.cfg, self.trained = cache.cfg, cache.trained
+        self._bos = bos_token(self.tokenizer, cache.base.config)
+        return cache
+
+    def _layout(self):
+        base = self.cache.base
+        owners, layout, selectors = {}, [], {}
+        for i, owner in self.cache.owners.items():
+            attn = base.layers[i].self_attn
+            if attn.head_dim not in selectors:
+                mask = nope_mask_for_rope_torch(base.rotary_emb, attn.head_dim)
+                selectors[attn.head_dim] = dimension_selector(mask, torch.cat) if mask.any() else None
+            select = selectors[attn.head_dim]
+            if select is not None:
+                slot = owners.setdefault(owner, len(owners))
+                layout.append((i, slot, select, attn.scaling))
+        return layout
 
     def _fork(self):
         return self.cache.fork_for_readout(self.cfg.readout_window)
@@ -514,8 +639,21 @@ class BoundedRecallSessionTorch(RecallSession):
         if self.cache.device.type == "cuda":
             torch.cuda.synchronize(self.cache.device)
 
-    def _query(self, ids):
-        return extract_query_residuals_torch(self.model, ids, self.tokenizer, self.taps)
+    def _query_hidden(self, ids, observe=None):
+        if observe is None:
+            return extract_query_residuals_torch(self.model, ids, self.tokenizer, self.taps)
+
+        def tap(i, module, args, output):
+            observe(i, output.transpose(1, 2))
+
+        # The stateless pass uses the native attention modules. Their normalized
+        # queries are available immediately before the rotary embedding.
+        with ExitStack() as hooks:
+            for i in observe.select:
+                norm = self.cache.base.layers[i].self_attn.q_norm
+                hooks.enter_context(norm.register_forward_hook(partial(tap, i)))
+            taps = (*self.taps, max(observe.select))
+            return extract_query_residuals_torch(self.model, ids, self.tokenizer, taps)[:2]
 
     @staticmethod
     def _memory(cache):
@@ -527,8 +665,13 @@ class BoundedRecallSessionTorch(RecallSession):
             return cache.step(ids)
         return cache.step(ids, keep=1)[0, -1]
 
+    def _archive_chunks(self, ids, size):
+        # Keep the caller's chunk boundaries. BoundedCacheTorch.step handles
+        # the additional splits needed for centroid flushes within each chunk.
+        return self._chunks(ids, size, self.cache.position)
+
     @torch.no_grad()
-    def archive(self, token_ids, chunk_size=512):
+    def _archive_step(self, part, observe):
         collected = {i: [] for i in self.taps}
 
         def tap(i, module, args, output):
@@ -538,12 +681,11 @@ class BoundedRecallSessionTorch(RecallSession):
         with ExitStack() as hooks:
             for i in collected:
                 hooks.enter_context(self.cache.base.layers[i].register_forward_hook(partial(tap, i)))
-            for part in self._chunks(token_ids, chunk_size, self.cache.position):
-                self.cache.step(part)
-                self.index.append(part, tuple(torch.cat(collected[i]) for i in self.taps))
-                for values in collected.values():
-                    values.clear()
-                self.archived_ids.extend(part)
+            if observe is not None:
+                self.cache.observer = observe
+                hooks.callback(setattr, self.cache, "observer", None)
+            self.cache.step(part)
+        return tuple(torch.cat(collected[i]) if len(collected[i]) > 1 else collected[i][0] for i in self.taps)
 
     def stream_answer(
         self,
@@ -558,6 +700,8 @@ class BoundedRecallSessionTorch(RecallSession):
         eos_ids=(),
         stats_out=None,
         explicit_query_start=None,
+        explicit_query_end: int | None = None,
+        query_prefix_skip=0,
         prefill_chunk=None,
     ):
         from .qwen4.model import _sample_next
@@ -568,7 +712,9 @@ class BoundedRecallSessionTorch(RecallSession):
             rng = torch.Generator(device=self.cache.device).manual_seed(seed)
         if max_tokens <= 0:
             return
-        branch, logits = self._prepare(prompt_ids, stats, explicit_query_start, prefill_chunk, max_tokens)
+        branch, logits = self._prepare(
+            prompt_ids, stats, explicit_query_start, prefill_chunk, max_tokens, explicit_query_end, query_prefix_skip
+        )
         token = None
         start = time.perf_counter()
         try:
@@ -585,8 +731,8 @@ class BoundedRecallSessionTorch(RecallSession):
             stats.update(decode_tokens=i, rounds_s=time.perf_counter() - start, kv_bytes=branch.memory_bytes())
 
 
-def stream_tokens_bounded(model, ids, **kwargs):
+def stream_tokens_bounded(model, ids, *, explicit_query_end: int | None = None, **kwargs):
     if model.bounded_session is None:
         cfg = model.bounded_cfg or parse_bounded_kv_config(model.global_kv)
         model.bounded_session = BoundedRecallSessionTorch(model.target, model.tokenizer, cfg)
-    return model.bounded_session.stream_answer(ids, **kwargs)
+    return model.bounded_session.stream_answer(ids, explicit_query_end=explicit_query_end, **kwargs)

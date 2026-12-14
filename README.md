@@ -209,7 +209,17 @@ lamq chat /path/to/gemma4-e2b-pack --global-kv bounded_recall --thinking --stats
 lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB --device cuda --global-kv bounded_recall --stats -p - < long_doc_and_question.txt
 ```
 
-Supported modes on Qwen3.5 and Gemma 4 are `bounded`, `bounded_emeans`, `bounded_stream`, `bounded_recall` (alias `recall`), and `bounded_recall_multihop`. Retrieval replays up to 10 localized spans into a 4,096-token window, so it fits long-document QA, needle lookup, and multi-turn chat rather than whole-document aggregation tasks that need all tokens at once.
+Use `bounded_emeans` or `bounded_stream` to choose the base cache explicitly. For recall, the following modes add to the 36 bytes per document token used by `bounded_recall` (alias `recall`). Key storage depends on the model’s attention heads.
+
+| Mode | When to use it | Extra bytes per token on Gemma 4 E2B | Extra bytes per token on Qwen3.5 4B |
+| --- | --- | ---: | ---: |
+| `bounded_recall_qk` | Combine residual matches with attention matches using one-bit keys | 150 | 832 |
+| `bounded_recall_qk2` | Keep more precise attention matches using two-bit keys | 294 | 1,600 |
+| `bounded_recall_diverse` | Favor distinct passages when several 4,096-token blocks repeat the same evidence | 1 | 1 |
+
+If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. This stores the opening keys plus two bytes per retained question token, global query head and 256-token span. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
+
+For ranked document slices, call `session.retrieve_blocks(query_ids, count=4)` on an archived recall session. Each pair gives a start offset and an exclusive end offset in document tokens. With `feedback=True`, the model rereads the best span from each selected block before choosing the next one.
 
 **Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `inkling2-split-v2`, `turbo4-packed-1`, and `lamq.json` exports):
 

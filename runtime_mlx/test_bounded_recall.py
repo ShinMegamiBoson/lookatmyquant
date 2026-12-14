@@ -6,6 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from runtime_cuda.tests.bounded_recall_cases import RecallCases
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
     double_hadamard_basis_np,
@@ -18,6 +19,7 @@ from runtime_mlx.bounded_kv_config import (
 
 mx = pytest.importorskip("mlx.core")
 
+from runtime_mlx import bounded_recall as br
 from runtime_mlx.bounded_recall import (
     BoundedAttnCacheMLX,
     BoundedRecallSessionMLX,
@@ -102,6 +104,76 @@ def tiny(arch, *, trained=32, k_eq_v=True):
         )
     model.eval()
     return model
+
+
+class TestCompactRecall(RecallCases):
+    cfg = CFG
+    array = staticmethod(mx.array)
+    backend = br
+    other_framework = "torch"
+    keys = br.NoPEKeyIndexMLX
+    reverse = br.ReverseAnchorIndexMLX
+
+    @staticmethod
+    def session(arch, cfg, projections=None):
+        return BoundedRecallSessionMLX(tiny(arch), Tokenizer(), cfg, projections)
+
+
+def test_nope_masks():
+    from types import SimpleNamespace
+
+    tail = br.nope_mask_for_rope(SimpleNamespace(dims=64), 256)
+    assert tail.sum() == 192 and tail[64:].all()
+    rope = SimpleNamespace(dims=512, traditional=False, _freqs=mx.array([1] * 64 + [mx.inf] * 192))
+    mask = br.nope_mask_for_rope(rope, 512)
+    assert mask.sum() == 384 and mask[64:256].all() and mask[320:].all()
+    assert br._select_dims(mask)(mx.arange(512)).tolist() == np.flatnonzero(mask).tolist()
+    rope.traditional = True
+    assert br.nope_mask_for_rope(rope, 512)[128:].all()
+
+
+@pytest.mark.parametrize("bits", [1, 2])
+def test_attention_index_cross_backend(bits):
+    torch = pytest.importorskip("torch")
+    from runtime_cuda.bounded_recall import NoPEKeyIndexTorch, ReverseAnchorIndexTorch
+
+    rng = np.random.default_rng(42)
+    cfg = BoundedKVConfig(qk_bits=bits, span_size=32)
+    keys = rng.standard_normal((1, 1103, 384)).astype(np.float16)
+    q = rng.standard_normal((2, 2, 5, 384)).astype(np.float16)
+    doc = rng.standard_normal((2, 2, 1103, 384)).astype(np.float16)
+    eligible = np.ones(35, bool)
+    eligible[1] = False
+    results = []
+    for array, key_type, reverse_type in (
+        (mx.array, br.NoPEKeyIndexMLX, br.ReverseAnchorIndexMLX),
+        (torch.tensor, NoPEKeyIndexTorch, ReverseAnchorIndexTorch),
+    ):
+        index = key_type(cfg, [0, 0])
+        reverse = reverse_type(cfg, [0, 0], scales=[0.125, 0.25])
+        reverse.set_anchors(array(keys[:, :10]))
+        for part in (slice(0, 501), slice(501, None)):
+            index.append(array(keys[:, part]))
+            reverse.append(array(doc[:, :, part]))
+        codes, scales = index._pages[0][0]
+        scores = index.score_spans(array(q), eligible)
+        results.append(tuple(map(np.asarray, (codes, scales, scores, reverse.score_spans(eligible)))))
+    np.testing.assert_array_equal(results[0][0], results[1][0])
+    for a, b in zip(results[0][1:], results[1][1:], strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-3, atol=5e-4)
+
+
+def test_opening_question_runtime():
+    from runtime_mlx import Runtime
+
+    model = tiny("gemma")
+    install_bounded_kv_mlx(model, replace(CFG, qk_bits=2))
+    rt = Runtime(model, Tokenizer())
+    ids = [2, *range(8, 68), 95, 10]
+    result = rt.generate(ids, explicit_query_end=7, max_tokens=1)
+    assert result.stats["reverse_anchor_bytes"] > 0
+    assert rt._bounded_session.index.cold_ids.tolist() == ids[7:-2]
+    assert rt._bounded_session.query_prefix_skip == 1
 
 
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
@@ -229,6 +301,14 @@ def test_user_header_precedes_replay(opening, closing):
     server = Engine.__new__(Engine)
     server.fmt, server.tok, server.rt = "lamq", tok, Runtime(model, tok)
     server.args = SimpleNamespace(context=256, max_tokens=2, temp=0.0, top_p=1.0, reasoning_effort="none")
+    top = [{"role": "user", "content": "first answer next " + "last " * 32}]
+    job = server.prepare({"messages": top, "anchor_query_tokens": 3})
+    a, b = job["query_prefix_skip"], job["explicit_query_end"]
+    assert job["ids"][a:b] == tok.encode("first answer next")
+    result = server.rt.chat(top, explicit_query_end=3, max_tokens=1)
+    assert result.stats["reverse_anchor_bytes"] > 0
+    assert server.rt._bounded_session.index.cold_ids.tolist() == tok.encode("last " * 32)
+    server.rt.reset_bounded_session()
     messages = [{"role": "user", "content": "first"}]
     previous = []
     for question in ("next", "last"):
@@ -487,6 +567,24 @@ def test_fast_qwen_and_config_load(monkeypatch, tmp_path):
     assert rt.model.model.layers[1] is layers[1]
 
 
+def test_fast_qwen_observation():
+    from runtime_mlx import Runtime, fast_q35
+
+    model = tiny("qwen")
+    layers = [fast_q35.FastLayer(layer, model.model.norm.eps) for layer in model.model.layers]
+    for a, b in itertools.pairwise(layers):
+        a._next[0] = b
+    model.model.layers = layers
+    install_bounded_kv_mlx(model, parse_bounded_kv_config("recall_qk"))
+    rt = Runtime(model, Tokenizer())
+    ids = [10 + i % 80 for i in range(1200)]
+    stats = rt.generate(ids, explicit_query_end=8, max_tokens=2).stats
+    assert stats["qk_index_bytes"] > 0 and stats["reverse_anchor_bytes"] > 0
+    stats = rt.generate(ids, explicit_query_start=1192, max_tokens=2).stats
+    assert stats["qk_index_bytes"] > 0 and stats["reverse_anchor_bytes"] == 0
+    assert stats["prompt_cached_tokens"] == 0
+
+
 def test_cli_stats_and_reset(monkeypatch):
     from types import SimpleNamespace
 
@@ -653,6 +751,9 @@ def test_load_gemma_pack_and_benchmark(tmp_path):
     )
     result = _mlx_benchmark_result(args)
     assert result["bounded_base"] == "emeans" and result["prompt_tokens"] == ids
+    rt = Runtime.load(tmp_path, global_kv="recall_qk2")
+    stats = rt.generate(ids * 22, explicit_query_end=8, max_tokens=2).stats
+    assert stats["qk_index_bytes"] > 0 and stats["reverse_anchor_bytes"] > 0
 
 
 def test_rotated_input_interface():

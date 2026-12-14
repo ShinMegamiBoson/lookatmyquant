@@ -8,20 +8,51 @@ import time
 from dataclasses import replace
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
 
 from ._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    NoPEKeyIndex,
     RecallSession,
+    ReverseAnchorIndex,
+    bos_token,
+    dimension_selector,
     query_input,
     residual_layers,
 )
 from ._bounded_common import (
     Projection as BaseProjection,
 )
-from .bounded_kv_config import double_hadamard_basis_np, resolve_base_kind
+from .bounded_kv_config import (
+    LEVELS_2BIT,
+    RHT_C1,
+    RHT_C2,
+    THRESHOLD_2BIT,
+    double_hadamard_basis_np,
+    resolve_base_kind,
+)
+
+
+def nope_mask_for_rope(rope, head_dim):
+    """Coordinates unaffected by position, including infinite-period rotary pairs."""
+    d = rope.dims
+    if not 0 <= d <= head_dim or d % 2:
+        raise ValueError("Invalid rotary dimension")
+    mask = np.arange(head_dim) >= d
+    freqs = getattr(rope, "_freqs", None)
+    if freqs is not None:
+        frozen = ~np.isfinite(np.asarray(freqs).reshape(-1))
+        if len(frozen) != d // 2:
+            raise ValueError("Expected one period per rotary pair")
+        mask[:d] = np.repeat(frozen, 2) if rope.traditional else np.tile(frozen, 2)
+    return mask
+
+
+def _select_dims(mask):
+    return dimension_selector(mask, mx.concatenate)
 
 
 def _normalize(x):
@@ -85,46 +116,128 @@ def span_scores(maxima, eligible, tau=2.5):
     return (p * weight[:, None]).sum(0)
 
 
-class ResidualBinaryIndexMLX(BinaryIndex):
+class _MLXOps:
     _cat = staticmethod(mx.concatenate)
-    _sync = staticmethod(mx.eval)
+    _stack = staticmethod(mx.stack)
+    _max = staticmethod(mx.max)
+    _maximum = staticmethod(mx.maximum)
+    _where = staticmethod(mx.where)
     _realize = staticmethod(mx.eval)
-    _fit = staticmethod(fit_projection)
+    _schedule = staticmethod(mx.async_eval)
+    _span_scores = staticmethod(span_scores)
+    _numpy = staticmethod(np.asarray)
+
+    @staticmethod
+    def _array(x, like):
+        return x if isinstance(x, mx.array) else mx.array(x)
+
+    @staticmethod
+    def _half(x):
+        return x.astype(mx.float16)
+
+    @staticmethod
+    def _float(x):
+        return x.astype(mx.float32)
+
+    @staticmethod
+    def _pad(x, left, right, value):
+        return mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(left, right)], constant_values=value)
 
     @staticmethod
     def _buffer(x):
-        out = x.astype(mx.float16)
+        out = mx.contiguous(x.astype(mx.float16))
         mx.eval(out)
         return out
+
+
+class NoPEKeyIndexMLX(_MLXOps, NoPEKeyIndex):
+    @staticmethod
+    def _rotate(x, matrix):
+        # Preserve quantization decisions on devices with reduced-precision products.
+        hi = matrix.astype(mx.float16).astype(mx.float32)
+        main = x.astype(mx.float16).astype(mx.float32)
+        out = mx.addmm(main @ hi, main, matrix - hi)
+        if x.dtype == mx.float16:
+            return out
+        return mx.addmm(out, x.astype(mx.float32) - main, matrix)
+
+    def _quantize(self, x, bits):
+        rms = mx.sqrt(mx.square(x).mean(-1, keepdims=True))
+        if bits == 1:
+            if x.shape[-1] % 8:
+                x = self._pad(x, 0, -x.shape[-1] % 8, -1)
+            return pack_signs(x), (rms / RHT_C1).astype(mx.float16)
+        z = x / mx.maximum(rms, 1e-12)
+        symbols = (z >= -THRESHOLD_2BIT).astype(mx.uint8) + (z >= 0) + (z >= THRESHOLD_2BIT)
+        if z.shape[-1] % 4:
+            symbols = self._pad(symbols, 0, -z.shape[-1] % 4, 0)
+        fields = symbols.reshape(*symbols.shape[:-1], -1, 4)
+        codes = (fields << mx.arange(0, 8, 2, dtype=mx.uint8)).sum(-1).astype(mx.uint8)
+        return codes, (rms / RHT_C2).astype(mx.float16)
+
+    @staticmethod
+    def _unpack(codes, scales, bits, d):
+        fields = (codes[..., None] >> mx.arange(0, 8, bits, dtype=mx.uint8)) & ((1 << bits) - 1)
+        symbols = fields.reshape(*codes.shape[:-1], -1)[..., :d]
+        values = mx.array(LEVELS_2BIT, mx.float16)[symbols] if bits == 2 else symbols.astype(mx.float16) * 2 - 1
+        return values * scales
+
+
+class ReverseAnchorIndexMLX(_MLXOps, ReverseAnchorIndex):
+    pass
+
+
+class ResidualBinaryIndexMLX(_MLXOps, BinaryIndex):
+    _sync = staticmethod(mx.eval)
+    _fit = staticmethod(fit_projection)
+    _pack_signs = staticmethod(pack_signs)
+    _normalize = staticmethod(_normalize)
+
+    @staticmethod
+    def _dense(q):
+        return unpack_signs(q) / math.sqrt(q.shape[-1] * 8) if q.dtype == mx.uint8 else q
+
+    @staticmethod
+    def _fit_block_centroids(x, cap, sink_skip):
+        x = x[:, sink_skip:]
+        n = x.shape[1]
+        if n <= cap:
+            return mx.pad(x.astype(mx.float16), [(0, 0), (0, cap - n), (0, 0)])
+        old = None
+        batch = min(n, 256)
+        decay = math.exp(-1 / math.sqrt(math.ceil(n / batch)))
+        for start in range(0, n, batch):
+            k = x[None, :, start : start + batch].astype(mx.float32)
+            zeros = mx.zeros(k.shape[:-1])
+            if old is not None:
+                old.mass = old.mass * decay
+            old = emeans(old, Centroids(k, zeros[..., None], mx.ones_like(zeros), zeros), cap)
+        return old.k[0].astype(mx.float16)
 
     @staticmethod
     def _pack(proj, x):
         return pack_signs((x.astype(mx.float32) - proj.mean) @ proj.matrix)
 
+    def _maxima(self, query, i, sink_skip=0):
+        binary = query.dtype == mx.uint8
+        q = unpack_signs(query) if binary else query.astype(mx.float32)
+        divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
+        reduced = []
+        for j, page in enumerate(self._pages):
+            signs = unpack_signs(page[i]).T
+            if binary:
+                sim = q @ signs
+            else:
+                # Split the dense operand to retain its low bits on reduced-precision GPUs.
+                hi = q.astype(mx.bfloat16).astype(mx.float32)
+                sim = hi @ signs + (q - hi) @ signs
+            maxima = self._pool(sim / divisor, self.span_size, skip=max(0, sink_skip - j * self.page_size))
+            mx.async_eval(maxima)
+            reduced.append(maxima)
+        return mx.concatenate(reduced, -1)
+
     def score_spans(self, queries, eligible):
-        scores = 0
-        for i, query in enumerate(queries):
-            binary = query.dtype == mx.uint8
-            q = unpack_signs(query) if binary else query.astype(mx.float32)
-            divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
-            reduced = []
-            for page in self._pages:
-                signs = unpack_signs(page[i]).T
-                if binary:
-                    sim = q @ signs
-                else:
-                    # The document signs are exact. Split the dense operand to
-                    # retain its low bits on GPUs with reduced-precision products.
-                    hi = q.astype(mx.bfloat16).astype(mx.float32)
-                    sim = hi @ signs + (q - hi) @ signs
-                sim = sim / divisor
-                if sim.shape[-1] % self.span_size:
-                    sim = mx.pad(sim, [(0, 0), (0, -sim.shape[-1] % self.span_size)], constant_values=-mx.inf)
-                maxima = sim.reshape(len(q), -1, self.span_size).max(-1)
-                mx.async_eval(maxima)
-                reduced.append(maxima)
-            scores = scores + span_scores(mx.concatenate(reduced, -1), eligible, self.cfg.tau)
-        return scores
+        return sum(span_scores(self._maxima(q, i), eligible, self.cfg.tau) for i, q in enumerate(queries))
 
     def _rank(self, queries, eligible, count):
         mask = mx.array(eligible)
@@ -220,6 +333,8 @@ def emeans(old, incoming, cap, stale_after=8):
 
 
 class BoundedAttnCacheMLX(BoundedField):
+    observer = None
+
     def __init__(self, cfg, rope, *, max_position_embeddings, num_heads=1):
         super().__init__(cfg, max_position_embeddings, rope)
         self.num_heads = num_heads
@@ -317,9 +432,9 @@ class BoundedAttnCacheMLX(BoundedField):
         k, v, _, _ = self.update(raw, values, rotated=keys)
         return k, v
 
-    def shared_layer(self, layer, offset, t):
+    def shared_layer(self, layer, offset, t, observe=None):
         """Use the owner's anchor correction for a translated shared query."""
-        if (
+        if observe is None and (
             self.merge
             or not self.cfg.anchor
             or self.length <= self.trained
@@ -331,6 +446,8 @@ class BoundedAttnCacheMLX(BoundedField):
         def shared(x, mask=None, cache=None, shared_kv=None, offset=None):
             b, t, _ = x.shape
             q = a.q_norm(a.q_proj(x).reshape(b, t, a.n_heads, a.head_dim)).transpose(0, 2, 1, 3)
+            if observe is not None:
+                observe(q)
             out = self.attend(q, (*shared_kv, mask, offset), a.scale)
             return a.o_proj(out.transpose(0, 2, 1, 3).reshape(b, t, -1)), shared_kv, offset
 
@@ -379,6 +496,8 @@ class BoundedQwen35Attention(_BoundedAttention):
         q, gate = mx.split(a.q_proj(x).reshape(b, t, a.num_attention_heads, -1), 2, -1)
         q = a.q_norm(q).transpose(0, 2, 1, 3)
         k = a.k_norm(a.k_proj(x).reshape(b, t, a.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+        if cache.observer is not None:
+            cache.observer(q, k)
         v = a.v_proj(x).reshape(b, t, a.num_key_value_heads, -1).transpose(0, 2, 1, 3)
         out = cache.attend(q, cache.update(k, v), a.scale)
         return a.o_proj(out.transpose(0, 2, 1, 3).reshape(b, t, -1) * mx.sigmoid(gate.reshape(b, t, -1)))
@@ -394,6 +513,8 @@ class BoundedGemma4Attention(_BoundedAttention):
         shape = (b, t, a.n_kv_heads, a.head_dim)
         raw = a.k_proj(x).reshape(shape)
         k = a.k_norm(raw).transpose(0, 2, 1, 3)
+        if cache.observer is not None:
+            cache.observer(q, k)
         v = a.v_norm(raw if a.use_k_eq_v else a.v_proj(x).reshape(shape)).transpose(0, 2, 1, 3)
         read = cache.update(k, v)
         out = cache.attend(q, read, a.scale)
@@ -460,13 +581,14 @@ def install_bounded_kv_mlx(model, cfg):
     return cfg
 
 
-def _residuals(model, ids, taps, cache=None):
+def _residuals(model, ids, taps, cache=None, *, observe=None, stop=None):
     """Read post-layer states and skip the final norm and vocabulary projection."""
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
     tm = _text(model).model
     h = tm.embed_tokens(mx.array([ids]))
-    stop = len(tm.layers) if cache is not None else max(taps) + 1
+    if stop is None:
+        stop = len(tm.layers) if cache is not None else max(taps) + 1
     caches = list(cache or ())
     caches.extend([None] * (len(tm.layers) - len(caches)))
     tapped = {}
@@ -483,7 +605,10 @@ def _residuals(model, ids, taps, cache=None):
             kv, offset = states[prev]
             layer = tm.layers[i]
             if i != prev and isinstance(caches[prev], BoundedAttnCacheMLX):
-                layer = caches[prev].shared_layer(layer, offset, len(ids))
+                callback = None
+                if observe is not None and i in observe.select:
+                    callback = lambda q, i=i: observe(i, q)
+                layer = caches[prev].shared_layer(layer, offset, len(ids), callback)
             h, kv, offset = layer(
                 h,
                 masks[i],
@@ -533,18 +658,32 @@ def _states(cache):
 
 
 class BoundedRecallSessionMLX(RecallSession):
+    _binary_class = ResidualBinaryIndexMLX
+    _key_class = NoPEKeyIndexMLX
+    _reverse_class = ReverseAnchorIndexMLX
+
     def __init__(self, model, tokenizer, cfg, projections=None):
         self.model, self.tokenizer = model, tokenizer
         self.cfg = getattr(model, "_bounded_cfg", None) or install_bounded_kv_mlx(model, cfg)
         self.projections = projections
         self.trained = _text(model).args.max_position_embeddings
+        self._bos = bos_token(tokenizer, _text(model).args)
         self.taps = residual_layers(len(_text(model).model.layers))
         self.reset()
 
-    def reset(self):
-        self.cache = self._fresh_cache()
-        self.index = ResidualBinaryIndexMLX(self.cfg, self.projections, taps=self.taps)
-        self.archived_ids = []
+    def _layout(self):
+        tm = _text(self.model).model
+        prev = getattr(tm, "previous_kvs", range(len(tm.layers)))
+        owners, layout = {}, []
+        for i, layer in enumerate(tm.layers):
+            if not isinstance(self.cache[prev[i]], BoundedAttnCacheMLX):
+                continue
+            a = getattr(layer, "inner", layer).self_attn
+            mask = nope_mask_for_rope(a.rope, a.head_dim)
+            if mask.any():
+                owner = owners.setdefault(prev[i], len(owners))
+                layout.append((i, owner, _select_dims(mask), a.scale))
+        return layout
 
     def _fresh_cache(self):
         return self.model.make_cache()
@@ -563,8 +702,27 @@ class BoundedRecallSessionMLX(RecallSession):
         else:
             mx.synchronize()
 
-    def _query(self, ids):
-        return extract_query_residuals_mlx(self.model, ids, self.tokenizer, self.taps)
+    def _capture(self, ids, cache, observe, stop=None):
+        from functools import partial
+
+        if observe is None:
+            return _residuals(self.model, ids, self.taps, cache)
+        try:
+            for i in observe.select:
+                if i < len(cache) and isinstance(cache[i], BoundedAttnCacheMLX):
+                    cache[i].observer = partial(observe, i)
+            return _residuals(self.model, ids, self.taps, cache, observe=observe, stop=stop)
+        finally:
+            for field in self._fields(cache):
+                field.observer = None
+
+    def _query_hidden(self, ids, observe=None):
+        if observe is None:
+            return extract_query_residuals_mlx(self.model, ids, self.tokenizer, self.taps)
+        ids, skip = query_input(self.tokenizer, ids, _text(self.model).args)
+        stop = max(*self.taps, *observe.select) + 1
+        hidden = self._capture(ids, self._fresh_cache(), observe, stop)
+        return tuple(x[skip:] for x in hidden)
 
     @staticmethod
     def _memory(cache):
@@ -592,12 +750,10 @@ class BoundedRecallSessionMLX(RecallSession):
                 logits = mx.tanh(logits / cap) * cap
         return logits
 
-    def archive(self, token_ids, chunk_size=512):
-        for part in self._chunks(token_ids, chunk_size, len(self.archived_ids), self._field(self.cache)):
-            residuals = _residuals(self.model, part, self.taps, self.cache)
-            mx.eval(residuals, _states(self.cache))
-            self.index.append(part, residuals)
-            self.archived_ids.extend(part)
+    def _archive_step(self, part, observe):
+        residuals = self._capture(part, self.cache, observe)
+        mx.eval(residuals, _states(self.cache))
+        return residuals
 
     def stream_answer(
         self,
@@ -609,6 +765,8 @@ class BoundedRecallSessionMLX(RecallSession):
         eos_ids=(),
         stats_out=None,
         explicit_query_start=None,
+        explicit_query_end: int | None = None,
+        query_prefix_skip=0,
         prefill_chunk=None,
     ):
         from mlx_lm.sample_utils import make_sampler
@@ -617,7 +775,9 @@ class BoundedRecallSessionMLX(RecallSession):
         stats = {} if stats_out is None else stats_out
         if max_tokens <= 0:
             return
-        branch, logits = self._prepare(prompt_ids, stats, explicit_query_start, prefill_chunk, max_tokens)
+        branch, logits = self._prepare(
+            prompt_ids, stats, explicit_query_start, prefill_chunk, max_tokens, explicit_query_end, query_prefix_skip
+        )
         token = None
         start = time.perf_counter()
         try:

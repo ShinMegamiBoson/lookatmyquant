@@ -441,9 +441,9 @@ def encode_messages(
     return _unwrap_ids(encoded)
 
 
-def chat_query_start(tokenizer, messages, ids, thinking=False, *, encode_probe=None):
+def chat_query_start(tokenizer, messages, ids, thinking=False, *, encode_probe=None, allow_single=False):
     """Locate the content of the last user turn using the same template with an empty message."""
-    if len(messages) < 2 or messages[-1]["role"] != "user" or not messages[-1].get("content"):
+    if len(messages) < (1 if allow_single else 2) or messages[-1]["role"] != "user" or not messages[-1].get("content"):
         return None
     empty = [*messages[:-1], {"role": "user", "content": ""}]
     probe = encode_probe(empty) if encode_probe else encode_messages(tokenizer, empty, thinking=thinking)
@@ -452,6 +452,31 @@ def chat_query_start(tokenizer, messages, ids, thinking=False, *, encode_probe=N
         return None
     start = min(start, recall_user_end(ids, tokenizer) - 1)
     return start if start > 0 else None
+
+
+def opening_query_options(tokenizer, ids, count, *, messages=None, thinking=False, encode_probe=None):
+    """Convert a user-content token count to an absolute, exclusive boundary."""
+    if type(count) is not int or count <= 0:
+        raise ValueError("The opening question must contain a positive number of tokens")
+    skip = 0
+    if messages:
+        skip = chat_query_start(
+            tokenizer, messages, ids, thinking, encode_probe=encode_probe, allow_single=True
+        ) or 0
+    if skip + count >= recall_user_end(ids, tokenizer):
+        raise ValueError("The opening question must leave a document before the end of the user turn")
+    return {"explicit_query_end": skip + count, "query_prefix_skip": skip}
+
+
+def prompt_query_options(tokenizer, ids, prompt, count, *, chat, system, thinking):
+    if count is None:
+        return {}
+    messages = []
+    if chat and isinstance(prompt, str) and getattr(tokenizer, "chat_template", None):
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+    return opening_query_options(tokenizer, ids, count, messages=messages, thinking=thinking)
 
 
 def encode_prompt(
@@ -785,8 +810,12 @@ class Runtime:
         max_thinking_tokens: int | None = None,
         images: Sequence[Any] | None = None,
         explicit_query_start: int | None = None,
+        explicit_query_end: int | None = None,
+        query_prefix_skip: int = 0,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
+        if explicit_query_end is not None and not getattr(self._bounded_cfg, "enable_recall", False):
+            raise ValueError("An opening question requires a recall mode")
         if self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
             raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
@@ -849,6 +878,7 @@ class Runtime:
             use_drafter=use_drafter, draft_steps=draft_steps, mode=mode, block_size=block_size,
             adaptive=adaptive, max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
             stats_out=stats, visual=visual, explicit_query_start=explicit_query_start,
+            explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip,
         )
         del visual
         if images:
@@ -906,12 +936,15 @@ class Runtime:
         self, ids, *, max_tokens, temp, top_p, eos_ids, stats_out, prefill_chunk=None,
         top_k=0, seed=None, use_drafter=True, draft_steps=None, mode="linear", block_size=8,
         adaptive=True, max_thinking_tokens=None, visual=None, explicit_query_start=None,
+        explicit_query_end=None, query_prefix_skip=0,
     ) -> Iterator[list[int]]:
         """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
         common = {"max_tokens": max_tokens, "temp": temp, "top_p": top_p, "eos_ids": eos_ids, "stats_out": stats_out}
         if self._bounded_cfg is not None:
-            return self._bounded_stream_tokens(ids, prefill_chunk=prefill_chunk,
-                                               explicit_query_start=explicit_query_start, **common)
+            return self._bounded_stream_tokens(
+                ids, prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
+                explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip, **common
+            )
         drafter = self.drafter if use_drafter else None
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4
@@ -968,6 +1001,8 @@ class Runtime:
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
         images: Sequence[Any] | None = None,
+        explicit_query_start: int | None = None,
+        explicit_query_end: int | None = None,
     ) -> Iterator[Chunk]:
         """Encode a prompt and stream output chunks."""
         if images and isinstance(prompt, str):
@@ -981,6 +1016,9 @@ class Runtime:
         )
         yield from self.stream_tokens(
             ids,
+            explicit_query_start=explicit_query_start,
+            **prompt_query_options(self.tokenizer, ids, prompt, explicit_query_end,
+                                   chat=chat, system=system, thinking=thinking),
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
@@ -1012,15 +1050,18 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        explicit_query_end: int | None = None,
     ) -> Iterator[Chunk]:
         """Encode a chat message list and stream output chunks."""
         ids = self.encode_messages(messages, thinking=thinking)
-        query_start = None
-        if self._bounded_cfg is not None:
-            query_start = chat_query_start(self.tokenizer, messages, ids, thinking)
+        options = {}
+        if explicit_query_end is not None:
+            options = opening_query_options(self.tokenizer, ids, explicit_query_end, messages=messages, thinking=thinking)
+        elif self._bounded_cfg is not None:
+            options["explicit_query_start"] = chat_query_start(self.tokenizer, messages, ids, thinking)
         yield from self.stream_tokens(
             ids,
-            explicit_query_start=query_start,
+            **options,
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
@@ -1076,6 +1117,8 @@ class Runtime:
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
         images: Sequence[Any] | None = None,
+        explicit_query_start: int | None = None,
+        explicit_query_end: int | None = None,
     ) -> GenerationResult:
         """Generate a complete response for a prompt string or token IDs."""
         return self._collect(
@@ -1096,6 +1139,8 @@ class Runtime:
                 prefill_chunk=prefill_chunk,
                 max_thinking_tokens=max_thinking_tokens,
                 images=images,
+                explicit_query_start=explicit_query_start,
+                explicit_query_end=explicit_query_end,
             )
         )
 
@@ -1116,11 +1161,13 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        explicit_query_end: int | None = None,
     ) -> GenerationResult:
         """Generate a complete response for a list of chat messages."""
         return self._collect(
             self.stream_chat(
                 messages,
+                explicit_query_end=explicit_query_end,
                 max_tokens=max_tokens,
                 thinking=thinking,
                 temp=temp,

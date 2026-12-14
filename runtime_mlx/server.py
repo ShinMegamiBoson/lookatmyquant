@@ -67,7 +67,7 @@ from runtime_cuda.cli import (
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .bounded_kv_config import BOUNDED_HELP
-from .runtime import chat_query_start
+from .runtime import chat_query_start, opening_query_options
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,18 @@ def _number(req, name, default, *, low, high=math.inf, integer=False):
     if not valid_type or not low <= val <= high or val == math.inf:
         raise RequestError(400, f"invalid {name}")
     return val
+
+
+def _recall_options(req, tokenizer, ids, encode_probe, cfg):
+    count = _number(req, "anchor_query_tokens", None, low=1, integer=True)
+    if count is None:
+        return {"explicit_query_start": chat_query_start(tokenizer, req["messages"], ids, encode_probe=encode_probe)}
+    if not getattr(cfg, "enable_recall", False):
+        raise RequestError(400, "anchor_query_tokens requires a recall mode")
+    try:
+        return opening_query_options(tokenizer, ids, count, messages=req["messages"], encode_probe=encode_probe)
+    except ValueError as exc:
+        raise RequestError(400, str(exc)) from exc
 
 
 EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -1252,13 +1264,15 @@ class Engine:
         if isinstance(enc, dict) or hasattr(enc, "input_ids"):
             enc = enc["input_ids"]
         ids = [int(x) for x in enc]
-        query_start = None
+        query_options = {}
         if render_text and getattr(self.rt, "_bounded_cfg", None):
             def encode_probe(messages):
                 probe = dict(req, messages=messages, add_generation_prompt=True)
                 return self.tokenize(self._apply_template(probe, tokenize=False, guard=True)[0])
 
-            query_start = chat_query_start(self.tok, req["messages"], ids, encode_probe=encode_probe)
+            query_options = _recall_options(req, self.tok, ids, encode_probe, self.rt._bounded_cfg)
+        elif req.get("anchor_query_tokens") is not None:
+            raise RequestError(400, "anchor_query_tokens requires a recall mode")
         ctx = self.args.context
         vision = None
         if images:
@@ -1284,7 +1298,7 @@ class Engine:
             raise RequestError(400, "top_k and seed are unavailable for this MLX model")
         return {
             "ids": ids,
-            "explicit_query_start": query_start,
+            **query_options,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, ctx - len(ids)),
@@ -1431,6 +1445,7 @@ class Engine:
             gen = self.rt._token_batches(
                 ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
                 stats_out=stats, prefill_chunk=self.args.prefill_chunk, explicit_query_start=job.get("explicit_query_start"),
+                explicit_query_end=job.get("explicit_query_end"), query_prefix_skip=job.get("query_prefix_skip", 0),
             )
             parser = Qwen4OutputParser(self.hf, self.eos_ids, job["tool_names"], starts_in_think=job["starts_in_think"])
         n_gen, finish, last_check = 0, None, time.perf_counter()

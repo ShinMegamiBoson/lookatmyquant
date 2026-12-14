@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
+
+LEVELS_2BIT = (-1.5104, -0.4528, 0.4528, 1.5104)
+THRESHOLD_2BIT = (LEVELS_2BIT[2] + LEVELS_2BIT[3]) / 2
+RHT_C1 = math.sqrt(2.0 / math.pi)
+RHT_C2 = 0.882518
+_DEPTHS = {"all": lambda m: 0, "upper_half": lambda m: m // 2, "top_quarter": lambda m: 3 * m // 4}
+
+
+class _DefaultBlockSize(int):
+    """Distinguish an implicit block size when replacing legacy custom span sizes."""
+
+
+_DEFAULT_BLOCK_SIZE = _DefaultBlockSize(4096)
 
 
 @dataclass(frozen=True)
@@ -30,6 +44,12 @@ class BoundedKVConfig:
     stale_after: int = 8
     prefill_chunk: int = 512
     query_tail_tokens: int = 128
+    qk_bits: int = 0
+    qk_depth: str = "all"
+    diverse_blocks: bool = False
+    block_size: int = _DEFAULT_BLOCK_SIZE
+    block_centroids: int = 8
+    sink_skip: int = 4
 
     def __post_init__(self):
         if self.base not in ("auto", "stream", "emeans"):
@@ -55,6 +75,19 @@ class BoundedKVConfig:
             <= 0
         ):
             raise ValueError("Expected positive capacities and a whole number of bytes per code")
+        if type(self.qk_bits) is not int or self.qk_bits not in (0, 1, 2):
+            raise ValueError("qk_bits must be 0, 1 or 2")
+        if not isinstance(self.qk_depth, str) or self.qk_depth not in _DEPTHS:
+            raise ValueError(f"qk_depth must be one of {tuple(_DEPTHS)}")
+        if isinstance(self.block_size, _DefaultBlockSize):
+            size = max(1, _DEFAULT_BLOCK_SIZE // self.span_size) * self.span_size
+            object.__setattr__(self, "block_size", _DefaultBlockSize(size))
+        elif type(self.block_size) is not int or self.block_size <= 0 or self.block_size % self.span_size:
+            raise ValueError("block_size must be a positive multiple of span_size")
+        if type(self.block_centroids) is not int or self.block_centroids < 1:
+            raise ValueError("block_centroids must be a positive integer")
+        if type(self.sink_skip) is not int or self.sink_skip < 0:
+            raise ValueError("sink_skip must be a nonnegative integer")
 
     @property
     def recent_window(self) -> int:
@@ -73,6 +106,9 @@ _MODES = {
         BoundedKVConfig("bounded_stream", "stream"),
         BoundedKVConfig("bounded_recall", enable_recall=True),
         BoundedKVConfig("bounded_recall_multihop", enable_recall=True, hops=(6, 2, 2)),
+        BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1),
+        BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2),
+        BoundedKVConfig("bounded_recall_diverse", enable_recall=True, diverse_blocks=True),
     )
 }
 BOUNDED_HELP = "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
@@ -80,7 +116,7 @@ BOUNDED_HELP = "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
 
 def parse_bounded_kv_config(spec: str | None) -> BoundedKVConfig | None:
     key = (spec or "").strip().lower().replace("-", "_")
-    if key in ("recall", "recall_multihop"):
+    if key.startswith("recall"):
         key = "bounded_" + key
     return _MODES.get(key)
 
@@ -93,6 +129,41 @@ def resolve_base_kind(cfg: BoundedKVConfig, *, num_kv_heads: int, use_k_eq_v: bo
     if cfg.base == "auto":
         return "stream" if num_kv_heads <= 1 or use_k_eq_v else "emeans"
     return cfg.base
+
+
+@lru_cache(maxsize=64)
+def orthogonal_rotation_np(d: int, seed: int) -> np.ndarray:
+    """Haar rotation with the QR sign ambiguity resolved identically on both devices."""
+    q, r = np.linalg.qr(np.random.RandomState(seed).normal(size=(d, d)))
+    q *= np.where(np.diag(r) >= 0, 1.0, -1.0)
+    return q.astype(np.float32)
+
+
+def depth_layer_groups(owners: Sequence[int], depth: str) -> dict[int, list[int]]:
+    m = len(owners)
+    start = _DEPTHS[depth](m)
+    groups = {}
+    for i in range(start, m):
+        groups.setdefault(owners[i], []).append(i)
+    return groups
+
+
+def interleave_rankings(*rankings: Sequence[int], limit: int) -> list[int]:
+    """Each ranking contributes its next unseen item on every turn."""
+    orders = [iter(items) for items in rankings]
+    chosen = {}
+    while orders and len(chosen) < limit:
+        active = []
+        for order in orders:
+            for item in order:
+                if item not in chosen:
+                    chosen[int(item)] = None
+                    active.append(order)
+                    break
+            if len(chosen) == limit:
+                break
+        orders = active
+    return list(chosen)
 
 
 @lru_cache(maxsize=8)
@@ -134,6 +205,16 @@ def recall_user_end(prompt_ids: list[int], tokenizer) -> int:
         if prompt_ids[i] in ends or (not ends and decode and decode([prompt_ids[i]]) in markers):
             return i
     return end
+
+
+def split_prompt_for_top_query(
+    prompt_ids: Sequence[int], tokenizer, *, anchor_end: int
+) -> tuple[list[int], list[int], list[int]]:
+    ids = list(prompt_ids)
+    end = recall_user_end(ids, tokenizer)
+    if type(anchor_end) is not int or not 0 < anchor_end < end:
+        raise ValueError("anchor_end must leave both an opening question and a document before the turn ends")
+    return ids[:anchor_end], ids[anchor_end:end], ids[end:]
 
 
 def split_prompt_for_recall(

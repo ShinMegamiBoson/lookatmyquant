@@ -18,7 +18,7 @@ _MODEL_DRAFTER = object()
 _LORA_EXPORTS = ("attach_adapter", "detach_adapters", "attach_lora_modules", "train_lora_torch")
 __all__ = list(_LORA_EXPORTS) + [
     "load_lamq_torch", "LoadedModel", "THINKING_TOKEN", "eos_ids", "load_drafter",
-    "open_model", "prepare_multimodal_inputs", "resolve_path", "resolve_with_hub_cache", "stream_tokens",
+    "open_model", "prepare_multimodal_inputs", "resolve_path", "resolve_with_hub_cache", "stream_tokens", "generate_stream",
 ]
 
 
@@ -501,7 +501,8 @@ def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
                   temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
-                  images=None, prepared_vision=None, explicit_query_start=None):
+                  images=None, prepared_vision=None, explicit_query_start=None, explicit_query_end: int | None = None,
+                  query_prefix_skip=0):
     """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
@@ -524,6 +525,8 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     else:
         ids = list(ids)
     bounded = model.engine == "lamq_torch" and is_bounded_kv_mode(getattr(model, "global_kv", None))
+    if explicit_query_end is not None and not bounded:
+        raise ValueError("An opening question requires a recall mode")
     if not ids or (not bounded and len(ids) + max_tokens - 1 > model.context_limit):
         raise ValueError("Prompt and generation exceed the context limit or are empty")
     if model.engine == "inkling_stacked":
@@ -566,6 +569,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
                 model, ids, max_tokens=max_tokens, eos_ids=eos, blocked_token=blocked_token,
                 temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
                 prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
+                explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip,
             )
         else:
             tokens = _lamq_tokens(model.target, ids, max_tokens, eos, blocked_token, temperature, top_p, top_k,
@@ -633,3 +637,6 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         stats.update(engine=model.engine, prompt_tokens=len(ids), generated_tokens=count,
                      time_to_first_token_seconds=ttft,
                      decode_tokens_per_second=(count - 1) / elapsed if count > 1 and elapsed else None)
+
+
+generate_stream = stream_tokens

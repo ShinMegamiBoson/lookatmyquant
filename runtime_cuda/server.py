@@ -4,7 +4,6 @@ import threading
 from contextlib import ExitStack, closing
 
 from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
-from runtime_mlx.runtime import chat_query_start
 from runtime_mlx.server import (
     EFFORTS,
     SPECIAL,
@@ -15,6 +14,7 @@ from runtime_mlx.server import (
     _number,
     _prepare_vision,
     _qwen4_effort,
+    _recall_options,
     apply_repetition_guard,
     normalize_messages,
     request_tools,
@@ -150,12 +150,15 @@ class Engine:
         images = [] if getattr(self, "is_qwen4", False) else None
         rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
-        query_start = None
+        query_options = {}
         if getattr(self, "bounded", False):
             def encode_probe(messages):
                 return self.tokenize(self._render(dict(req, messages=messages), generation=True)[0])
 
-            query_start = chat_query_start(self.tokenizer, req["messages"], ids, encode_probe=encode_probe)
+            cfg = getattr(getattr(self, "model", None), "bounded_cfg", None)
+            query_options = _recall_options(req, self.tokenizer, ids, encode_probe, cfg)
+        elif req.get("anchor_query_tokens") is not None:
+            raise RequestError(400, "anchor_query_tokens requires a recall mode")
         vision = None
         if images:
             vision = _prepare_vision(self.model.vision, ids, images, self.args.context, req)
@@ -179,7 +182,7 @@ class Engine:
             raise RequestError(400, "top_p and top_k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
-            "explicit_query_start": query_start,
+            **query_options,
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
             "top_p": top_p, "top_k": top_k,
             "blocked_token": self.ids.get("thinking") if hard_no_thinking else None,
@@ -219,7 +222,10 @@ class Engine:
             if getattr(self, "bounded", False):
                 if not job.get("use_cache", True):
                     self.model.reset_bounded_session()
-                stream_kw.update(explicit_query_start=job.get("explicit_query_start"), stats_out=stats)
+                stream_kw.update(
+                    explicit_query_start=job.get("explicit_query_start"), explicit_query_end=job.get("explicit_query_end"),
+                    query_prefix_skip=job.get("query_prefix_skip", 0), stats_out=stats,
+                )
             with closing(stream_tokens(self.model, ids, **stream_kw)) as tokens:
                 for count, token in enumerate(tokens, 1):
                     if gone():

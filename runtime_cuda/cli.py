@@ -20,6 +20,13 @@ PREFILL_CHUNK_HELP = (
 )
 
 
+def add_anchor_query_arg(parser):
+    parser.add_argument(
+        "--anchor-query-tokens", type=int, metavar="N",
+        help="in recall modes, use the first N user tokens as the question before the document",
+    )
+
+
 def add_lora_args(parser):
     parser.add_argument(
         "--adapter", action="append", default=None, metavar="PATH[:SCALE]",
