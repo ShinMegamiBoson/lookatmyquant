@@ -18,12 +18,14 @@ from unittest.mock import patch
 
 import torch
 
+from runtime_cuda import _backend
 from runtime_cuda.qwen4 import triton_kernels as tk
 from runtime_cuda.qwen4.attention import attend, select_qsa_groups
 
 DEV = "cuda"
 GPU = torch.cuda.is_available() and tk.HAS_TRITON
 NEEDS_GPU = unittest.skipUnless(GPU, "needs CUDA and Triton")
+NEEDS_UVA = unittest.skipIf(_backend.IS_HIP, "UVA host KV is not used on HIP")
 MODES = {"bf16": 0, "q8_0": 1, "q4_0": 2}
 FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "test_qwen4_runtime.py"
 STAGED_ENV = "LAMQ_QWEN4_HOST_KV_STAGED"
@@ -609,11 +611,17 @@ class QsaSparseAttnTests(unittest.TestCase):
 class HostQ8KernelTests(unittest.TestCase):
     def test_probe_and_staged_override(self):
         device = torch.device("cuda:0")
+        if _backend.IS_HIP:  # always the staged path
+            self.assertFalse(tk.probe_cuda_uva(device))
+            with patch.dict(os.environ, {STAGED_ENV: "1"}):
+                self.assertFalse(tk.probe_cuda_uva(device))
+            return
         self.assertTrue(tk.probe_cuda_uva(device))
         with patch.dict(os.environ, {STAGED_ENV: "1"}):
             self.assertFalse(tk.probe_cuda_uva(device))
         self.assertTrue(tk.probe_cuda_uva(device))
 
+    @NEEDS_UVA
     def test_writer_matches_device_q8_bits_through_wrap(self):
         from runtime_cuda.qwen4.attention import quantize_kv
 
@@ -694,9 +702,11 @@ class HostQ8KernelTests(unittest.TestCase):
             prepare(end, dynamic=True)
             check_attention_replays(c, captures, clean_kv)
 
+    @NEEDS_UVA
     def test_dense_and_sparse_uva_decode_replay(self):
         self.assert_mixed_reads(1)
 
+    @NEEDS_UVA
     def test_dense_and_sparse_uva_verify_replay_with_overwritten_slots(self):
         self.assert_mixed_reads(4)
 
@@ -840,6 +850,7 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         for got, want in zip(host, exact):
             self.assert_same_direction(got, want, 0.999)
 
+    @NEEDS_UVA
     @patch.dict(os.environ, {STAGED_ENV: "0"})
     def test_first_window_stays_entirely_on_gpu_after_rollback_across_wrap(self):
         model = self.model("host_q8", RING_CAP, packed=self.graph_packed)
@@ -866,6 +877,7 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(logits).all().item())
         self.assertIs(cache._cg_map[short_key][0], short_graph)
 
+    @NEEDS_UVA
     @patch.dict(os.environ, {STAGED_ENV: "0"})
     def test_uva_with_cpu_expert_routing_uses_eager_execution(self):
         model = self.model("host_q8", 32, packed=self.eager_packed)
@@ -875,6 +887,7 @@ class Qwen4ModelGpuTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(model.forward(torch.tensor([[7]]), cache=cache)).all().item())
         self.assertFalse(cache._cg_map)
 
+    @NEEDS_UVA
     @patch.dict(os.environ, {STAGED_ENV: "0"})
     def test_uva_model_prefill_verify_rollback_growth_and_persistent_snapshot(self):
         from safetensors.torch import load, save

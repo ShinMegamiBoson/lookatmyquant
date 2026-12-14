@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice  # noqa: F401  (binds tl.extra.libdevice)
 
 from .kv_policy import parse_kv_mode as parse_kv_mode
 
@@ -145,7 +146,7 @@ def _kv_conv_write_kernel(
             amax = tl.max(tl.abs(y_blk), axis=1)
             sc_h = tl.maximum(amax * (1.0 / 127.0), 1e-6).to(tl.float16)
             inv_sc = 1.0 / sc_h.to(tl.float32)
-            q = tl.extra.cuda.libdevice.rint(y_blk * inv_sc[:, None])
+            q = tl.extra.libdevice.rint(y_blk * inv_sc[:, None])
             q_i8 = tl.clamp(q, -127.0, 127.0).to(tl.int8)
             q_flat = tl.reshape(q_i8, (HD,))
             if in_host:
@@ -160,7 +161,7 @@ def _kv_conv_write_kernel(
             amax = tl.max(tl.abs(y_blk), axis=1)
             sc_h = tl.maximum(amax * (1.0 / 7.0), 1e-6).to(tl.float16)
             inv_sc = 1.0 / sc_h.to(tl.float32)
-            q = tl.extra.cuda.libdevice.rint(y_blk * inv_sc[:, None])
+            q = tl.extra.libdevice.rint(y_blk * inv_sc[:, None])
             q_u8 = (tl.clamp(q, -7.0, 7.0) + 8.0).to(tl.uint8)
             q_lo, q_hi = tl.split(tl.reshape(q_u8, (HD // 2, 2)))
             packed = q_lo | (q_hi << 4)
@@ -698,7 +699,7 @@ def _kv_conv_quant_k2v1_kernel(
         amax = tl.max(tl.abs(y_blk), axis=1)
         sc_q8 = tl.maximum(amax * (1.0 / 127.0), 1e-6).to(tl.float16)
         inv_q8 = 1.0 / sc_q8.to(tl.float32)
-        q_i8 = tl.clamp(tl.extra.cuda.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
+        q_i8 = tl.clamp(tl.extra.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
         tl.store(Q8_KV + t * stride_q8_t + is_v * stride_q8_s + head * stride_q8_h + d, tl.reshape(q_i8, (HD,)))
         tl.store(Q8_SC + t * stride_sc_t + is_v * stride_sc_s + head * stride_sc_h + g_idx, sc_q8)
 
@@ -812,7 +813,7 @@ def _quant_q8_k2v1_parallel_kernel(
     amax = tl.max(tl.abs(y_blk), axis=1)
     sc_q8 = tl.maximum(amax * (1.0 / 127.0), 1e-6).to(tl.float16)
     inv_q8 = 1.0 / sc_q8.to(tl.float32)
-    q_i8 = tl.clamp(tl.extra.cuda.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
+    q_i8 = tl.clamp(tl.extra.libdevice.rint(y_blk * inv_q8[:, None]), -127.0, 127.0).to(tl.int8)
     tl.store(Q8_KV + t * stride_q8_t + is_v * stride_q8_s + head * stride_q8_h + d, tl.reshape(q_i8, (HD,)))
     tl.store(Q8_SC + t * stride_sc_t + is_v * stride_sc_s + head * stride_sc_h + g_idx, sc_q8)
 

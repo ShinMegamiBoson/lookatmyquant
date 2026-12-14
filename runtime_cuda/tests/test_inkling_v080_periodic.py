@@ -222,4 +222,4 @@ def test_packed_moe_canonical_kernel_shared_with_nvfp4(monkeypatch):
     b = second(x, ids, x_div=1, x_raw=x)
     unchanged = torch.from_numpy(case.arrays["gu_map"][:, 0] != WIRE_ID[remove]).cuda()
     assert torch.equal(a[unchanged], b[unchanged])
-    assert len(compiled) == 2 and compiled[0] is compiled[1] and compiled[0].asm["cubin"]
+    assert len(compiled) == 2 and compiled[0] is compiled[1] and compiled[0].asm["cubin" if "cubin" in compiled[0].asm else "hsaco"]

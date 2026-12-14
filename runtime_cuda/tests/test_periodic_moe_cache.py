@@ -65,7 +65,7 @@ def test_only_present_formats_need_word_aligned_rows(cpu_gemv):
         cpu_gemv.MoESideGEMV([("rtr2p25", *slabs[0][1:])], torch.tensor([0]), torch.tensor([0]), 3, 8)
 
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an NVIDIA GPU")
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA or HIP GPU")
 
 
 @requires_cuda
@@ -118,7 +118,7 @@ def test_40_periodic_layers_share_one_compiled_kernel_bitwise(gemv, monkeypatch)
 
     assert len(compiled) == 2 * len(masks)
     assert compiled[0].hash != compiled[1].hash
-    assert compiled[1].asm["cubin"]
+    assert compiled[1].asm["cubin" if "cubin" in compiled[1].asm else "hsaco"]
 
 
 @requires_cuda
