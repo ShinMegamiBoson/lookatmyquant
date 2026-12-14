@@ -152,3 +152,18 @@ def test_tune_header_keeps_the_amd_vendor():
 
     header = _gpu_header(amd_card())
     assert (header["vendor"], header["arch"], header["key"]) == ("amd", "gfx1200", "amd-radeon-rx-9060-xt_gfx1200_16cu")
+
+
+def test_other_amd_architecture_gets_no_table_that_just_fits():
+    info = TU.GpuInfo("another AMD card", (11, 0), 16, 0, 131072, 65536, 131072, 0.0, vendor="amd", arch="gfx1100")
+    t = TU.resolve(info)  # rtr1's 32 KB table equals the measured limit and was slower there
+    assert t.source.startswith("cross-architecture") and t.multitable == {}
+
+
+def test_tuning_runs_by_path(monkeypatch):
+    import runpy
+    import sys
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(TU.torch.cuda, "device_count", lambda: 0)
+    runpy.run_path(TU.__file__, run_name="__main__")

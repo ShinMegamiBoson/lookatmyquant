@@ -17,13 +17,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 
-from .. import _backend
+if not __package__:  # run by path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from runtime_cuda import _backend  # noqa: E402
 
 TABLE_DIR = Path(__file__).with_name("tuning")
 
@@ -128,7 +131,10 @@ def rule_based(info: GpuInfo, tables: list[dict] | None = None) -> Tuning:
     """
     frac, why = l1_fit_fraction(_same_vendor(_load_tables() if tables is None else tables, info))
     t = Tuning(gemv=dict(DEFAULT_GEMV), source=f"rules for sm{info.cc[0]}{info.cc[1]}, {info.l1_per_sm // 1024} KB L1, {info.sms} SMs; {why}")
-    t.multitable = {f: 2 for f, b in MULTITABLE_BYTES.items() if b <= frac * info.l1_per_sm}
+    limit = frac * info.l1_per_sm
+    if info.vendor == "amd":  # a table that just fits was slower on the measured card
+        limit -= 1
+    t.multitable = {f: 2 for f, b in MULTITABLE_BYTES.items() if b <= limit}
     t.attn_nsplit = scaled_nsplit(16, 56, info.sms)
     return t
 
