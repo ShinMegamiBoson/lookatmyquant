@@ -32,10 +32,10 @@ The last check must print a HIP version. Do not set `HSA_OVERRIDE_GFX_VERSION` f
 | Feature | Status |
 |---|---|
 | Inkling-2-Mini 4.7, 8.9 and 11.2 GB (with NVFP4 experts), Triton engine | Works, checked against a reference |
-| `lamq serve`: chat, streaming, `/v1/messages`, tool calls, prompt cache | Worked with the 4.7 GB pack before the update to v0.8.4; not rerun since |
+| `lamq serve`: chat, streaming, `/v1/messages`, tool calls, prompt cache | Works, tested with the 4.7 GB pack |
 | FP16, `q8_0`, `q4_0` and `k2v1` global KV | Kernel tests pass; the models were run with FP16 |
 | Qwen4 text and native MTP drafter | GPU tests pass on small test models; no full Qwen4 model was run |
-| Qwen4 image input | Not ready: one GPU test exceeds its memory limit (see Known issues) |
+| Qwen4 image input | GPU tests pass on small test models; needs more working memory than on NVIDIA (see Known issues) |
 | Stacked Inkling, LoRA adapters and training | GPU tests pass on small test models; no full model was run |
 | Native engine, DSpark drafter (`--drafter`), Turbo4, `--check-telemetry` | NVIDIA only; they stop with a clear message |
 
@@ -71,10 +71,9 @@ Logits on `reference_prompts.json` against the float32 reference on the CPU (`in
 
 ## Known issues
 
-- Qwen4 image input: `test_production_shape_stream_peak` uses 238 MB of working memory where the test allows 100 MB. The cause is not known.
-- Decode speed of the 11.2 GB pack varies between runs, from 28.1 to 29.7 tok/s at T=512.
-- `test_prefill_and_short_dense_decode_use_single_stage` fails because it expects the split limit from before v0.8.4.
-- Some tests that run on the CPU fail on the test machine (Core Ultra 5 225): 4 LoRA training tests, because oneDNN has no bf16 backward pass there, and others on small rounding differences.
+- Qwen4 image input peaks near 152 MB of working memory, where the NVIDIA test limit is 100 MB. PyTorch has no flash attention kernel enabled for this card, so a fallback is used. The HIP test limit is 200 MB.
+- Decode speed of the 11.2 GB pack varies between processes: 26.7 to 29.8 tok/s at T=512 in repeated runs. It is steady within a process.
+- These tests fail on the test machine (Core Ultra 5 225) with and without the AMD changes: 4 LoRA training tests on the CPU (oneDNN has no bf16 backward pass there), several Qwen4 and stacked Inkling tests on the CPU (small rounding differences), and `test_prefill_and_short_dense_decode_use_single_stage` (it expects the split limit from before v0.8.4).
 - `python -m runtime_cuda.tune` times isolated kernels. On this card it prefers `moe` [16, 32, 8, 3] and `prefill` [128, 64], which are slower in real models. The shipped table uses [64, 8, 4, 2] and [64, 64] instead; check a new table with a real model before using it.
 - Prefill of the 4.7 GB pack is slower than that of the larger packs.
 - The server reports `cached_tokens: 0` for answers that end by themselves, even when the prompt cache was used. This code is shared with NVIDIA.
