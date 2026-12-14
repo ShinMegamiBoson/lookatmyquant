@@ -541,7 +541,7 @@ class QsaSparseAttnTests(unittest.TestCase):
     def test_prefill_and_short_dense_decode_use_single_stage(self):
         with patch.dict(os.environ):
             os.environ.pop(SPLITS_ENV, None)
-            for length, capacity in ((5, 201), (1, tk._QSA_BLOCK_N)):
+            for length, capacity in ((7, 201), (1, tk._QSA_BLOCK_N)):  # splits stop at length 6
                 with self.subTest(length=length, capacity=capacity):
                     c = make_case(81, "bf16", H=4, D=64, T=length, kv_len=capacity, spare=0)
                     with observe_triton_grids() as grids:
