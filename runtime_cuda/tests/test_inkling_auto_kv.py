@@ -147,6 +147,7 @@ def test_auto_engine_keeps_native_drafter(monkeypatch, tmp_path, mode):
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", Mock())
     monkeypatch.setattr("runtime_cuda.inkling_cuda.driver.Cuda", lambda _: nullcontext(object()))
     monkeypatch.setattr("runtime_cuda.inkling_cuda.device_model.DeviceModel", Mock())
+    monkeypatch.setattr("runtime_cuda._backend.IS_HIP", False)
     with open_model(tmp_path, drafter="draft", global_kv=mode) as (loaded, _):
         assert loaded.engine == "native"
     with pytest.raises(ValueError, match="DSpark currently requires the native CUDA engine"):

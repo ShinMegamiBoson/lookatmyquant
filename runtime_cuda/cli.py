@@ -308,6 +308,9 @@ def benchmark_result(args):
 
 def benchmark(args):
     if args.check_telemetry:
+        from . import _backend
+
+        _backend.require_nvidia("--check-telemetry")
         if args.device == "mlx":
             raise ValueError("--check-telemetry requires an NVIDIA CUDA device")
         from . import _ordinal
@@ -332,6 +335,9 @@ def benchmark(args):
 
 
 def telemetry(args):
+    from . import _backend
+
+    _backend.require_nvidia("check-telemetry")
     from .inkling_cuda.telemetry import read_sample, report
 
     samples = []
