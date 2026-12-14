@@ -106,8 +106,8 @@ _MODES = {
         BoundedKVConfig("bounded_stream", "stream"),
         BoundedKVConfig("bounded_recall", enable_recall=True),
         BoundedKVConfig("bounded_recall_multihop", enable_recall=True, hops=(6, 2, 2)),
-        BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1),
-        BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2),
+        BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1, diverse_blocks=True),
+        BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2, diverse_blocks=True),
         BoundedKVConfig("bounded_recall_diverse", enable_recall=True, diverse_blocks=True),
     )
 }

@@ -30,7 +30,7 @@ class RecallCases:
         subprocess.run([sys.executable, "-c", source], check=True, cwd=Path(__file__).resolve().parents[2])
 
     def test_modes_and_validation(self):
-        for alias, bits, diverse in (("recall_qk", 1, False), ("recall_qk2", 2, False), ("recall_diverse", 0, True)):
+        for alias, bits, diverse in (("recall_qk", 1, True), ("recall_qk2", 2, True), ("recall_diverse", 0, True)):
             cfg = parse_bounded_kv_config(alias)
             assert cfg == parse_bounded_kv_config("bounded_" + alias)
             assert cfg.enable_recall and cfg.qk_bits == bits and cfg.diverse_blocks is diverse

@@ -213,9 +213,9 @@ Use `bounded_emeans` or `bounded_stream` to choose the base cache explicitly. Fo
 
 | Mode | When to use it | Extra bytes per token on Gemma 4 E2B | Extra bytes per token on Qwen3.5 4B |
 | --- | --- | ---: | ---: |
-| `bounded_recall_qk` | Combine residual matches with attention matches using one-bit keys | 150 | 832 |
-| `bounded_recall_qk2` | Keep more precise attention matches using two-bit keys | 294 | 1,600 |
-| `bounded_recall_diverse` | Favor distinct passages when several 4,096-token blocks repeat the same evidence | 1 | 1 |
+| `bounded_recall_qk` | Combine residual matches, attention matches (one-bit keys) and 4,096-token block diversity | 151 | 833 |
+| `bounded_recall_qk2` | Keep more precise attention matches (two-bit keys) with 4,096-token block diversity | 295 | 1,601 |
+| `bounded_recall_diverse` | Favor distinct passages across 4,096-token blocks without storing attention keys | 1 | 1 |
 
 If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. This stores the opening keys plus two bytes per retained question token, global query head and 256-token span. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
 

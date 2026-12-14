@@ -445,7 +445,7 @@ class NoPEKeyIndex(_SpanIndex):
     def memory_bytes(self):
         return {"qk_index_bytes": sum(x.nbytes for pages in self._pages.values() for page in pages for x in page)}
 
-    def score_spans(self, query_nope_heads, eligible, *, block_size=None):
+    def _span_maxima(self, query_nope_heads):
         self.finalize_calibration()
         rows = []
         for owner, layers in self.groups.items():
@@ -462,10 +462,21 @@ class NoPEKeyIndex(_SpanIndex):
                 self._schedule(maxima)
                 reduced.append(maxima)
             rows.append(self._cat(reduced, -1))
-        maxima = self._cat(rows)
+        return self._cat(rows)
+
+    def score_spans(self, query_nope_heads, eligible, *, block_size=None):
+        maxima = self._span_maxima(query_nope_heads)
         if block_size:
             maxima = self._pool(maxima, block_size // self.cfg.span_size)
         return self._scores(maxima, eligible)
+
+    def demand(self, query_nope_heads, eligible):
+        maxima = self._span_maxima(query_nope_heads)
+        scores = self._numpy(self._scores(maxima, eligible))
+        blocks = _block_demand(
+            self._numpy(maxima), eligible, self.cfg.block_size // self.cfg.span_size, self.cfg.tau
+        )
+        return blocks, scores
 
 
 class ReverseAnchorIndex(_SpanIndex):
@@ -683,7 +694,22 @@ class RecallSession:
             else:
                 rankings.append(self.index._rank(queries, eligible, count))
             if self.qk_index is not None:
-                rankings.append(order(self.qk_index.score_spans(heads, eligible), eligible, count))
+                if self.cfg.diverse_blocks:
+                    qk_demand, qk_scores = self.qk_index.demand(heads, eligible)
+                    rankings.append(
+                        select_diverse_spans(
+                            qk_scores,
+                            *qk_demand,
+                            self.index.centers,
+                            query,
+                            span_size=self.cfg.span_size,
+                            block_size=self.cfg.block_size,
+                            count=count,
+                            eligible=eligible,
+                        )
+                    )
+                else:
+                    rankings.append(order(self.qk_index.score_spans(heads, eligible), eligible, count))
             return interleave_rankings(*rankings, limit=count)
 
         hops = self.index.chain(dense, exact_recent_len=recent, rank=rank)

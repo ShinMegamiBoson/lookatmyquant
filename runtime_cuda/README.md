@@ -108,7 +108,7 @@ python -m runtime_cuda info shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6G
 
 For packed Qwen3.5 and Gemma 4 models, `--global-kv bounded` keeps the global attention cache at a fixed size. Use `bounded_emeans` or `bounded_stream` to choose the cache strategy. With `bounded_recall` (alias `recall`), a 36-byte archive per document token lets the model replay up to ten relevant spans in a separate 4,096-token window. Use `bounded_recall_multihop` to follow related evidence across three searches.
 
-For attention matches alongside residual matches, `bounded_recall_qk` stores one-bit keys at an extra 150 bytes per token on Gemma 4 E2B or 832 on Qwen3.5 4B. The two-bit mode `bounded_recall_qk2` adds 294 or 1,600 bytes per token, respectively. For documents with repeated passages, `bounded_recall_diverse` adds one byte per token to favor distinct evidence across 4,096-token blocks.
+For attention matches alongside residual matches and 4,096-token block diversity, `bounded_recall_qk` stores one-bit keys and block centroids at an extra 151 bytes per token on Gemma 4 E2B or 833 on Qwen3.5 4B. The two-bit mode `bounded_recall_qk2` adds 295 or 1,601 bytes per token, respectively. For documents with repeated passages without attention keys, `bounded_recall_diverse` adds one byte per token to favor distinct evidence across 4,096-token blocks.
 
 When the question precedes the document, pass `--anchor-query-tokens N` to `lamq generate --device cuda` in any recall mode. Count N tokens from the start of the user message or raw prompt. The model scores the document as it reads it, saving the opening keys and two bytes per retained question token, global query head and 256-token span.
 
