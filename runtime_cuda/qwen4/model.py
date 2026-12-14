@@ -176,6 +176,14 @@ def _dense_rows(x, weight):
     return F.linear(x, weight)
 
 
+def _conv1d(x, weight, **kwargs):
+    # oneDNN has no BF16 convolution backward on some CPUs (AVX2-VNNI-2). Train in FP32 there, and
+    # round the result like the BF16 convolution does.
+    if x.device.type == "cpu" and x.requires_grad:
+        return F.conv1d(x.float(), weight.float(), **kwargs).to(weight.dtype)
+    return F.conv1d(x, weight, **kwargs)
+
+
 def _packed_grad_input(grad, dtype, fmt, m, n, codes, scales, lut, s_in=None, s_out=None,
                        block_scales=None, outer=None, s_blk=None):
     """Transpose a frozen projection. Only the current matrix is decoded, in its stored basis."""
@@ -1639,7 +1647,7 @@ class Qwen4DecoderLayer:
                 states = x_cat[0].unfold(-1, self.ple_state_len, 1)
                 cache.ple_conv_hist[self.layer_idx][:T].copy_(states[:, 1:T + 1].permute(1, 2, 0))
             cache.ple_conv[self.layer_idx].copy_(x_cat[:, :, -self.ple_state_len:].transpose(1, 2))
-        conv_out = F.conv1d(x_cat.to(self.ple_conv_w.dtype), self.ple_conv_w, bias=None, padding=0, dilation=self.ple_dilation, groups=x_c.shape[1])
+        conv_out = _conv1d(x_cat.to(self.ple_conv_w.dtype), self.ple_conv_w, bias=None, padding=0, dilation=self.ple_dilation, groups=x_c.shape[1])
         conv_out = F.silu(conv_out[:, :, -T:].float()).to(hidden_states.dtype).transpose(1, 2)
         return gv + conv_out
 
@@ -1710,7 +1718,7 @@ class Qwen4DecoderLayer:
                 for t in range(T):
                     ch[t].copy_(c_cat[0, :, t + 1 : t + 1 + st_len].transpose(0, 1))
             cache.gdn_conv[self.layer_idx].copy_(c_cat[:, :, -st_len:].transpose(1, 2))
-        conv_y = F.conv1d(c_cat.to(self.conv_w.dtype), self.conv_w, bias=None, padding=0, groups=mixed_qkv.shape[-1])
+        conv_y = _conv1d(c_cat.to(self.conv_w.dtype), self.conv_w, bias=None, padding=0, groups=mixed_qkv.shape[-1])
         conv_y = F.silu(conv_y[:, :, -T:].float()).to(x.dtype).transpose(1, 2)
 
         q, k, v = torch.split(conv_y, [self.key_dim, self.key_dim, self.val_dim], dim=-1)
