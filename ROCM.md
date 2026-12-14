@@ -19,7 +19,7 @@ Install the ROCm build of PyTorch first. The `[cuda]` extra pins an NVIDIA build
 ```sh
 python -m venv ~/venvs/lamq && . ~/venvs/lamq/bin/activate
 pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1200]==2.15.0+rocm10.1.0"
-pip install numpy "huggingface-hub>=1.5.0,<2.0" "safetensors==0.8.0" pytest "transformers==5.16.1"
+pip install numpy pillow "huggingface-hub>=1.5.0,<2.0" "safetensors==0.8.0" pytest "transformers==5.16.1"
 pip install --no-deps -e .
 python -c "import torch; print(torch.__version__, torch.version.hip, torch.cuda.get_device_name())"
 lamq generate 4.7GB --device cuda --prompt "What is 17 times 23?"
