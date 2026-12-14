@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext
 import json
-from pathlib import Path
 import sys
 import time
+from contextlib import closing, nullcontext
+from pathlib import Path
+
+from runtime_mlx.bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode
 
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
-from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
 from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
-
+from .qwen4.codec import QWEN4_FULL_TABLE_REPO, PLETableResolutionError
 
 PREFILL_CHUNK_HELP = (
     "prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512). "
@@ -247,7 +248,7 @@ def _mlx_benchmark_result(args):
             text = cfg.get("text_config", cfg)
             context = text.get("max_position_embeddings") or text.get("model_max_length") or 32768
             vocab_size = text["vocab_size"]
-        if not inputs or len(inputs) + args.max_tokens - 1 > context:
+        if not inputs or (not is_bounded_kv_mode(args.global_kv) and len(inputs) + args.max_tokens - 1 > context):
             raise ValueError("prompt is empty or prompt and generation exceed the model context")
         if any(t < 0 or t >= vocab_size for t in inputs):
             raise ValueError("Token ID outside the model vocabulary")
@@ -311,8 +312,8 @@ def benchmark(args):
         if args.device == "mlx":
             raise ValueError("--check-telemetry requires an NVIDIA CUDA device")
         from . import _ordinal
-        from .inkling_cuda.telemetry import TelemetryWatch, report
         from .inkling_cuda.driver import gpu_pci_bus_id
+        from .inkling_cuda.telemetry import TelemetryWatch, report
 
         with TelemetryWatch(gpu_pci_bus_id(_ordinal(args.device))) as monitor:
             if monitor.samples[0]["issues"]:
@@ -364,7 +365,7 @@ def add_benchmark_command(sub):
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument(
         "--global-kv", default=None,
-        help="Qwen4 supports auto, bf16, q8_0, q4_0 and host_q8. Inkling on CUDA defaults to auto "
+        help=BOUNDED_HELP + "Qwen4 supports auto, bf16, q8_0, q4_0 and host_q8. Inkling on CUDA defaults to auto "
              "(fp16 or k2v1 by available GPU memory) and also accepts q8_0, q4_0 and lm formats. "
              "Stacked Inkling on MLX supports auto, fp16, k2v1 and k2v1_disk.",
     )

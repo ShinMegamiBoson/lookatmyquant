@@ -37,6 +37,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .bounded_kv_config import (
+    is_bounded_kv_mode,
+    parse_bounded_kv_config,
+    recall_user_end,
+)
+
 
 @dataclass
 class Chunk:
@@ -217,6 +223,11 @@ def _with_adapter(pair, adapter, adapter_q8):
     return pair
 
 
+def _check_bounded_format(fmt, global_kv):
+    if is_bounded_kv_mode(global_kv) and fmt not in ("opgraph-packed-1", "lamq"):
+        raise ValueError("bounded and bounded_recall require opgraph-packed-1 (Qwen3.5) or lamq (Gemma 4) on MLX")
+
+
 def load(
     path_or_repo: str | Path,
     *,
@@ -242,6 +253,8 @@ def load(
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    _check_bounded_format(fmt, global_kv)
+    bounded = parse_bounded_kv_config(global_kv)
     from runtime_cuda.inkling.stacked.presets import validate_stacked_options
 
     validate_stacked_options(
@@ -256,10 +269,11 @@ def load(
     if fmt == "opgraph-packed-1":
         from . import fast_q35
 
-        pair = fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
+        pair = fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse,
+                             kv_mode=None if bounded else global_kv)
     elif fmt == "inkling-stacked-mac-v1":
-        from .inkling_codec import resolve_codec
         from .inkling.stacked import load_inkling_stacked
+        from .inkling_codec import resolve_codec
 
         if adapter is not None or adapter_q8:
             raise ValueError("--adapter is unavailable for stacked Inkling")
@@ -292,6 +306,8 @@ def load(
     else:
         from . import model as lamq_model
 
+        if global_kv and not bounded:
+            raise ValueError(f"Unsupported --global-kv {global_kv!r} for lamq. Use a bounded mode or omit the flag.")
         pair = lamq_model.load(directory)
         # Gemma's fused decoder bypasses the projections replaced by LoRA.
         if fastpath and adapter is None:
@@ -307,6 +323,10 @@ def load(
         tokenizer = pair[1]
         if hasattr(tokenizer, "eos_token_ids"):
             tokenizer.eos_token_ids = _eos_ids(tokenizer, directory)
+    if bounded:
+        from .bounded_recall import install_bounded_kv_mlx
+
+        install_bounded_kv_mlx(pair[0], bounded)
     return _with_adapter(pair, adapter, adapter_q8)
 
 
@@ -390,6 +410,7 @@ def encode_messages(
     messages: Sequence[dict[str, str]],
     *,
     thinking: bool = False,
+    add_generation_prompt: bool = True,
 ) -> list[int]:
     """Format chat messages with the tokenizer's chat template into token IDs."""
     tpl = getattr(tokenizer, "chat_template", "") or ""
@@ -398,7 +419,7 @@ def encode_messages(
         encoded = tokenizer.apply_chat_template(
             list(messages),
             tokenize=True,
-            add_generation_prompt=True,
+            add_generation_prompt=add_generation_prompt,
             reasoning_effort="low" if thinking else off_eff,
         )
     else:
@@ -406,18 +427,31 @@ def encode_messages(
             encoded = tokenizer.apply_chat_template(
                 list(messages),
                 tokenize=True,
-                add_generation_prompt=True,
+                add_generation_prompt=add_generation_prompt,
                 enable_thinking=thinking,
             )
         except TypeError:
             encoded = tokenizer.apply_chat_template(
                 list(messages),
                 tokenize=True,
-                add_generation_prompt=True,
+                add_generation_prompt=add_generation_prompt,
             )
     if isinstance(encoded, str):
         encoded = tokenizer.encode(encoded)
     return _unwrap_ids(encoded)
+
+
+def chat_query_start(tokenizer, messages, ids, thinking=False, *, encode_probe=None):
+    """Locate the content of the last user turn using the same template with an empty message."""
+    if len(messages) < 2 or messages[-1]["role"] != "user" or not messages[-1].get("content"):
+        return None
+    empty = [*messages[:-1], {"role": "user", "content": ""}]
+    probe = encode_probe(empty) if encode_probe else encode_messages(tokenizer, empty, thinking=thinking)
+    start = next((i for i, (a, b) in enumerate(zip(probe, ids)) if a != b), min(len(probe), len(ids)))
+    if start == len(ids):
+        return None
+    start = min(start, recall_user_end(ids, tokenizer) - 1)
+    return start if start > 0 else None
 
 
 def encode_prompt(
@@ -498,6 +532,8 @@ class Runtime:
         self.model_path = model_path
         self.drafter_path = drafter_path
         self.format = format_name
+        self._bounded_cfg = getattr(model, "_bounded_cfg", None)
+        self._bounded_session = None
         self.vision = None
         if format_name == "qwen4-packed-1":
             from .vision_common import VisionProjector
@@ -542,11 +578,18 @@ class Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
-        from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+        _check_bounded_format(fmt, global_kv)
+        from runtime_cuda.qwen4.codec import (
+            QWEN4_MTP_REPO,
+            load_qwen4_companion,
+            qwen4_drafter_source,
+        )
 
-        stacked = dict(memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
-                       cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute, head_topk=head_topk,
-                       prefetch=prefetch)
+        stacked = {
+            "memory_preset": memory_preset, "cache_mb": cache_mb, "hot_fraction": hot_fraction,
+            "cpu_cache_mb": cpu_cache_mb, "cpu_cold_compute": cpu_cold_compute, "head_topk": head_topk,
+            "prefetch": prefetch,
+        }
         if fmt == "inkling-stacked-mac-v1" and drafter not in (None, False, "none"):
             raise ValueError("--drafter is unavailable for stacked Inkling")
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
@@ -676,6 +719,7 @@ class Runtime:
         from .lora import attach_adapter
 
         stats = attach_adapter(self.model, adapter, quantize_q8=quantize_q8)
+        self.reset_bounded_session()
         if self.block is not None:
             _sync_drafter_adapters(self.block)
         return stats
@@ -685,6 +729,7 @@ class Runtime:
         from .lora import detach_adapters
 
         detach_adapters(self.model)
+        self.reset_bounded_session()
         if self.block is not None:
             _sync_drafter_adapters(self.block)
 
@@ -712,6 +757,16 @@ class Runtime:
     ) -> list[int]:
         return encode_messages(self.tokenizer, messages, thinking=thinking)
 
+    def reset_bounded_session(self):
+        self._bounded_session = None
+
+    def _bounded_stream_tokens(self, ids, **kwargs):
+        from .bounded_recall import BoundedRecallSessionMLX
+
+        if self._bounded_session is None:
+            self._bounded_session = BoundedRecallSessionMLX(self.model, self.tokenizer, self._bounded_cfg)
+        return self._bounded_session.stream_answer(ids, **kwargs)
+
     def stream_tokens(
         self,
         prompt_ids: Sequence[int],
@@ -729,6 +784,7 @@ class Runtime:
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
         images: Sequence[Any] | None = None,
+        explicit_query_start: int | None = None,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
         if self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
@@ -747,7 +803,9 @@ class Runtime:
         if images and self.vision is None:
             raise ValueError("Image input requires a Qwen4 packed text model")
 
-        first_token_in_prefill = self.format in ("qwen4-packed-1", "turbo4-packed-1", "inkling-stacked-mac-v1")
+        first_token_in_prefill = self._bounded_cfg is not None or self.format in (
+            "qwen4-packed-1", "turbo4-packed-1", "inkling-stacked-mac-v1"
+        )
         eos = _eos_ids(self.tokenizer, self.model_path if first_token_in_prefill else None)
         native_stream = first_token_in_prefill or self.format == "inkling2-packed"
         drafting = use_drafter and self.drafter is not None and temp == 0.0
@@ -790,7 +848,7 @@ class Runtime:
             ids, max_tokens=max_tokens, eos_ids=eos, temp=temp, top_p=top_p, top_k=top_k, seed=seed,
             use_drafter=use_drafter, draft_steps=draft_steps, mode=mode, block_size=block_size,
             adaptive=adaptive, max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
-            stats_out=stats, visual=visual,
+            stats_out=stats, visual=visual, explicit_query_start=explicit_query_start,
         )
         del visual
         if images:
@@ -847,10 +905,13 @@ class Runtime:
     def _token_batches(
         self, ids, *, max_tokens, temp, top_p, eos_ids, stats_out, prefill_chunk=None,
         top_k=0, seed=None, use_drafter=True, draft_steps=None, mode="linear", block_size=8,
-        adaptive=True, max_thinking_tokens=None, visual=None,
+        adaptive=True, max_thinking_tokens=None, visual=None, explicit_query_start=None,
     ) -> Iterator[list[int]]:
         """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
-        common = dict(max_tokens=max_tokens, temp=temp, top_p=top_p, eos_ids=eos_ids, stats_out=stats_out)
+        common = {"max_tokens": max_tokens, "temp": temp, "top_p": top_p, "eos_ids": eos_ids, "stats_out": stats_out}
+        if self._bounded_cfg is not None:
+            return self._bounded_stream_tokens(ids, prefill_chunk=prefill_chunk,
+                                               explicit_query_start=explicit_query_start, **common)
         drafter = self.drafter if use_drafter else None
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4
@@ -954,8 +1015,12 @@ class Runtime:
     ) -> Iterator[Chunk]:
         """Encode a chat message list and stream output chunks."""
         ids = self.encode_messages(messages, thinking=thinking)
+        query_start = None
+        if self._bounded_cfg is not None:
+            query_start = chat_query_start(self.tokenizer, messages, ids, thinking)
         yield from self.stream_tokens(
             ids,
+            explicit_query_start=query_start,
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,

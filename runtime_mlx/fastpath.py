@@ -19,11 +19,9 @@ Prompts (more than one token) use mlx_lm's layers unchanged.
 
 from __future__ import annotations
 
-import math
-
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 try:
     from . import lamq
@@ -276,8 +274,8 @@ inline void lamq_dense_rows(const device bfloat16_t* W, uint m, const threadgrou
 
 def _gelu_bf16(g):
     """mlx_lm's GELU (tanh form) with every intermediate rounded to bf16, as its compiled bf16 kernel does."""
-    return ("lamq_bf(lamq_bf(0.5f * {g}) * lamq_bf(1.0f + lamq_bf(metal::precise::tanh(lamq_bf(0.796875f * "
-            "lamq_bf({g} + lamq_bf(0.044677734375f * lamq_bf({g} * {g} * {g}))))))))").format(g=g)
+    return (f"lamq_bf(lamq_bf(0.5f * {g}) * lamq_bf(1.0f + lamq_bf(metal::precise::tanh(lamq_bf(0.796875f * "
+            f"lamq_bf({g} + lamq_bf(0.044677734375f * lamq_bf({g} * {g} * {g}))))))))")
 
 
 def _source(mode, kinds, second_norm, has_scale, eps, rotate="full", scatter=False, packed=False, row_kernel="group"):
@@ -628,13 +626,12 @@ def head(table):
     for mt, row in zip(mats, info):
         if getattr(mt, "trellis", False):
             mt.tv = int(row[4]) - 1
-    starts = np.cumsum([0] + [len(r) for r in table.rows])[:-1]
-    offs, sig = [], []
+    offs = []
     for k, b in enumerate(table.buckets):
         offs += [int(info[k, 1]), int(info[k, 3]) if b["kind"] == "lm" else 0]
     # the row maps: bucket k's rows at the same offset as its scales (dense buckets have no scales: their map goes after)
     nlm = int(sum(len(r) for r, b in zip(table.rows, table.buckets) if b["kind"] == "lm"))
-    rows_all, extra = [None] * len(table.rows), nlm
+    extra = nlm
     for k, (r, b) in enumerate(zip(table.rows, table.buckets)):
         if b["kind"] == "dense":
             offs[2 * k + 1] = extra
@@ -651,15 +648,23 @@ HEAD_TG = 320
 
 
 def _coded(m):
-    return isinstance(m, (lm.LMLinear, nn.Linear)) and not isinstance(m, nn.QuantizedLinear)
+    if not isinstance(m, (lm.LMLinear, nn.Linear)) or isinstance(m, nn.QuantizedLinear):
+        return False
+    # Stage distributes each rotation across full groups of 32 lanes.
+    return (m.n if isinstance(m, lm.LMLinear) else m.weight.shape[1]) % 32 == 0
+
+
+def _kv_projections(at):
+    if not at.has_kv:
+        return []
+    return [at.k_proj] if at.use_k_eq_v else [at.k_proj, at.v_proj]
 
 
 class FastLayer:
     def __init__(self, layer, prev, eps):
         at, mlp = layer.self_attn, layer.mlp
-        assert not at.use_k_eq_v
         self.layer, self.has_kv = layer, at.has_kv
-        qkv = [at.q_proj] + ([at.k_proj, at.v_proj] if at.has_kv else [])
+        qkv = [at.q_proj] + _kv_projections(at)
         w = lambda norm: norm.weight.astype(mx.bfloat16)
         self.qkv_first = Stage("norm", qkv, wa=w(layer.input_layernorm), eps=eps)
         self.qkv_after = None if prev is None else Stage("resid", qkv, wa=w(prev.post_per_layer_input_norm), wb=w(layer.input_layernorm),
@@ -670,7 +675,7 @@ class FastLayer:
         self.plig = Stage("resid", [layer.per_layer_input_gate], wa=w(layer.post_feedforward_layernorm), eps=eps)
         self.plp = Stage("geglu", [layer.per_layer_projection], eps=eps)
 
-    def __call__(self, x, carry, mask, cache, pli, shared_kv, offset):
+    def __call__(self, x, carry, mask, cache, pli, shared_kv, offset, owner=None):
         from mlx_lm.models.base import scaled_dot_product_attention
         at = self.layer.self_attn
         if carry is None:
@@ -682,14 +687,22 @@ class FastLayer:
             keys, values = shared_kv
         else:
             keys = ys[1].reshape(1, 1, at.n_kv_heads, at.head_dim)
-            values = ys[2].reshape(1, 1, at.n_kv_heads, at.head_dim)
-            offset = mx.array(cache.offset) if cache is not None else 0
-            keys = at.rope(at.k_norm(keys).transpose(0, 2, 1, 3), offset=offset)
+            values = keys if at.use_k_eq_v else ys[2].reshape(1, 1, at.n_kv_heads, at.head_dim)
+            keys = at.k_norm(keys).transpose(0, 2, 1, 3)
             values = at.v_norm(values).transpose(0, 2, 1, 3)
-        queries = at.rope(queries.transpose(0, 2, 1, 3), offset=offset)
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
-        out = scaled_dot_product_attention(queries, keys, values, cache=cache, scale=at.scale, mask=mask)
+        queries = queries.transpose(0, 2, 1, 3)
+        if owner is not None:
+            if shared_kv is None:
+                keys, values, mask, offset = cache.update(keys, values)
+            out = owner.attend(queries, (keys, values, mask, offset), at.scale)
+        else:
+            if shared_kv is None:
+                offset = mx.array(cache.offset) if cache is not None else 0
+                keys = at.rope(keys, offset=offset)
+            queries = at.rope(queries, offset=offset)
+            if cache is not None:
+                keys, values = cache.update_and_fetch(keys, values)
+            out = scaled_dot_product_attention(queries, keys, values, cache=cache, scale=at.scale, mask=mask)
         (o,) = self.o(out)
         h, gate, up = self.gu(x, o)
         (d,) = self.down(gate, up)
@@ -716,13 +729,15 @@ def _fast_forward(self, inputs, cache):
     for idx, (layer, c, mask, prev) in enumerate(zip(self.layers, cache, masks, self.previous_kvs)):
         kvs, offset = inter[prev]
         fl = F[idx]
-        if fl is None or (carry is not None and fl.qkv_after is None):
-            if carry is not None:
-                h, carry = _flush(self.layers[idx - 1], carry), None
+        if carry is not None and (fl is None or fl.qkv_after is None):
+            h, carry = _flush(self.layers[idx - 1], carry), None
+        owner = cache[prev] if hasattr(cache[prev], "attend") else None
         if fl is None:
+            if owner is not None and kvs is not None:
+                layer = owner.shared_layer(layer, offset, 1)
             h, kvs, offset = layer(h, mask, c, per_layer_input=pli[:, :, idx, :], shared_kv=kvs, offset=offset)
         else:
-            carry, kvs, offset = fl(h, carry, mask, c, pli[0, 0, idx], kvs, offset)
+            carry, kvs, offset = fl(h, carry, mask, c, pli[0, 0, idx], kvs, offset, owner)
         inter[idx] = (kvs, offset)
     if carry is not None:
         h = _flush(self.layers[-1], carry)
@@ -736,7 +751,7 @@ def install(M):
     F, prev = [], None
     for layer in tm.layers:
         mats = [layer.self_attn.q_proj, layer.self_attn.o_proj, layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj,
-                layer.per_layer_input_gate, layer.per_layer_projection] + ([layer.self_attn.k_proj, layer.self_attn.v_proj] if layer.self_attn.has_kv else [])
+                layer.per_layer_input_gate, layer.per_layer_projection] + _kv_projections(layer.self_attn)
         ok = all(_coded(m) for m in mats) and any(isinstance(m, lm.LMLinear) for m in mats)
         fl = FastLayer(layer, prev, eps) if ok else None
         F.append(fl)

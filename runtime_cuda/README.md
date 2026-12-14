@@ -104,4 +104,8 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cud
 python -m runtime_cuda info shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB
 ```
 
+## Bounded memory and residual recall (`lamq_torch`)
+
+Packed Qwen3.5 (`opgraph-packed-1`) and Gemma 4 (`lamq`) models loaded through `lamq_torch` support `--global-kv bounded`, `bounded_emeans`, `bounded_stream`, `bounded_recall` (alias `recall`), and `bounded_recall_multihop` across `lamq generate`, `lamq chat`, `lamq serve`, and `lamq benchmark`. Global layers stay fixed in VRAM (online spherical `e-means` on multi-KV-head hybrids, bounded anchor-plus-window streaming on single-KV-head `k_eq_v` models) while `bounded_recall` archives 32 bytes per token of self-calibrated ZCA-whitened binary residual codes plus 4 bytes per token of token IDs, runs a stateless `0..L/2` KL-specificity query scan, and replays up to 10 spans into a forked 4,096-token readout window.
+
 `runtime_cuda/turbo4/` loads `weights.safetensors`, `embed_tokens.safetensors`, and the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`), verifying LFS SHA-256 hashes on download. On Hopper GPUs (H100/H200, SM 90), it runs CUDA-graphed Machete/Marlin 4-bit GEMMs with fused read-only GatedDeltaNet + Full Attention tree kernels, dynamic 32-node beam trees, and exact 4-gram suffix verification (100% bit-exact against dense 4-bit greedy decode); non-zero `--temp` falls back automatically to dense 4-bit decode.

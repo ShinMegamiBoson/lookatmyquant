@@ -1,14 +1,27 @@
 """CUDA inference behind the shared OpenAI/Anthropic/Responses HTTP transport."""
-from contextlib import ExitStack, closing
 import os
 import threading
+from contextlib import ExitStack, closing
 
-from .cli import cuda_open_kwargs
-from . import eos_ids, load_drafter, open_model, stream_tokens
+from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
+from runtime_mlx.runtime import chat_query_start
 from runtime_mlx.server import (
-    ClientGone, EFFORTS, OutputParser, Qwen4OutputParser, RequestError, SPECIAL,
-    _number, _prepare_vision, _qwen4_effort, apply_repetition_guard, normalize_messages, request_tools,
+    EFFORTS,
+    SPECIAL,
+    ClientGone,
+    OutputParser,
+    Qwen4OutputParser,
+    RequestError,
+    _number,
+    _prepare_vision,
+    _qwen4_effort,
+    apply_repetition_guard,
+    normalize_messages,
+    request_tools,
 )
+
+from . import eos_ids, load_drafter, open_model, stream_tokens
+from .cli import cuda_open_kwargs
 
 
 class Engine:
@@ -18,7 +31,8 @@ class Engine:
         self.stack = ExitStack()
         try:
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **cuda_open_kwargs(args)))
-            if not 1 <= args.context <= self.model.context_limit:
+            self.bounded = is_bounded_kv_mode(getattr(self.model, "global_kv", None))
+            if args.context < 1 or (not self.bounded and args.context > self.model.context_limit):
                 raise ValueError(f"CUDA context must be within [1, {self.model.context_limit}]")
             engine = getattr(self.model, "engine", None)
             if engine == "native":
@@ -136,6 +150,12 @@ class Engine:
         images = [] if getattr(self, "is_qwen4", False) else None
         rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
+        query_start = None
+        if getattr(self, "bounded", False):
+            def encode_probe(messages):
+                return self.tokenize(self._render(dict(req, messages=messages), generation=True)[0])
+
+            query_start = chat_query_start(self.tokenizer, req["messages"], ids, encode_probe=encode_probe)
         vision = None
         if images:
             vision = _prepare_vision(self.model.vision, ids, images, self.args.context, req)
@@ -159,6 +179,7 @@ class Engine:
             raise RequestError(400, "top_p and top_k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
+            "explicit_query_start": query_start,
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
             "top_p": top_p, "top_k": top_k,
             "blocked_token": self.ids.get("thinking") if hard_no_thinking else None,
@@ -178,13 +199,13 @@ class Engine:
         ids = job["ids"]
         count, finish = 0, "length"
         stats = {}
-        stream_kw = dict(
-            max_tokens=job["max_tokens"], eos_ids=self.eos,
-            blocked_token=job["blocked_token"], drafter=self.drafter,
-            draft_block_size=self.draft_block_size, temperature=job["temperature"],
-            seed=job["seed"],
-            top_p=job.get("top_p", 1.0), top_k=job.get("top_k", 0),
-        )
+        stream_kw = {
+            "max_tokens": job["max_tokens"], "eos_ids": self.eos,
+            "blocked_token": job["blocked_token"], "drafter": self.drafter,
+            "draft_block_size": self.draft_block_size, "temperature": job["temperature"],
+            "seed": job["seed"],
+            "top_p": job.get("top_p", 1.0), "top_k": job.get("top_k", 0),
+        }
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
@@ -195,6 +216,10 @@ class Engine:
         with self.lock:
             if gone():
                 raise ClientGone()
+            if getattr(self, "bounded", False):
+                if not job.get("use_cache", True):
+                    self.model.reset_bounded_session()
+                stream_kw.update(explicit_query_start=job.get("explicit_query_start"), stats_out=stats)
             with closing(stream_tokens(self.model, ids, **stream_kw)) as tokens:
                 for count, token in enumerate(tokens, 1):
                     if gone():

@@ -197,6 +197,20 @@ Inkling prefill runs in one pass when the prompt fits the estimated MLX memory b
 - `--global-kv k2v1_disk` (recommended on 16–24 GB Macs at 128K–500K): spills exact `Q8_0` global key–value (KV) cache to an unlinked temporary non-volatile memory (NVMe) file (8.1 GiB disk at 500K), keeping only `K2V1` + a 4,096-slot `Q8_0` RAM cache (1.82 GiB KV RAM at 500K, -88% vs. `fp16`), with 2-layer-ahead async NVMe prefetch — fits 5.4 GB + 500K in 6.9 GiB active RAM (12.8 GB + 500K in 13.8 GiB).
 - Also supports `q8` (`q8_0`), `fp8`, `q4`, `lm4`, `lm4_3`, `lm4_2`, `lm3`, `lm3_2`, `lm2`, and `lm2_1`.
 
+### Bounded memory and residual recall (`--global-kv bounded_recall`)
+
+Qwen3.5 (`opgraph-packed-1`) and Gemma 4 (`lamq`) packs can run long contexts in constant global KV memory on both Apple Silicon MLX and PyTorch CUDA. Pass `--global-kv bounded` to hold each global layer at a fixed slot count: multi-KV-head hybrids automatically use online spherical `e-means` clustering (64 anchor tokens, 512 centroids, and a 512-token recent window), while single-KV-head `k_eq_v` models use bounded anchor-plus-window streaming (64 anchor tokens and 1,024 recent tokens). Keys retain true rotary positions inside the model's trained context and switch to a bounded position frame only past `max_position_embeddings`. Short prompts that fit inside the exact window match unmodified full attention.
+
+Pass `--global-kv bounded_recall` (or `--global-kv bounded_recall_multihop` for three-hop associative chaining) to pair that fixed base cache with a per-token residual archive. During prefill, the runtime fits a zero-config ZCA-whitened Hadamard projection on the first 1,024 tokens of the session, saving 32 bytes per token of binary residual codes across two layers plus 4 bytes per token of raw token IDs (1.4 MB of binary codes at 44K tokens). When a turn exceeds the exact recent window, a stateless half-depth pass (`0..L/2`) scores the binary codes with KL-specificity MaxSim (~1–4 ms scan), forks the base cache with a 4,096-token readout window, and replays up to 10 chronologically merged spans before generation. Because those replayed spans live only on the forked branch, multi-turn `lamq chat` and `lamq serve` sessions reuse the archived prefix without polluting the base cache.
+
+```sh
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB --global-kv bounded_recall --stats -p - < long_doc_and_question.txt
+lamq chat /path/to/gemma4-e2b-pack --global-kv bounded_recall --thinking --stats
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB --device cuda --global-kv bounded_recall --stats -p - < long_doc_and_question.txt
+```
+
+Supported modes on Qwen3.5 and Gemma 4 are `bounded`, `bounded_emeans`, `bounded_stream`, `bounded_recall` (alias `recall`), and `bounded_recall_multihop`. Retrieval replays up to 10 localized spans into a 4,096-token window, so it fits long-document QA, needle lookup, and multi-turn chat rather than whole-document aggregation tasks that need all tokens at once.
+
 **Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `inkling2-split-v2`, `turbo4-packed-1`, and `lamq.json` exports):
 
 ```python
