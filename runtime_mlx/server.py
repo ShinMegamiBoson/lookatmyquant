@@ -1041,6 +1041,21 @@ class Qwen4OutputParser:
 # --------------------------------------------------------------------------- engine
 
 
+def _stacked_prompt_cache(args):
+    if (getattr(args, "no_prefix_cache", False) or os.environ.get("LAMQ_API_KEY")
+            or not _is_loopback(getattr(args, "host", "127.0.0.1"))):
+        return None
+    if getattr(args, "prompt_cache_dir", None) is not None or getattr(args, "prompt_cache_gb", None) is not None:
+        raise ValueError("Stacked MLX supports in-memory --prompt-cache only. "
+                         "Remove --prompt-cache-dir and --prompt-cache-gb.")
+    if not args.prompt_cache:
+        return None
+    from .inkling.stacked import StackedPromptCache
+
+    StackedPromptCache.validate_mode(getattr(args, "global_kv", None))
+    return StackedPromptCache(max_entries=args.prompt_cache)
+
+
 class Engine:
     """Loads the model once and serves either continuous-batched (`--max-batch > 1`) or single-stream requests."""
 
@@ -1072,6 +1087,8 @@ class Engine:
         ex = getattr(self, "_executor", None)
         if ex is not None:
             ex.shutdown(wait=True, cancel_futures=True)
+        if getattr(self, "fmt", None) == "inkling-stacked-mac-v1" and getattr(self, "prompt_cache", None) is not None:
+            self.prompt_cache.clear()
         m = getattr(getattr(self, "rt", None), "model", None)
         if not hasattr(m, "close"):
             m = getattr(self, "m", None)
@@ -1104,8 +1121,12 @@ class Engine:
             options.update(qwen4_load_kwargs(args))
         if not is_qwen4:
             options["codec"] = getattr(args, "codec", "full")
-        if fmt == "inkling-stacked-mac-v1" and (getattr(args, "adapter", None) or getattr(args, "adapter_q8", False)):
-            raise ValueError("--adapter is unavailable for stacked Inkling")
+        if fmt == "inkling-stacked-mac-v1":
+            if getattr(args, "adapter", None) or getattr(args, "adapter_q8", False):
+                raise ValueError("--adapter is unavailable for stacked Inkling")
+            if automaton:
+                raise ValueError("--automaton-profile is unavailable for stacked Inkling on MLX")
+            self.prompt_cache = _stacked_prompt_cache(args)
         if fmt == "lamq" and getattr(args, "adapter", None):
             options["fastpath"] = False
         self.rt = Runtime.load(
@@ -1164,7 +1185,6 @@ class Engine:
             self.ids[k] = i
         self.eos_ids = {self.ids["eos"]}
         if fmt == "inkling-stacked-mac-v1":
-            self.prompt_cache = None
             log(f"loaded {args.model} (stacked Inkling, single-stream) in {time.perf_counter() - t:.1f}s, "
                 f"{mx.get_active_memory() / 1e9:.2f} GB")
             return
@@ -1444,6 +1464,7 @@ class Engine:
             gen = stream_stacked(
                 self.m, ids, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
                 prefill_chunk=self.args.prefill_chunk,
+                prompt_cache=self.prompt_cache if job["use_cache"] else None,
                 top_p=job["top_p"], top_k=job["top_k"], seed=job.get("seed"), stats_out=stats,
             )
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
@@ -2247,9 +2268,11 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
     p.add_argument("--seed", type=int, help="sampling seed for Qwen4, stacked Inkling or CUDA when a request sets none")
-    p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
+    p.add_argument("--prompt-cache", type=int, default=0,
+                   help="local single-user prompt snapshots kept (default 0). Stacked MLX requires FP16 and stores snapshots in memory")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
-    p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
+    p.add_argument("--prompt-cache-gb", type=float, default=argparse.SUPPRESS,
+                   help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
     p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(
@@ -2264,7 +2287,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dspark-max-batch", type=int, default=4,
                    help="load-adaptive DSpark cutoff in batched mode: use DSpark up to B active requests (default 4)")
     p.add_argument("--no-prefix-cache", action="store_true",
-                   help="disable automatic zero-copy shared-prefix KV reuse in batched mode")
+                   help="disable shared-prefix reuse in batched mode and stacked MLX prompt snapshots")
     p.add_argument("--no-verify", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--ui", action="store_true",

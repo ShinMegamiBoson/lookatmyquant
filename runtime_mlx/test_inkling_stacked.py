@@ -1518,6 +1518,9 @@ def test_mlx_server(tiny):
     args = build_parser().parse_args(["serve", str(tiny), "--memory-preset", "D24", "--cache-mb", "0",
                                       "--seed", "42", "--max-tokens", "3", "--prompt-cache", "2",
                                       "--global-kv", "k2v1_disk", "--prefill-chunk", "1"])
+    with pytest.raises(ValueError, match="--prompt-cache requires --global-kv fp16"):
+        Engine(args)
+    args.prompt_cache = 0
     with closing(Engine(args)) as engine:
         assert engine.m.active_memory_preset == "d24"
         assert engine.m.cfg.global_kv_mode == "k2v1_disk"

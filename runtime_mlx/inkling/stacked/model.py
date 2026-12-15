@@ -9,6 +9,7 @@ import os
 import resource
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import fields
@@ -24,6 +25,7 @@ from runtime_mlx.inkling.fast_kernels import (
     build_fast_luts,
     gqa_relpos_sinks_sdpa_fast,
 )
+from runtime_mlx.inkling.generate import PromptCache
 from runtime_mlx.inkling.k2v1_disk import TOKEN_RECORD_BYTES
 from runtime_mlx.inkling.k2v1_kernels import (
     gqa_k2v1_lru_sdpa_fast,
@@ -147,6 +149,12 @@ class StackedCache(ink.Inkling2Cache):
                 self.lru_slots = min(128, self.lru_slots)
             self._fast = True
         self.slab_bytes_read = 0
+
+    def clone(self) -> StackedCache:
+        # The base clone copies all state but constructs an Inkling2Cache.
+        copy = super().clone()
+        copy.__class__ = type(self)
+        return copy
 
     def update_kv_f16(self, slot, kv_f16, is_sliding, **kwargs):
         result = super().update_kv_f16(slot, kv_f16, is_sliding, **kwargs)
@@ -576,6 +584,72 @@ def _process_memory():
     }
 
 
+class StackedPromptCache(PromptCache):
+    """Exact in-memory snapshots at the native stacked prefill boundaries."""
+
+    def __init__(self, max_entries=2):
+        super().__init__(max_entries=max_entries, min_tokens=1)
+        self._lock = threading.RLock()
+
+    def clear(self):
+        with self._lock:
+            super().clear()
+
+    @staticmethod
+    def validate_mode(mode):
+        if _kv_mode(mode) != "fp16":
+            raise ValueError("Stacked MLX --prompt-cache requires --global-kv fp16 or auto")
+
+    @staticmethod
+    def _fits(cache):
+        budget = mx.device_info().get("max_recommended_working_set_size", 0)
+        if not budget:
+            return True
+        conv = sum(x.nbytes for row in cache.conv_states for x in row if x is not None)
+        return mx.get_active_memory() + cache.kv_bytes() + conv <= budget
+
+    def _snapshot(self, tokens, cache):
+        # Evict before cloning to avoid holding an extra snapshot at peak.
+        while len(self) >= self.max_entries or not self._fits(cache):
+            if not self._entries:
+                return
+            oldest = min(range(len(self)), key=lambda i: self._entries[i]["used"])
+            self._entries.pop(oldest)["cache"].close()
+        self._store(tokens, cache, drafter=None)
+
+    def prefill(self, model, prompt_ids, *, prefill_chunk=None):
+        ids = list(prompt_ids)
+        self.validate_mode(model.cfg.global_kv_mode)
+        chunk = model._prefill_size(len(ids), prefill_chunk)
+        # MLX stream handles belong to the creating thread. The server runs
+        # requests on one worker, and independent callers must not share them.
+        owner = (model, threading.current_thread(), model.gate_kind, model.gate_value, chunk)
+        with self._lock:
+            eligible = self.max_entries > 0 and len(ids) > chunk
+            if eligible and self._owner != owner:
+                self.clear()
+                self._owner = owner
+            hit = self._match(ids, drafting=False) if eligible else None
+            if hit is None:
+                cache = model.make_cache()
+            elif len(ids) - len(hit["tokens"]) > chunk or not self._fits(hit["cache"]):
+                # An extension replaces this entry. Take exclusive ownership
+                # instead of cloning a snapshot that would soon be evicted.
+                self._entries.remove(hit)
+                cache = hit["cache"]
+            else:
+                self._clock += 1
+                hit["used"] = self._clock
+                cache = hit["cache"].clone()
+            reused = cache.seq_len
+            try:
+                logits = model._last(ids, cache, prefill_chunk=chunk, prompt_cache=self)
+            except BaseException:
+                cache.close()
+                raise
+            return logits, cache, reused
+
+
 class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
     """Single-stream text generation. prefill/decode_step return last-token [V] logits."""
 
@@ -731,17 +805,25 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
     def __exit__(self, *exc):
         self.close()
 
-    def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None):
-        if not len(ids):
+    def _prefill_size(self, length, prefill_chunk):
+        if not length:
             raise ValueError("prompt cannot be empty")
-        default = 512 if self.cfg.global_kv_mode == "fp16" else (1024 if len(ids) < 32768 else 2048)
-        chunk = prefill_size(prefill_chunk, len(ids), default)
+        default = 512 if self.cfg.global_kv_mode == "fp16" else (1024 if length < 32768 else 2048)
+        return prefill_size(prefill_chunk, length, default)
+
+    def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None, prompt_cache=None):
+        chunk = self._prefill_size(len(ids), prefill_chunk)
+        first = cache.seq_len if prompt_cache is not None else 0
         # Retain freed matrix and activation buffers for the next expert.
         # The small decode allocator cache would repeatedly discard them.
         old = mx.set_cache_limit(160_000_000) if self._fast and chunk >= GEMM_MIN_TOKENS else None
         try:
-            for start in range(0, len(ids), chunk):
+            for start in range(first, len(ids), chunk):
                 last = start + chunk >= len(ids)
+                if last and start > first and prompt_cache is not None:
+                    # Only completed, evaluated chunks are reusable. Keep the
+                    # final forward (including a full last chunk) unchanged.
+                    prompt_cache._snapshot(ids[:start], cache)
                 taps = (self.cfg.total_visits,) if last and with_hidden else ()
                 try:
                     result = self._forward_core(
@@ -915,6 +997,7 @@ def _stream_counts(model):
 def stream_stacked(
     model, prompt_ids, *, max_tokens, eos_ids=(), temp=0.0, top_p=1.0, top_k=0, seed=None,
     max_thinking_tokens=None, stats_out=None, prefill_chunk: int | None = None,
+    prompt_cache: StackedPromptCache | None = None,
 ) -> Iterator[list[int]]:
     """Yield raw tokens, including EOS, while retaining the model's warm expert cache."""
     from runtime_mlx.inkling.generate import FORCED_THINK_EXIT, _ThinkCapState
@@ -936,10 +1019,15 @@ def stream_stacked(
         disk, hits, requests = _stream_counts(model)
     emitted = 0
     prompt_s = rounds_s = 0.0
-    cache = model.make_cache()
+    cache = None
+    reused = 0
     try:
         start = time.perf_counter()
-        logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
+        if prompt_cache is not None and prompt_cache.max_entries > 0:
+            logits, cache, reused = prompt_cache.prefill(model, prompt_ids, prefill_chunk=prefill_chunk)
+        else:
+            cache = model.make_cache()
+            logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
         while True:
             token = next(forced, None)
             if token is None:
@@ -960,11 +1048,13 @@ def stream_stacked(
             start = time.perf_counter()
             logits = model.decode_step(token, cache)
     finally:
-        cache.close()
+        if cache is not None:
+            cache.close()
         if stats_out is not None:
             end_disk, end_hits, end_requests = _stream_counts(model)
             stats_out.update(
                 global_kv_mode=model.cfg.global_kv_mode,
+                prompt_cached_tokens=reused,
                 prompt_s=prompt_s, rounds_s=rounds_s, tokens=emitted, decode_tokens=max(0, emitted - 1),
                 memory_preset=getattr(model, "active_memory_preset", None),
                 mlx_peak_gb=mx.get_peak_memory() / 1e9,
