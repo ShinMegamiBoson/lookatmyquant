@@ -1090,12 +1090,14 @@ class PackedMoE:
                 mat(xin, block_expert=be, block_pairs=bp, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
         return y
 
-    def __call__(self, h: torch.Tensor) -> torch.Tensor:
+    def __call__(self, h: torch.Tensor, *, routes=None, slot=None) -> torch.Tensor:
         from .rht import rht
 
         T = h.shape[0]
         K = self.cfg.num_experts_per_tok
         idx, w = self.route(h)
+        if routes is not None:
+            routes[slot] = idx.reshape(T, K)[-1]
         eids = idx.reshape(-1)
         grouped = T * K > 64
         rot = lambda side, a, s: rht_in(a, s) if self.sides[side][2] else None  # noqa: E731  trellis experts only
@@ -1283,7 +1285,9 @@ class PackedDecoderLayer:
         else:
             h_mlp = block_attn_res_fused(self.mlp_in_q, local_blocks + [h_post])
             h_mlp = norm_f(message_gates_fused(h_mlp, messages[3][None], *self.mlp_gate)[0], self.post_attn_ln, eps)
-        mlp_out = cache.conv(slot, 3, self.moe(h_mlp), self.post_mlp_conv)
+        routes = getattr(cache, "automaton_routes", None)
+        routed = self.moe(h_mlp) if routes is None else self.moe(h_mlp, routes=routes, slot=slot)
+        mlp_out = cache.conv(slot, 3, routed, self.post_mlp_conv)
         return residual + mlp_out
 
 

@@ -48,6 +48,7 @@ class LoadedModel:
     bounded_cfg: object = None
     bounded_session: object = None
     tokenizer: object = None
+    automaton_profile: str | None = None
 
     def reset_bounded_session(self):
         self.bounded_session = None
@@ -102,7 +103,8 @@ def _attach_adapter(target, adapter):
 def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full",
                global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None,
                vision=None, vision_mode="auto", adapter=None, memory_preset=None, cache_mb=None,
-               hot_fraction=None, cpu_cache_mb=None, cpu_cold_compute=False, head_topk=None, prefetch=True):
+               hot_fraction=None, cpu_cache_mb=None, cpu_cold_compute=False, head_topk=None, prefetch=True,
+               automaton_profile=None):
     """Open a packed CUDA decoder and tokenizer. Qwen4 resolves its companion on the first image by default."""
     import os
 
@@ -127,6 +129,24 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     is_stacked = str(manifest.get("format", "")).startswith("inkling-stacked")
     lamq_torch = (path / "lamq.json").is_file() or (path / "artifact.json").is_file()
     bounded = parse_bounded_kv_config(selected_kv)
+    active = automaton_profile not in (None, "off", "stock")
+    if active:
+        from runtime_mlx.automaton_common import active_profile
+
+        if bounded:
+            raise ValueError("--automaton-profile is incompatible with bounded and bounded_recall")
+        if is_stacked:
+            raise ValueError("--automaton-profile is unavailable for stacked Inkling")
+        if drafter not in (None, False, "none"):
+            raise ValueError("--automaton-profile is incompatible with --drafter or --mtp")
+        drafter = False
+        if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            active_profile(automaton_profile, "qwen35")
+        elif not lamq_torch:
+            qwen4 = str(manifest.get("format", "")).startswith("qwen4-packed")
+            if not qwen4 and engine == "native":
+                raise ValueError("--automaton-profile requires the Inkling Triton engine")
+            active_profile(automaton_profile, "qwen4" if qwen4 else "inkling2")
     if bounded and (is_stacked or not lamq_torch):
         raise ValueError("bounded and bounded_recall require a lamq_torch Qwen3.5 or Gemma 4 model")
     stacked = {
@@ -194,7 +214,12 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             raise ValueError("--drafter is unavailable for LAMQ and opgraph models on CUDA")
         dev = f"cuda:{ordinal}" if device != "cpu" and torch.cuda.is_available() else "cpu"
         target, tokenizer = load_lamq_torch(path, device=dev, adapter=adapter)
+        if active:
+            from runtime_mlx.automaton_common import qwen_family
+
+            active_profile(automaton_profile, qwen_family(target.config.model_type))
         loaded = LoadedModel(target, path, path_or_repo, "lamq_torch", ordinal, global_kv=selected_kv,
+                             automaton_profile=automaton_profile,
                              bounded_cfg=bounded, tokenizer=tokenizer)
         try:
             yield loaded, tokenizer
@@ -222,7 +247,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
                 drafter = "none"
             mtp_var = drafter if drafter in ("eagle3_v4", "eagle3_v5", "none") else "auto"
             eng = Turbo4CUDAEngine(path, device=f"cuda:{ordinal}", mtp_variant=mtp_var)
-            loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal)
+            loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal,
+                                 automaton_profile=automaton_profile, tokenizer=tokenizer)
             try:
                 _attach_adapter(eng, adapter)
                 yield loaded, tokenizer
@@ -246,7 +272,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
                 ple_table=ple_table,
                 kv_mode=kv_mode,
             )
-            loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)
+            loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal, tokenizer=tokenizer,
+                                 automaton_profile=automaton_profile)
             try:
                 from runtime_mlx.vision_common import VisionProjector
                 _attach_adapter(eng, adapter)
@@ -317,6 +344,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             path_or_repo,
             engine,
             ordinal,
+            tokenizer=tokenizer,
+            automaton_profile=automaton_profile,
         )
         try:
             _attach_adapter(loaded.target, adapter)
@@ -499,13 +528,48 @@ def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
     return {"input_ids": torch.tensor([prompt.ids], dtype=torch.long), **model.vision.encode(prompt)}
 
 
+def _flatten(chunks):
+    try:
+        for chunk in chunks:
+            yield from chunk
+    finally:
+        chunks.close()
+
+
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
                   temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
                   images=None, prepared_vision=None, explicit_query_start=None, explicit_query_end: int | None = None,
-                  query_prefix_skip=0):
+                  query_prefix_skip=0, automaton_profile=None, tokenizer=None, thinking=None, tools_enabled=False):
     """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
+    if automaton_profile is None:
+        automaton_profile = getattr(model, "automaton_profile", None)
+    active = automaton_profile not in (None, "off", "stock")
+    if active:
+        from runtime_mlx.automaton_common import active_profile, qwen_family
+
+        if model.engine not in ("qwen4", "triton", "lamq_torch", "turbo4"):
+            raise ValueError("--automaton-profile requires Qwen3, Qwen3.5, Qwen4 or the Inkling Triton engine")
+        if is_bounded_kv_mode(getattr(model, "global_kv", None)) or any(
+            x is not None for x in (explicit_query_start, explicit_query_end)
+        ) or query_prefix_skip:
+            raise ValueError("--automaton-profile is incompatible with bounded and bounded_recall")
+        if images or prepared_vision is not None:
+            raise ValueError("--automaton-profile is incompatible with image input")
+        if drafter not in (_MODEL_DRAFTER, None, False) or draft_block_size is not None:
+            raise ValueError("--automaton-profile is incompatible with drafting and draft steps")
+        drafter = None
+        family = "inkling2" if model.engine == "triton" else "qwen4"
+        if model.engine == "turbo4":
+            family = "qwen35"
+        elif model.engine == "lamq_torch":
+            family = qwen_family(model.target.config.model_type)
+        profile = active_profile(automaton_profile, family)
+        if tokenizer is None:
+            tokenizer = getattr(model, "tokenizer", None)
+        if tokenizer is None:
+            raise ValueError("An active automaton profile requires a tokenizer")
     if drafter is _MODEL_DRAFTER:
         drafter = getattr(model, "drafter", None)
     if draft_block_size is None:
@@ -545,7 +609,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Temperature must be in [0, 2]")
     if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
         raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
-    if model.engine not in ("qwen4", "lamq_torch", "inkling_stacked") and (top_p != 1 or top_k):
+    if not active and model.engine not in ("qwen4", "lamq_torch", "inkling_stacked") and (top_p != 1 or top_k):
         raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
         raise ValueError("Seed must be a 64-bit integer")
@@ -559,10 +623,34 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, stacked Inkling, LAMQ or opgraph model")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
-    if model.engine == "lamq_torch":
+    if active and model.engine == "triton":
+        from .inkling.generate import stream_serial
+
+        chunks = stream_serial(
+            model.target, ids, max_tokens=max_tokens, eos_ids=eos, temp=temperature, top_p=top_p, top_k=top_k,
+            seed=seed, blocked=() if blocked_token is None else (blocked_token,), stats_out=stats,
+            prompt_cache=prompt_cache, automaton_profile=profile, tokenizer=tokenizer,
+            thinking=thinking, tools_enabled=tools_enabled,
+        )
+        tokens = _flatten(chunks)
+    elif model.engine == "lamq_torch":
         if prefill_chunk is not None and (type(prefill_chunk) is not int or prefill_chunk < -1):
             raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
-        if bounded:
+        if active:
+            from .automaton_cuda import (
+                _CUDAAutomatonController,
+                stream_causal_automaton,
+            )
+
+            controller = _CUDAAutomatonController(
+                profile, tokenizer, ids, max_tokens, model_family=family, temperature=temperature,
+                top_p=top_p, top_k=top_k, seed=seed, thinking=thinking, tools_enabled=tools_enabled,
+            )
+            tokens = stream_causal_automaton(
+                model.target, ids, controller, stops=eos, blocked=() if blocked_token is None else (blocked_token,),
+                prefill_chunk=prefill_chunk, stats=stats,
+            )
+        elif bounded:
             from .bounded_recall import stream_tokens_bounded
 
             tokens = stream_tokens_bounded(
@@ -582,6 +670,18 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
             temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
             prefill_chunk=prefill_chunk,
         )
+    elif model.engine == "turbo4" and active:
+        from .automaton_cuda import _CUDAAutomatonController
+
+        controller = _CUDAAutomatonController(
+            profile, tokenizer, ids, max_tokens, model_family=family, temperature=temperature,
+            top_p=top_p, top_k=top_k, seed=seed, thinking=thinking, tools_enabled=tools_enabled,
+        )
+        tokens = model.target.stream_profile(
+            ids, controller, max_tokens=max_tokens, stops=eos, stats=stats,
+            blocked=() if blocked_token is None else (blocked_token,),
+            prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
+        )
     elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
@@ -597,6 +697,14 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
             stats["vision_stats"] = model.vision_stats
             prompt_cache = prepared_vision = None
 
+        if active:
+            if tools_enabled:
+                from dataclasses import replace
+
+                profile = replace(profile, tag_lockdown=False)
+            visual.update(automaton_profile=profile, tokenizer=tokenizer)
+            if blocked_token is not None:
+                visual["blocked"] = (blocked_token,)
         chunks = stream_qwen4_cuda(
             model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
             top_p=top_p, top_k=top_k, seed=seed,
@@ -605,14 +713,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         )
         del visual
 
-        def _qwen4_flat():
-            try:
-                for chunk in chunks:
-                    yield from chunk
-            finally:
-                chunks.close()
-
-        tokens = _qwen4_flat()
+        tokens = _flatten(chunks)
     elif model.engine == "native":
         tokens = _native_tokens(model, ids, max_tokens, eos, blocked_token, drafter, draft_block_size,
                                 temperature, seed, stats)

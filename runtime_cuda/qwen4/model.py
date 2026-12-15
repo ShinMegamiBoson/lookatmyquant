@@ -43,6 +43,7 @@ from .codec import (
     PLETableReader,
     Qwen4Config,
     SplitRouters,
+    build_expert_slabs,
     compute_qwen4_ngram_ids_np,
     expert_lut_overrides,
     expert_slab_formats,
@@ -846,6 +847,12 @@ class PackedQwen4MoE:
         from ..inkling.rht import rht
         return rht(y.unsqueeze(1), signs, out=True, mask=mask.index_select(0, eids)).squeeze(1)
 
+    def _build_cold_expert(self, raw):
+        # torch.tensor copies even on CPU, where from_numpy would alias the read buffer.
+        return build_expert_slabs(
+            raw, self.H, self.I, lambda a: torch.tensor(a, device=self.device), self._disabled_out_rot,
+        )
+
     def _run_one_expert(self, e: int, x_e: torch.Tensor, xr_gu: torch.Tensor | None = None) -> torch.Tensor:
         gf = ID_TO_FMT[int(self.gu_fmt[e])]
         df = ID_TO_FMT[int(self.dn_fmt[e])]
@@ -855,68 +862,36 @@ class PackedQwen4MoE:
         if g_sl >= 0:
             gs = self.gu_slabs[gf]
             ds = self.dn_slabs[df]
-            if gf == "nvfp4r":
-                gu_out = _packed_matvec_or_matmul(
-                    x_e, "nvfp4r", gs["codes"][g_sl], None, None, 2 * self.I, self.H,
-                    block_scales=gs["block_scales"][g_sl], outer=gs["outer"][g_sl : g_sl + 1], s_blk=gs["s_blk"][g_sl],
-                )
-            else:
-                gu_out = _packed_matvec_or_matmul(
-                    x_e if xr_gu is None else xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl],
-                    self.gu_luts[gf], 2 * self.I, self.H, s_in=self.gu_s_in,
-                    s_out=gs["s_out"][g_sl] if "s_out" in gs else None, pre_rotated=xr_gu is not None,
-                ).to(x_e.dtype)
-            gate, up = gu_out.chunk(2, dim=-1)
-            mid = F.silu(gate) * up
-            if df == "nvfp4r":
-                return _packed_matvec_or_matmul(
-                    mid, "nvfp4r", ds["codes"][d_sl], None, None, self.H, self.I,
-                    block_scales=ds["block_scales"][d_sl], outer=ds["outer"][d_sl : d_sl + 1], s_blk=ds["s_blk"][d_sl],
-                )
-            return _packed_matvec_or_matmul(
-                mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.dn_luts[df], self.H, self.I,
-                s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
-            )
+        else:
+            assert self.cold_store is not None
+            slabs = self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
+            gs, ds = slabs["gu"], slabs["dn"]
+            g_sl = d_sl = 0
 
-        assert self.cold_store is not None
-        raw = self.cold_store.get_expert_raw(self.layer_idx, e)
-        gu_d, dn_d = raw["gu"], raw["dn"]
         if gf == "nvfp4r":
             gu_out = _packed_matvec_or_matmul(
-                x_e, "nvfp4r",
-                torch.from_numpy(gu_d["codes"]).to(self.device), None, None, 2 * self.I, self.H,
-                block_scales=torch.from_numpy(gu_d["block_scales"]).to(self.device),
-                outer=torch.from_numpy(gu_d["outer"]).to(self.device),
-                s_blk=torch.from_numpy(gu_d["s_blk"]).to(self.device),
+                x_e, "nvfp4r", gs["codes"][g_sl], None, None, 2 * self.I, self.H,
+                block_scales=gs["block_scales"][g_sl], outer=gs["outer"][g_sl : g_sl + 1], s_blk=gs["s_blk"][g_sl],
             )
         else:
-            c_t = torch.from_numpy(gu_d["codes"]).to(self.device)
-            s_t = torch.from_numpy(gu_d["scales"]).to(self.device)
-            so_t = self._output_signs("gu", gf, gu_d.get("s_out_bits"), 2 * self.I)
             gu_out = _packed_matvec_or_matmul(
-                x_e if xr_gu is None else xr_gu, gf, c_t, s_t, self.gu_luts[gf], 2 * self.I, self.H,
-                s_in=self.gu_s_in, s_out=so_t, pre_rotated=xr_gu is not None,
+                x_e if xr_gu is None else xr_gu, gf, gs["codes"][g_sl], gs["scales"][g_sl],
+                self.gu_luts[gf], 2 * self.I, self.H, s_in=self.gu_s_in,
+                s_out=gs["s_out"][g_sl] if "s_out" in gs else None, pre_rotated=xr_gu is not None,
             ).to(x_e.dtype)
         gate, up = gu_out.chunk(2, dim=-1)
         mid = F.silu(gate) * up
         if df == "nvfp4r":
             return _packed_matvec_or_matmul(
-                mid, "nvfp4r",
-                torch.from_numpy(dn_d["codes"]).to(self.device), None, None, self.H, self.I,
-                block_scales=torch.from_numpy(dn_d["block_scales"]).to(self.device),
-                outer=torch.from_numpy(dn_d["outer"]).to(self.device),
-                s_blk=torch.from_numpy(dn_d["s_blk"]).to(self.device),
+                mid, "nvfp4r", ds["codes"][d_sl], None, None, self.H, self.I,
+                block_scales=ds["block_scales"][d_sl], outer=ds["outer"][d_sl : d_sl + 1], s_blk=ds["s_blk"][d_sl],
             )
         return _packed_matvec_or_matmul(
-            mid, df,
-            torch.from_numpy(dn_d["codes"]).to(self.device),
-            torch.from_numpy(dn_d["scales"]).to(self.device),
-            self.dn_luts[df], self.H, self.I,
-            s_in=torch.from_numpy(unpack_signs_np(dn_d["s_in_bits"], self.I)).to(device=self.device, dtype=torch.float32),
-            s_out=self._output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
+            mid, df, ds["codes"][d_sl], ds["scales"][d_sl], self.dn_luts[df], self.H, self.I,
+            s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
         )
 
-    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def __call__(self, hidden_states: torch.Tensor, *, routes=None) -> torch.Tensor:
         B, T, H = hidden_states.shape
         x = hidden_states.reshape(-1, H)
 
@@ -930,6 +905,8 @@ class PackedQwen4MoE:
         probs = F.softmax(logits, dim=-1)
         K = self.cfg.num_experts_per_tok
         topk_w, topk_idx = torch.topk(probs, K, dim=-1)
+        if routes is not None:
+            routes[self.layer_idx] = topk_idx[-1]
         if self.cfg.norm_topk_prob:
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
         topk_w = topk_w.to(x.dtype)
@@ -940,10 +917,12 @@ class PackedQwen4MoE:
             out = self._routed(x, topk_idx, topk_w)
         return (out + sh).reshape(B, T, H)
 
-    @staticmethod
-    def _active_routes(indices: torch.Tensor):
+    def _active_routes(self, indices: torch.Tensor):
         idx_cpu = indices.detach().cpu().numpy()
-        for e in np.unique(idx_cpu).tolist():
+        active = np.unique(idx_cpu).tolist()
+        if self.cold_store is not None:
+            self.cold_store.begin_layer_access(self.layer_idx, active)
+        for e in active:
             tok_pos, k_pos = np.where(idx_cpu == e)
             yield e, torch.from_numpy(tok_pos).to(indices.device), torch.from_numpy(k_pos).to(indices.device)
 
@@ -1956,7 +1935,8 @@ class Qwen4DecoderLayer:
         hidden_states = combine(hyper_in, a_out, inj)
 
         h_in, hyper_in, inj = self.mlp_hc(hidden_states)
-        m_out = self.mlp(h_in)
+        routes = getattr(cache, "automaton_routes", None)
+        m_out = self.mlp(h_in) if routes is None else self.mlp(h_in, routes=routes)
         return combine(hyper_in, m_out, inj)
 
     @staticmethod
@@ -1972,7 +1952,7 @@ class Qwen4CUDAModel:
         packed_dir: str | Path,
         device: str | torch.device = "cuda",
         router_mode: str | None = None,
-        cold_cache_mb: int = 256,
+        cold_cache_mb: int | None = None,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
@@ -2015,7 +1995,9 @@ class Qwen4CUDAModel:
                 opened.callback(self.ple_reader.close)
 
             layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
-            self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+            self.cold_store = ColdExpertBlobStore.from_manifest(
+                self.packed_dir, layer_metas, self.manifest, cold_cache_mb,
+            ) if self.is_split else None
             if self.cold_store is not None:
                 opened.callback(self.cold_store.close)
 
@@ -2281,6 +2263,7 @@ class Qwen4CUDAModel:
             and (not self.is_split)
             and self._graph_safe_experts
             and cache is not None
+            and getattr(cache, "automaton_routes", None) is None
             and (cache.kv_mode != "host_q8" or cache.uses_uva_host)
             and logits_mode != "none"
             and B == 1
@@ -2753,6 +2736,7 @@ def load_qwen4_cuda(
     ple_ram_mb: float = 0.0,
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
+    cold_cache_mb: int | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -2764,6 +2748,7 @@ def load_qwen4_cuda(
         ple_ram_mb=ple_ram_mb,
         kv_mode=kv_mode,
         ple_table=ple_table,
+        cold_cache_mb=cold_cache_mb,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok
@@ -2800,9 +2785,21 @@ def stream_qwen4_cuda(
     image_token_id: int = IMAGE_TOKEN_ID,
     position_ids_3d: torch.Tensor | np.ndarray | None = None,
     rope_delta: int = 0,
+    automaton_profile=None,
+    tokenizer=None,
+    blocked: tuple[int, ...] = (),
 ) -> Iterator[list[int]]:
-    """Stream generated token IDs (plain CUDA-graphed or lossless speculative)."""
+    """Stream generated token IDs from the target, a verified draft, or an active decoder policy."""
     eos = eos_ids or {model.config.eos_token_id}
+    controller = None
+    if automaton_profile not in (None, "off", "stock"):
+        from ..automaton_cuda import _CUDAAutomatonController
+
+        controller = _CUDAAutomatonController(
+            automaton_profile, tokenizer, prompt_ids, max_tokens, model_family="qwen4",
+            temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
+        )
+        drafter = None
     t0 = time.perf_counter()
     max_needed = len(prompt_ids) + max_tokens + 64
     init_cap = min(max_needed, max(2048, len(prompt_ids) + 1024))
@@ -2856,6 +2853,20 @@ def stream_qwen4_cuda(
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         stats_out.update(prompt_cached_tokens=reused, prompt_s=prompt_s)
+
+    if controller is not None:
+        def feed(token):
+            ids = torch.tensor([[token]], dtype=torch.long)
+            return model.forward(ids, cache=cache, use_cuda_graph=use_cuda_graph)[0, -1]
+
+        t_dec = time.perf_counter()
+        try:
+            yield from controller.stream(cache, logits[0, -1].clone(), feed, stop_ids=eos, blocked=blocked)
+        finally:
+            if stats_out is not None:
+                stats_out.update(rounds_s=time.perf_counter() - t_dec, decode_tokens=max(0, controller.published - 1),
+                                 tokens_per_check=1.0, automaton=controller.telemetry())
+        return
 
     next_id = _sample_next(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, generator=generator)
     if d_kv is not None:

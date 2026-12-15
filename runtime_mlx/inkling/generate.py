@@ -668,13 +668,41 @@ def stream_serial(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    automaton_profile: str | None = None,
+    tokenizer=None,
+    seed: int | None = None,
+    thinking: bool | None = None,
+    tools_enabled: bool = False,
 ) -> Iterator[list[int]]:
     """Stream single-token serial generation from a packed Inkling-2-Mini model."""
     if temp < 0.0:
         raise ValueError(f"temp must be >= 0, got {temp}")
-    th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     m = _unwrap_model(model)
-    eos = set(int(x) for x in eos_ids)
+    eos = {int(x) for x in eos_ids}
+    if automaton_profile not in (None, "off", "stock"):
+        from ..automaton_mlx import stream_automaton
+
+        def prefill():
+            ordered, cache, _, _, reused = _prefill_prompt(
+                m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+            )
+            scores = m.lm_head.scatter_to_vocab(softcap(ordered[0, -1].astype(mx.float32), m.lm_head.cap))
+            if stats_out is not None:
+                stats_out["prompt_cached_tokens"] = reused
+            return cache, scores
+
+        def forward(view, cache, tokens, in_think):
+            scores, _ = view.forward(tokens, cache=cache)
+            return scores[0, -1]
+
+        yield from stream_automaton(
+            m, tokenizer, prompt_ids, profile=automaton_profile, model_family="inkling2",
+            max_tokens=max_tokens, eos_ids=eos, temp=temp, top_p=top_p, top_k=top_k, seed=seed,
+            thinking=thinking, max_thinking_tokens=max_thinking_tokens, tools_enabled=tools_enabled,
+            stats_out=stats_out, prefill=prefill, forward=forward,
+        )
+        return
+    th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     greedy = temp <= 0.0
     old_wire = mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
     t0: float | None = None
@@ -1735,12 +1763,22 @@ def generate_serial(
     top_k: int = 0,
     prefill_chunk: int | None = PREFILL_CHUNK,
     max_thinking_tokens: int | None = None,
+    automaton_profile: str | None = None,
+    tokenizer=None,
+    seed: int | None = None,
+    thinking: bool | None = None,
+    tools_enabled: bool = False,
 ) -> tuple[list[int], dict[str, Any]]:
     stats: dict[str, Any] = {}
     out: list[int] = []
     for chunk in stream_serial(
         model,
         prompt_ids,
+        automaton_profile=automaton_profile,
+        tokenizer=tokenizer,
+        seed=seed,
+        thinking=thinking,
+        tools_enabled=tools_enabled,
         max_tokens=max_tokens,
         eos_ids=eos_ids,
         temp=temp,

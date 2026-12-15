@@ -21,7 +21,7 @@ from runtime_mlx.server import (
 )
 
 from . import eos_ids, load_drafter, open_model, stream_tokens
-from .cli import cuda_open_kwargs
+from .cli import automaton_options, cuda_open_kwargs
 
 
 class Engine:
@@ -39,7 +39,7 @@ class Engine:
                 self.model.warn_native_kv_pressure(args.context)
             self.is_qwen4 = engine == "qwen4"
             self.is_inkling = engine not in ("qwen4", "lamq_torch", "turbo4")
-            self.supports_sampling_filters = engine in ("qwen4", "lamq_torch", "inkling_stacked")
+            self.supports_sampling_filters = bool(automaton_options(args)) or engine in ("qwen4", "lamq_torch", "inkling_stacked")
             if not self.supports_sampling_filters and (args.top_p != 1 or getattr(args, "top_k", 0)):
                 raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
             self.supports_prefill_chunk = not self.is_inkling or engine == "inkling_stacked"
@@ -161,6 +161,8 @@ class Engine:
             raise RequestError(400, "anchor_query_tokens requires a recall mode")
         vision = None
         if images:
+            if automaton_options(self.args):
+                raise RequestError(400, "Image input is incompatible with --automaton-profile")
             vision = _prepare_vision(self.model.vision, ids, images, self.args.context, req)
             ids = vision.ids
         remaining = self.args.context - len(ids)
@@ -209,6 +211,10 @@ class Engine:
             "seed": job["seed"],
             "top_p": job.get("top_p", 1.0), "top_k": job.get("top_k", 0),
         }
+        if automaton_options(self.args):
+            stream_kw.update(**automaton_options(self.args, tokenizer=self.tokenizer), stats_out=stats,
+                             tools_enabled=bool(job["tool_names"]),
+                             thinking=None if self.is_inkling else job["starts_in_think"])
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
@@ -242,7 +248,8 @@ class Engine:
                 finish = parser.finish
         cached = int(stats.get("prompt_cached_tokens", 0) or 0)
         return {"prompt_tokens": len(ids), "completion_tokens": count, "total_tokens": len(ids) + count,
-                "prompt_tokens_details": {"cached_tokens": cached}}, finish
+                "prompt_tokens_details": {"cached_tokens": cached},
+                **({"automaton": stats["automaton"]} if "automaton" in stats else {})}, finish
 
     def warmup(self):
         for temperature in (0., 0.7):

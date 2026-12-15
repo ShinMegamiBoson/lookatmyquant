@@ -13,7 +13,7 @@
 | `deepseek-v41-69gb` | `80gb_h100` | 68.82 | 182.80 | 90.20% |
 | `deepseek-v41-27gb` | `32gb_5090` | 26.55 | 242.86 | 93.78% |
 
-The model cards report these NVIDIA measurements. Agreement counts how often the model and the original reference run chose the same next token across 10,518 reasoning tokens. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
+The model cards report these NVIDIA measurements. Agreement is the share of 10,518 reasoning tokens for which the model and the reference chose the same next token. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
 
 Install with `python -m pip install -e '.[cuda]'`. These commands use the 69 GB tier with the compressed DSpark drafter. Omit `--drafter` for ordinary decoding.
 
@@ -145,11 +145,11 @@ For packed Qwen3.5 and Gemma 4 models, `--global-kv bounded` keeps the global at
 
 To combine residual and attention matches, use `bounded_recall_qk` for one-bit keys or `bounded_recall_qk2` for two-bit keys. The keys and block centroids add 151 or 295 bytes per token on Gemma 4 E2B and 833 or 1,601 on Qwen3.5 4B, respectively. To favor distinct passages across 4,096-token blocks without storing attention keys, use `bounded_recall_diverse` for one extra byte per token.
 
-Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window takes more device memory during readout. The packed archive stays the same size.
+Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window uses more device memory during readout. The packed archive stays the same size.
 
 For a smaller archive, use `bounded_recall_pq` (4,096-token readout) or `bounded_recall_pq_8k` (8,192 tokens). Both use product quantization to store compact attention keys in host memory. The GPU uses page summaries to fetch only the most promising pages.
 
-Both modes achieve **131×–185× compression** per token compared with a full BF16 key and value cache. The figures exclude the fixed cost of the projection matrices and codebooks.
+The full 16-bit key and value cache took 131 times as many bytes per token as the compact archive on Gemma and 185 times as many on Qwen. The figures exclude the fixed cost of the projection matrices and codebooks.
 
 | Model | Archive bytes per token | Full BF16 bytes per token |
 | --- | ---: | ---: |

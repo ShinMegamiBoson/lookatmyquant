@@ -1088,7 +1088,10 @@ class Turbo4MLXEngine:
         top4_logp: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
-    ) -> tuple[int, mx.array | None, mx.array | None]:
+        return_logits: bool = False,
+    ) -> tuple[int, mx.array | None, mx.array | None] | mx.array:
+        if return_logits and sync_mtp:
+            raise ValueError("External sampling requires sync_mtp=False")
         self.reset_state()
         T = len(prompt_ids)
         use_3l = bool(sync_mtp and self.mtp is not None and self.mtp.get("has_3layer_fuse"))
@@ -1103,7 +1106,7 @@ class Turbo4MLXEngine:
             if cnt < 16:
                 chunk = chunk + [chunk[-1]] * (16 - cnt)
             x_c, out_c = self._target_prefill_chunk(
-                mx.array(chunk, dtype=mx.int32), cnt, need_arg=(s1 == T), return_h_lm=(temp > 0.0),
+                mx.array(chunk, dtype=mx.int32), cnt, need_arg=(s1 == T), return_h_lm=(return_logits or temp > 0.0),
             )
             if sync_mtp:
                 assert h_list is not None
@@ -1114,6 +1117,8 @@ class Turbo4MLXEngine:
                     h20_list.append(self._last_h20)
             last_out = out_c
         mx.eval(last_out, *self.S_list, *self.conv_list, *self.K_list, *self.V_list)
+        if return_logits:
+            return self._lm_logits_1d(last_out)
         if temp > 0.0:
             curr_tok = _sample_from_logits(self._lm_logits_1d(last_out), temp, top_p)
         else:
@@ -1145,6 +1150,40 @@ class Turbo4MLXEngine:
             else:
                 mx.eval(step1_tk, h0, self.mtp_K, self.mtp_V)
         return curr_tok, step1_tk, h0
+
+    @property
+    def gdn_rec(self):
+        return dict(enumerate(self.S_list))
+
+    def clone_state(self):
+        # Serial decoding replaces recurrent buffers and appends attention rows.
+        # Keep the old handles, never a new copy of the entire attention prefix.
+        return self.base_pos, self.S_list.copy(), self.conv_list.copy()
+
+    def restore_state(self, saved):
+        pos, states, conv = saved
+        if not 0 <= pos <= self.base_pos:
+            raise ValueError("Cannot restore a future Turbo4 state")
+        self.S_list, self.conv_list = states.copy(), conv.copy()
+        self.K_list = [k[:, :pos] for k in self.K_list]
+        self.V_list = [v[:, :pos] for v in self.V_list]
+        self.base_pos = pos
+
+    def stream_profile(self, tokenizer, ids, profile, **options):
+        from ..automaton_mlx import stream_automaton
+
+        def prefill():
+            self._ensure_seq(len(ids) + options["max_tokens"])
+            return self, self.prefill(ids, sync_mtp=False, return_logits=True)
+
+        def forward(engine, cache, tokens, in_think):
+            h, _ = engine._target_t1_step(mx.array(tokens, dtype=mx.int32), return_h_lm=True)
+            return engine._lm_logits_1d(h)
+
+        yield from stream_automaton(
+            self, tokenizer, ids, profile=profile, model_family="qwen35",
+            prefill=prefill, forward=forward, **options,
+        )
 
     def stream_tokens(
         self,

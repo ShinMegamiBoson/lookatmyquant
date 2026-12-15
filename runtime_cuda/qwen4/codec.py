@@ -9,11 +9,11 @@ import math
 import mmap
 import os
 import sys
-from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -21,6 +21,7 @@ from runtime_mlx.vision_common import MROPE_SECTION
 
 from ..downloads import download_unavailable, resolve_with_hub_cache
 from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, normalized_hadamard, rtr_bit_offsets, rtr_wpr
+from .unified_lru import UnifiedCrossLayerLRUPool, copy_split_assets
 
 
 QWEN4_FULL_TABLE_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16"
@@ -739,76 +740,292 @@ def compute_qwen4_ngram_ids_np(
     return full, new_ctx
 
 
+_MIB = 1024 * 1024
+_DEFAULT_CACHE = 256 * _MIB
+
+
+def build_expert_slabs(
+    raw: dict[str, Any], hidden: int, intermediate: int, convert: Callable, disabled_out_rot: dict[str, set[str]],
+) -> dict:
+    """Make single-row device slabs with the same shapes as resident weights."""
+    slabs = {}
+    for side in ("gu", "dn"):
+        fields = {}
+        for name, value in raw[side].items():
+            if name == "s_out_bits" and raw[side + "_fmt"] in disabled_out_rot[side]:
+                continue
+            if name.endswith("_bits"):
+                name = name.removesuffix("_bits")
+                width = 2 * intermediate if side == "gu" else (intermediate if name == "s_in" else hidden)
+                value = unpack_signs_np(value, width).astype(np.float32)
+            elif name == "s_blk":
+                value = value.astype(np.float32, copy=False)
+            fields[name] = convert(value[None])
+        slabs[side] = fields
+    return slabs
+
+
 class ColdExpertBlobStore:
-    """Thread-safe 4096B-aligned `pread` + bounded LRU cache for Stage 5 / Stage 6 cold flash experts."""
+    """One byte budget for all layers. Device and raw requests never alias."""
 
-    def __init__(self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024):
+    def __init__(
+        self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = _DEFAULT_CACHE,
+        *, cache_device: bool = True,
+    ):
         self.dir = Path(packed_dir)
-        self.max_cache_bytes = int(max_cache_bytes)
-        self._lock = Lock()
-        self.cur_bytes = 0
-        self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
+        override = os.getenv("LAMQ_SPLIT_CACHE_MB") or os.getenv("LAMQ_QWEN4_COLD_CACHE_MB")
+        limit = int(float(override) * _MIB) if override else int(max_cache_bytes)
+        self.cache_device = cache_device
         self._fds: dict[int, int] = {}
-        self._index: dict[int, dict[int, dict[str, Any]]] = {}
-        self.hits = 0
-        self.misses = 0
-        self.bytes_read = 0
-
+        self._index = {
+            li: {int(k): v for k, v in meta.get("experts", {}).get("cold_index", {}).items()}
+            for li, meta in enumerate(layer_metas)
+        }
+        # The public raw API can also be used for inspection while decoding.
+        self._raw_base = len(layer_metas)
+        self.pool = UnifiedCrossLayerLRUPool(limit, max(1, 2 * sum(map(len, self._index.values()))))
         try:
-            for li, m in enumerate(layer_metas):
-                exp = m.get("experts", {})
-                cfile = exp.get("cold_file")
-                if cfile:
-                    self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
-                    self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+            for li, meta in enumerate(layer_metas):
+                filename = meta.get("experts", {}).get("cold_file")
+                if filename:
+                    self._fds[li] = os.open(self.dir / filename, os.O_RDONLY)
+                    if cache_device and os.getenv("LAMQ_SPLIT_NOCACHE") != "0":
+                        self.pool.set_nocache(self._fds[li])
         except Exception:
             self.close()
             raise
 
+    @classmethod
+    def from_manifest(cls, directory, layer_metas, manifest, cold_cache_mb):
+        limit = manifest.get("default_cold_cache_bytes", _DEFAULT_CACHE)
+        # Older splits keep only compressed host arrays between layer visits.
+        return cls(directory, layer_metas, limit if cold_cache_mb is None else cold_cache_mb * _MIB,
+                   cache_device=bool(manifest.get("unified_lru")))
+
+    @property
+    def max_cache_bytes(self):
+        return self.pool.max_bytes
+
+    @max_cache_bytes.setter
+    def max_cache_bytes(self, limit):
+        self.pool.resize(int(limit))
+
+    @property
+    def hits(self):
+        return self.pool.hits
+
+    @property
+    def misses(self):
+        return self.pool.misses
+
+    @property
+    def bytes_read(self):
+        return self.pool.bytes_read
+
+    @property
+    def cur_bytes(self):
+        return self.pool.cur_bytes
+
     def close(self) -> None:
-        with self._lock:
-            for fd in self._fds.values():
-                os.close(fd)
-            self._fds.clear()
-            self._cache.clear()
-            self.cur_bytes = 0
+        self.clear_cache()
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+
+    def begin_layer_access(self, layer_idx: int | None = None, experts: list[int] | None = None) -> None:
+        if not self.cache_device:
+            return
+        self.pool.begin_token_layer()
+        # A miss early in router order must not evict a later resident sibling.
+        if layer_idx is not None and experts:
+            for eid in experts:
+                if eid in self._index[layer_idx]:
+                    self.pool.pin(layer_idx, eid)
+
+    def stats(self) -> dict[str, int | float]:
+        return self.pool.stats_dict()
+
+    def reset_stats(self) -> None:
+        self.pool.reset_stats()
+
+    def clear_cache(self) -> None:
+        self.pool.clear()
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
-        with self._lock:
-            return self._get(layer_idx, expert_id)
+        return self._get(layer_idx, expert_id, None)
 
-    def _get(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        key = (layer_idx, expert_id)
-        hit = self._cache.get(key)
-        if hit is not None:
-            self._cache.move_to_end(key)
-            self.hits += 1
-            return hit
+    def get_expert_device(self, layer_idx: int, expert_id: int, builder: Callable) -> Any:
+        """builder must transfer the borrowed NumPy views into owning tensors."""
+        if not self.cache_device:
+            return builder(self.get_expert_raw(layer_idx, expert_id))
+        return self._get(layer_idx, expert_id, builder)
 
-        self.misses += 1
-        entry = self._index[layer_idx][expert_id]
-        raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
-        self.bytes_read += len(raw)
+    def _get(self, layer: int, expert: int, builder: Callable | None):
+        entry = self._index[layer][expert]
 
-        parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
-        pos = 0
-        dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
-                     "float16": np.float16, "float32": np.float32}
-        for part in entry["parts"]:
-            nb = part["nbytes"]
-            dt = dtype_map[part["dtype"]]
-            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos).reshape(part["shape"]).copy()
-            parsed[part["side"]][part["name"]] = arr
-            pos += nb
+        def load(mv):
+            parsed = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
+            pos = 0
+            for part in entry["parts"]:
+                size = part["nbytes"]
+                dtype = np.dtype(part["dtype"])
+                arr = np.frombuffer(mv, dtype=dtype, count=size // dtype.itemsize, offset=pos).reshape(part["shape"])
+                parsed[part["side"]][part["name"]] = arr.copy() if builder is None else arr
+                pos += size
+            return parsed if builder is None else builder(parsed)
 
-        if pos > self.max_cache_bytes:
-            return parsed
-        self._cache[key] = parsed
-        self.cur_bytes += pos
-        while self.cur_bytes > self.max_cache_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            ev_b = sum(a.nbytes for side in ("gu", "dn") for a in evicted[side].values())
-            self.cur_bytes = max(0, self.cur_bytes - ev_b)
-        return parsed
+        def charge(payload):
+            # Expanded rotation signs can be much larger than their packed bits.
+            if isinstance(payload, dict) and all(isinstance(payload.get(s), dict) for s in ("gu", "dn")):
+                return sum(v.nbytes for s in ("gu", "dn") for v in payload[s].values())
+            return getattr(payload, "nbytes", entry["nbytes"])
 
+        return self.pool.get_or_load(
+            layer + self._raw_base if builder is None else layer, expert, load,
+            fd=self._fds[layer], offset=entry["offset"], nbytes=entry["nbytes"], payload_size=charge,
+        )
+
+
+def _qwen4_split_shard(src: Path, dst: Path, experts: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Keep dense weights in their original dtype, including bfloat16 on either backend."""
+    from safetensors import safe_open
+    from safetensors.numpy import save_file
+
+    with safe_open(src, framework="numpy") as f:
+        metadata = f.metadata()
+        keys = f.keys()
+        shared = {"exp.gu.s_in"}
+        for side in ("gu", "dn"):
+            formats = experts[f"{side}_formats"]
+            if isinstance(formats, dict):
+                shared.update(info["lut_key"] for info in formats.values() if isinstance(info, dict) and "lut_key" in info)
+        arrays = {k: f.get_tensor(k) for k in keys
+                  if k.startswith("exp.") and k not in shared and not k.endswith(".lut")}
+        fixed = [k for k in keys if k not in arrays or k.endswith(".fmt")]
+        slots = {f"exp.{side}.hot_slot": np.full(len(arrays[f"exp.{side}.fmt"]), -1, np.int32)
+                 for side in ("gu", "dn")}
+        if all(f.get_slice(k).get_dtype() != "BF16" for k in fixed):
+            save_file({**{k: f.get_tensor(k) for k in fixed}, **slots}, dst, metadata=metadata)
+            return arrays
+
+    # NumPy itself does not have a bfloat16 dtype.
+    try:
+        import torch
+    except ImportError:
+        import mlx.core as mx
+
+        # safetensors' MLX adapter passes through NumPy. The MLX reader
+        # preserves the original bfloat16 bit patterns directly.
+        source = mx.load(str(src))
+        tensors = {k: source[k] for k in fixed}
+        tensors.update({k: mx.array(v) for k, v in slots.items()})
+        mx.save_safetensors(str(dst), tensors, metadata=metadata or {})
+    else:
+        from safetensors.torch import save_file as save_pt
+
+        with safe_open(src, framework="pt") as f:
+            tensors = {k: f.get_tensor(k) for k in fixed}
+            tensors.update({k: torch.from_numpy(v) for k, v in slots.items()})
+            save_pt(tensors, dst, metadata=metadata)
+    return arrays
+
+
+def repack_qwen4_to_unified_lru_split(src_dir: Path, dst_dir: Path, *,
+                                      cold_cache_mb: int | None = None, page_bytes: int = 4096) -> Path:
+    """Stream a packed or split checkpoint to an all-cold split, one layer at a time."""
+    src, dst = Path(src_dir), Path(dst_dir)
+    manifest = json.loads((src / "manifest.json").read_text())
+    if manifest["format"] not in ("qwen4-packed-1", "qwen4-packed-1-split"):
+        raise ValueError("expected a packed or split Qwen4 checkpoint")
+    if page_bytes <= 0 or (cold_cache_mb is not None and cold_cache_mb < 0):
+        raise ValueError("invalid page or cache size")
+    is_split = manifest["format"].endswith("-split")
+    if "num_layers" not in manifest:  # Original Stage 5/6 splits only recorded this in config.json.
+        cfg = json.loads((src / "config.json").read_text())
+        manifest["num_layers"] = cfg.get("text_config", cfg)["num_hidden_layers"]
+    stems = [f"layer_{i:02d}" for i in range(manifest["num_layers"])]
+    metas = [json.loads((src / f"{stem}_meta.json").read_text()) for stem in stems]
+    replaced = {"manifest.json", *(m["experts"].get("cold_file", "") for m in metas)}
+    replaced.update(stem + suffix for stem in stems for suffix in ("_meta.json", "_packed.safetensors", "_cold.bin"))
+    copy_split_assets(src, dst, replaced)
+    moved = payload = disk = count = 0
+    for stem, meta in zip(stems, metas, strict=True):
+        experts = meta["experts"]
+        shard = stem + "_packed.safetensors"
+        cold = stem + "_cold.bin"
+        old = experts.get("cold_index", {})
+        index = {}
+        arrays = _qwen4_split_shard(src / shard, dst / shard, experts)
+        slot_key = "hot_slot" if is_split else "slot"
+        n = len(arrays["exp.gu.fmt"])
+        count += n
+        reader = (src / experts["cold_file"]).open("rb") if old else nullcontext()
+        with reader as previous, (dst / cold).open("wb") as out:
+            for eid in range(n):
+                offset = out.tell()
+                if str(eid) in old:
+                    entry = dict(old[str(eid)])
+                    out.write(_pread_exact(previous.fileno(), entry["nbytes"], entry["offset"]))
+                else:
+                    entry = {"parts": []}
+                    for side in ("gu", "dn"):
+                        fmt = ID_TO_FMT[int(arrays[f"exp.{side}.fmt"][eid])]
+                        entry[side + "_fmt"] = fmt
+                        slot = int(arrays[f"exp.{side}.{slot_key}"][eid])
+                        if slot < 0:
+                            raise ValueError(f"{stem}: missing expert {eid}")
+                        if fmt == "nvfp4r":
+                            fields = ("codes", "block_scales", "outer", "s_blk")
+                        else:
+                            fields = ("codes", "scales") if side == "gu" else ("codes", "scales", "s_in_bits")
+                            if f"exp.{side}.{fmt}.s_out_bits" in arrays:
+                                fields += ("s_out_bits",)
+                        for name in fields:
+                            value = arrays[f"exp.{side}.{fmt}.{name}"][slot]
+                            out.write(memoryview(value))
+                            entry["parts"].append({
+                                "side": side, "name": name, "dtype": value.dtype.name,
+                                "shape": list(value.shape), "nbytes": value.nbytes,
+                            })
+                    moved += out.tell() - offset
+                size = out.tell() - offset
+                index[str(eid)] = dict(entry, offset=offset, nbytes=size)
+                payload += size
+                out.write(bytes(-size % page_bytes))
+            disk += out.tell()
+        meta.update(is_split=True, hot_k=0)
+        experts.update(hot_k=0, hot_count=0, cold_count=n, cold_file=cold, cold_index=index)
+        # Format metadata also describes output rotations and per-layer lookup tables.
+        for side in ("gu", "dn"):
+            formats = experts[f"{side}_formats"]
+            if isinstance(formats, dict):
+                for info in formats.values():
+                    if isinstance(info, dict) and "count" in info:
+                        info["count"] = 0
+        del arrays
+        (dst / (stem + "_meta.json")).write_text(json.dumps(meta, indent=2))
+    # v4's lru_mb is decimal MB, while the runtime's cold_cache_mb argument uses MiB.
+    reserve = int(manifest["lru_mb"] * 1_000_000) if "lru_mb" in manifest else _DEFAULT_CACHE
+    budget = int(manifest.get("default_cold_cache_bytes", reserve)) + (moved if is_split else 0)
+    if cold_cache_mb is not None:
+        budget = cold_cache_mb * _MIB
+    layers = sum((dst / (stem + "_packed.safetensors")).stat().st_size for stem in stems)
+    resident = layers + sum((dst / name).stat().st_size for name in (
+        "head_packed.safetensors", "steering.safetensors", "luts.safetensors") if (dst / name).exists())
+    manifest.update(format="qwen4-packed-1-split", unified_lru=True, hot_k=0,
+                    default_cold_cache_bytes=budget, hot_experts=0, hot_expert_payload_bytes=0,
+                    hot_expert_bytes=0, cold_experts=count, cold_expert_bytes=disk,
+                    cold_expert_payload_bytes=payload, cold_padding_bytes=disk - payload,
+                    alignment_bytes=page_bytes, hot_layers_gb=layers / 1e9, cold_experts_gb=disk / 1e9,
+                    ram_weights_gb=resident / 1e9, gpu_weight_bytes=resident)
+    if "flash_tables_gb" in manifest:
+        manifest["total_weights_gb"] = (resident + disk) / 1e9 + manifest["flash_tables_gb"]
+    if "lru_mb" in manifest:
+        manifest["lru_mb"] = budget / 1e6
+    # Placement-specific measurements from the source no longer describe this layout.
+    for field in ("budgeted_ram_weight_bytes", "hot_ram_weight_bytes", "split_overhead_bytes",
+                  "peak_ram_est_bytes", "peak_ram_est_gb", "unused_ram_bytes", "total_disk_bytes",
+                  "total_disk_gb", "repo_disk_bytes", "total_disk_with_table_gb"):
+        manifest.pop(field, None)
+    (dst / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return dst

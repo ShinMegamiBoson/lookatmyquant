@@ -83,6 +83,14 @@ def stream_serial(
     blocked: Sequence[int] = (),
     prompt_cache: Any = None,
     stats_out: dict[str, Any] | None = None,
+    automaton_profile: str | None = None,
+    tokenizer=None,
+    temp: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    seed: int | None = None,
+    thinking: bool | None = None,
+    tools_enabled: bool = False,
 ) -> Iterator[list[int]]:
     """Greedy single-token generation; yields lists of new token ids. Pass `cache` and `graph` to reuse a capture.
     Tokens in `blocked` are never generated."""
@@ -96,10 +104,21 @@ def stream_serial(
         cache.reset()
     if need > cache.capacity:
         raise ValueError(f"prompt + max_tokens needs {need} positions, cache holds {cache.capacity}")
-    if graph is None or graph.cache is not cache or graph.blocked != blocked:
+    controller = None
+    if automaton_profile not in (None, "off", "stock"):
+        from ..automaton_cuda import _CUDAAutomatonController
+
+        if graph is not None:
+            raise ValueError("A greedy graph cannot be used with an automaton profile")
+        controller = _CUDAAutomatonController(
+            automaton_profile, tokenizer, ids, max_tokens, model_family="inkling2",
+            temperature=temp, top_p=top_p, top_k=top_k, seed=seed, thinking=thinking, tools_enabled=tools_enabled,
+        )
+    elif graph is None or graph.cache is not cache or graph.blocked != blocked:
         graph = GreedyDecodeGraph(model, cache, max_tokens + sync_every, blocked)
 
-    torch.cuda.synchronize(model.device)
+    if model.device.type == "cuda":
+        torch.cuda.synchronize(model.device)
     t0 = time.perf_counter()
     reused = 0
     if prompt_cache is not None and len(ids) > 1:
@@ -119,6 +138,20 @@ def stream_serial(
     else:
         p_chunk = 2048 if cache.uses_two_tier_kv else 1024
         logits = model.prefill(ids, cache, chunk=p_chunk)
+    if controller is not None:
+        def feed(token):
+            with torch.no_grad():
+                before = cache.seq_len
+                hidden = model.decode_step(torch.tensor([token], device=model.device), cache)
+                cache.seq_len = before + 1
+                return model.logits(hidden)[-1]
+
+        try:
+            yield from controller.stream(cache, logits[-1], feed, stop_ids=eos, blocked=blocked)
+        finally:
+            if stats_out is not None:
+                stats_out.update(mode="serial-automaton", prompt_cached_tokens=reused, automaton=controller.telemetry())
+        return
     if blocked:
         logits[-1, sorted(blocked)] = float("-inf")
     first = int(logits[-1].argmax())

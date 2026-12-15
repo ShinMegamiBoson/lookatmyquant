@@ -684,7 +684,11 @@ def test_native_turbo4_fused_paths_and_graph_invalidation():
             graphs["new"] = object()
 
     engine._capture_default_graphs = capture
-    engine._prefill_sequential = lambda *a: 0
+    def sequential(*args, return_logits=False):
+        assert not return_logits
+        return 0
+
+    engine._prefill_sequential = sequential
     engine.prefill([0], sync_mtp=False)
     before = engine.dense_graph
     with pytest.raises(ValueError):

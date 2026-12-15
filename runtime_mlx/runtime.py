@@ -382,6 +382,20 @@ def _sync_drafter_adapters(block):
             rec["w_ab"] = gates.reshape(-1)
 
 
+def _automaton_model_family(model, fmt: str | None, model_path: Path | None) -> str:
+    if fmt == "qwen4-packed-1":
+        return "qwen4"
+    if fmt == "inkling2-packed":
+        return "inkling2"
+    model_type = getattr(model, "model_type", None) or getattr(getattr(model, "args", None), "model_type", "")
+    if not model_type and model_path and (model_path / "config.json").exists():
+        cfg = json.loads((model_path / "config.json").read_text())
+        model_type = cfg.get("text_config", cfg).get("model_type") or cfg.get("model_type", "")
+    from .automaton_common import qwen_family
+
+    return qwen_family(model_type or ("qwen35" if fmt == "opgraph-packed-1" else ""))
+
+
 def _eos_ids(tokenizer, directory: Path | None = None) -> set[int]:
     out: set[int] = set()
     ids = getattr(tokenizer, "eos_token_ids", None)
@@ -509,7 +523,8 @@ def encode_prompt(
 class _IncrementalDecoder:
     """Decode emitted token IDs incrementally using mlx_lm's detokenizer when available."""
 
-    def __init__(self, tokenizer):
+    def __init__(self, tokenizer, *, stable_text=False):
+        self._stable_text = stable_text
         self._tokenizer = tokenizer
         self._detok = getattr(tokenizer, "detokenizer", None)
         self._tokens: list[int] = []
@@ -529,15 +544,25 @@ class _IncrementalDecoder:
                     parts.append(seg)
             return "".join(parts)
         self._tokens.extend(int(t) for t in token_ids)
-        full = self._tokenizer.decode(self._tokens, skip_special_tokens=True)
+        full = self._decode_text()
+        if self._stable_text:
+            # A byte-level token can end halfway through a UTF-8 character.
+            full = full.rstrip("\ufffd")
         delta = full[len(self._printed) :]
         self._printed = full
         return delta
+
+    def _decode_text(self):
+        if self._stable_text and hasattr(self._tokenizer, "clean_up_tokenization_spaces"):
+            return self._tokenizer.decode(self._tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        return self._tokenizer.decode(self._tokens, skip_special_tokens=True)
 
     def finalize(self) -> str:
         if self._detok is not None:
             self._detok.finalize()
             return self._detok.last_segment or ""
+        if self._stable_text and self._tokens:
+            return self._decode_text()[len(self._printed):]
         return ""
 
 
@@ -799,6 +824,15 @@ class Runtime:
             self._bounded_session = BoundedRecallSessionMLX(self.model, self.tokenizer, self._bounded_cfg)
         return self._bounded_session.stream_answer(ids, **kwargs)
 
+    def _automaton_family(self):
+        if self._bounded_cfg is not None:
+            raise ValueError("--automaton-profile is incompatible with bounded and bounded_recall")
+        if self.format == "turbo4-packed-1":
+            return "qwen35"
+        if self.format == "inkling-stacked-mac-v1":
+            raise ValueError(f"--automaton-profile is unavailable for {self.format}")
+        return _automaton_model_family(self.model, self.format, self.model_path)
+
     def stream_tokens(
         self,
         prompt_ids: Sequence[int],
@@ -815,6 +849,8 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        automaton_profile: str | None = None,
+        thinking: bool | None = None,
         images: Sequence[Any] | None = None,
         explicit_query_start: int | None = None,
         explicit_query_end: int | None = None,
@@ -823,7 +859,15 @@ class Runtime:
         """Stream generated chunks for pre-encoded prompt token IDs."""
         if explicit_query_end is not None and not getattr(self._bounded_cfg, "enable_recall", False):
             raise ValueError("An opening question requires a recall mode")
-        if self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
+        active = automaton_profile not in (None, "off", "stock")
+        if active:
+            if images:
+                raise ValueError("--automaton-profile is incompatible with image input")
+            if draft_steps is not None or mode != "linear" or block_size != 8 or not adaptive:
+                raise ValueError("--automaton-profile is incompatible with speculative decoding options")
+            if max_thinking_tokens is not None and max_thinking_tokens < 0:
+                raise ValueError("max_thinking_tokens must be nonnegative")
+        elif self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
             raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
@@ -839,7 +883,7 @@ class Runtime:
         if images and self.vision is None:
             raise ValueError("Image input requires a Qwen4 packed text model")
 
-        first_token_in_prefill = self._bounded_cfg is not None or self.format in (
+        first_token_in_prefill = active or self._bounded_cfg is not None or self.format in (
             "qwen4-packed-1", "turbo4-packed-1", "inkling-stacked-mac-v1"
         )
         eos = _eos_ids(self.tokenizer, self.model_path if first_token_in_prefill else None)
@@ -871,7 +915,7 @@ class Runtime:
             del prepared
             vision_s = time.perf_counter() - before_vision
 
-        decoder = _IncrementalDecoder(self.tokenizer)
+        decoder = _IncrementalDecoder(self.tokenizer, stable_text=active)
         # The MLX streaming detokenizer emits Inkling message markers literally.
         # Keep them in the raw token stream, as the server parses these frames.
         special_ids = (set(getattr(self.tokenizer, "all_special_ids", ()))
@@ -885,6 +929,7 @@ class Runtime:
             use_drafter=use_drafter, draft_steps=draft_steps, mode=mode, block_size=block_size,
             adaptive=adaptive, max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
             stats_out=stats, visual=visual, explicit_query_start=explicit_query_start,
+            automaton_profile=automaton_profile, thinking=thinking,
             explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip,
         )
         del visual
@@ -895,7 +940,7 @@ class Runtime:
                 kept: list[int] = []
                 for tid in raw_chunk:
                     tid = int(tid)
-                    if tid in eos:
+                    if tid in eos or (active and tid == stats.get("stop_token_id")):
                         stopped = True
                         break
                     kept.append(tid)
@@ -920,7 +965,7 @@ class Runtime:
         prompt_s += vision_s
         yield Chunk(
             text=tail,
-            finish_reason="stop" if stopped else "length",
+            finish_reason="stop" if stopped else stats.get("finish_reason", "length"),
             prompt_tokens=len(ids),
             generation_tokens=emitted_total,
             prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
@@ -943,10 +988,37 @@ class Runtime:
         self, ids, *, max_tokens, temp, top_p, eos_ids, stats_out, prefill_chunk=None,
         top_k=0, seed=None, use_drafter=True, draft_steps=None, mode="linear", block_size=8,
         adaptive=True, max_thinking_tokens=None, visual=None, explicit_query_start=None,
-        explicit_query_end=None, query_prefix_skip=0,
+        explicit_query_end=None, query_prefix_skip=0, automaton_profile=None, thinking=None, tools_enabled=False,
+        prompt_cache=None,
     ) -> Iterator[list[int]]:
         """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
         common = {"max_tokens": max_tokens, "temp": temp, "top_p": top_p, "eos_ids": eos_ids, "stats_out": stats_out}
+        if automaton_profile not in (None, "off", "stock"):
+            from .automaton_common import active_profile
+
+            if visual or explicit_query_start is not None or explicit_query_end is not None or query_prefix_skip:
+                raise ValueError("--automaton-profile is incompatible with images or recall options")
+            if draft_steps is not None:
+                raise ValueError("--automaton-profile is incompatible with --draft-steps")
+            family = self._automaton_family()
+            profile = active_profile(automaton_profile, family)
+            common.update(top_k=top_k, seed=seed, prefill_chunk=prefill_chunk, thinking=thinking,
+                          max_thinking_tokens=max_thinking_tokens, tools_enabled=tools_enabled)
+            if self.format == "turbo4-packed-1":
+                return self.model.stream_profile(self.tokenizer, ids, profile, **common)
+            if self.format == "qwen4-packed-1":
+                from .qwen4 import stream_qwen4
+
+                return stream_qwen4(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer,
+                                    prompt_cache=prompt_cache, **common)
+            if self.format == "inkling2-packed":
+                from .inkling import stream_serial
+
+                return stream_serial(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer,
+                                     prompt_cache=prompt_cache, **common)
+            from .automaton_mlx import stream_automaton
+
+            return stream_automaton(self.model, self.tokenizer, ids, profile=profile, model_family=family, **common)
         if self._bounded_cfg is not None:
             return self._bounded_stream_tokens(
                 ids, prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
@@ -1007,6 +1079,7 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        automaton_profile: str | None = None,
         images: Sequence[Any] | None = None,
         explicit_query_start: int | None = None,
         explicit_query_end: int | None = None,
@@ -1037,6 +1110,7 @@ class Runtime:
             adaptive=adaptive,
             prefill_chunk=prefill_chunk,
             max_thinking_tokens=max_thinking_tokens,
+            automaton_profile=automaton_profile, thinking=thinking,
             images=images,
         )
 
@@ -1057,6 +1131,7 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        automaton_profile: str | None = None,
         explicit_query_end: int | None = None,
     ) -> Iterator[Chunk]:
         """Encode a chat message list and stream output chunks."""
@@ -1080,6 +1155,7 @@ class Runtime:
             adaptive=adaptive,
             prefill_chunk=prefill_chunk,
             max_thinking_tokens=max_thinking_tokens,
+            automaton_profile=automaton_profile, thinking=thinking,
         )
 
     def _collect(self, chunks: Iterator[Chunk]) -> GenerationResult:
@@ -1123,6 +1199,7 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        automaton_profile: str | None = None,
         images: Sequence[Any] | None = None,
         explicit_query_start: int | None = None,
         explicit_query_end: int | None = None,
@@ -1145,6 +1222,7 @@ class Runtime:
                 adaptive=adaptive,
                 prefill_chunk=prefill_chunk,
                 max_thinking_tokens=max_thinking_tokens,
+                automaton_profile=automaton_profile,
                 images=images,
                 explicit_query_start=explicit_query_start,
                 explicit_query_end=explicit_query_end,
@@ -1168,6 +1246,7 @@ class Runtime:
         adaptive: bool = True,
         prefill_chunk: int | None = -1,
         max_thinking_tokens: int | None = None,
+        automaton_profile: str | None = None,
         explicit_query_end: int | None = None,
     ) -> GenerationResult:
         """Generate a complete response for a list of chat messages."""
@@ -1187,5 +1266,6 @@ class Runtime:
                 adaptive=adaptive,
                 prefill_chunk=prefill_chunk,
                 max_thinking_tokens=max_thinking_tokens,
+                automaton_profile=automaton_profile,
             )
         )

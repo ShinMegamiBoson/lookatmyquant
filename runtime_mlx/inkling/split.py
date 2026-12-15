@@ -13,10 +13,12 @@ Files read from a split model directory (keyed by `split.json`):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..automaton_common import mlx_router_assignments
 from .fast_kernels import short_conv4_res_fused
 from .format_metadata import CUSTOM_RTR_FORMATS, FMT_PARAMS, ID_TO_FMT, NVFP4_FID, embedded_lut_format, rtr_wpr
 from .kernels import (
@@ -120,11 +123,15 @@ class ColdEntry:
     gu: SideArrays
     dn: SideArrays
     nbytes: int
-    tick: int = 0
+
+    @property
+    def resident_bytes(self) -> int:
+        # The NVFP4 outer scales come from JSON, outside the file record.
+        return self.nbytes + sum(s.outer.nbytes for s in (self.gu, self.dn) if s.outer is not None)
 
 
 class SplitStore:
-    """Per-layer cold-expert reader with bounded byte LRU cache and flash telemetry."""
+    """Cross-layer expert cache and flash telemetry for both split versions."""
 
     def __init__(self, directory: Path):
         self.directory = Path(directory)
@@ -138,10 +145,16 @@ class SplitStore:
         self.active_router_mode: str = "he"
         self.page: int = int(self.manifest.get("page", 16384))
 
-        self.cache: dict[tuple[int, int], ColdEntry] = {}
-        self.cache_bytes: int = 0
-        self.cache_peak_bytes: int = 0
-        self._tick: int = 0
+        # Keep legacy MLX-only installs independent of the Qwen4 package.
+        self.pool = None
+        if self.manifest.get("unified_lru"):
+            from runtime_cuda.qwen4.unified_lru import UnifiedCrossLayerLRUPool
+
+            capacity = sum(len(layer["experts"]) for layer in self.manifest["layers"])
+            self.pool = UnifiedCrossLayerLRUPool(self.cache_limit, max(1, capacity))
+        else:
+            self._cache: OrderedDict[tuple[int, int], ColdEntry] = OrderedDict()
+            self._cache_bytes = self._cache_peak_bytes = 0
 
         self.stats: dict[str, float | int] = {
             "calls": 0,
@@ -159,36 +172,55 @@ class SplitStore:
         use_nocache = os.environ.get("LAMQ_SPLIT_NOCACHE", "1") != "0"
         for layer in self.manifest["layers"]:
             fd = os.open(str(self.directory / layer["cold_file"]), os.O_RDONLY)
-            if use_nocache:
+            self._fds.append(fd)
+            if use_nocache and self.pool is not None:
+                self.pool.set_nocache(fd)
+            elif use_nocache:
                 try:
                     import fcntl
 
-                    F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
-                    F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
-                    fcntl.fcntl(fd, F_NOCACHE, 1)
-                    fcntl.fcntl(fd, F_RDAHEAD, 0)
+                    fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)
+                    fcntl.fcntl(fd, getattr(fcntl, "F_RDAHEAD", 45), 0)
                 except OSError:
                     pass
-            self._fds.append(fd)
+
+    @property
+    def cache_bytes(self) -> int:
+        return self.pool.cur_bytes if self.pool is not None else self._cache_bytes
+
+    @property
+    def cache_peak_bytes(self) -> int:
+        return self.pool.peak_bytes if self.pool is not None else self._cache_peak_bytes
+
+    @property
+    def cache(self) -> dict[tuple[int, int], ColdEntry]:
+        return self.pool.snapshot() if self.pool is not None else self._cache
 
     def close(self) -> None:
-        for fd in self._fds:
+        for fd in getattr(self, "_fds", ()):
             try:
                 os.close(fd)
             except OSError:
                 pass
-        self._fds.clear()
+        self._fds = []
+        if getattr(self, "pool", None) is not None:
+            self.pool.clear()
 
     def __del__(self) -> None:
         self.close()
 
     def reset_stats(self) -> None:
+        if self.pool is not None:
+            self.pool.reset_stats()
         for k in self.stats:
             self.stats[k] = 0.0 if isinstance(self.stats[k], float) else 0
 
     def clear_cache(self) -> None:
-        self.cache.clear()
-        self.cache_bytes = 0
+        if self.pool is not None:
+            self.pool.clear()
+        else:
+            self._cache.clear()
+            self._cache_bytes = 0
 
     def detect_router_mode(self, input_ids: list[int] | np.ndarray | mx.array) -> str:
         """Select `"effort0"` for `reasoning_effort=0` prompts or `"he"` otherwise (respecting `LAMQ_SPLIT_ROUTER_MODE`)."""
@@ -238,76 +270,183 @@ class SplitStore:
         return _load_safetensors_subset(self.directory / fname, keys)
 
     def lookup_cached(self, layer: int, eid: int) -> ColdEntry | None:
-        self._tick += 1
-        hit = self.cache.get((layer, eid))
+        if self.pool is not None:
+            return self.pool.lookup(layer, eid)
+        key = (layer, eid)
+        hit = self._cache.get(key)
         if hit is not None:
-            hit.tick = self._tick
+            self._cache.move_to_end(key)
         return hit
 
     def _read_cold_entry(self, layer: int, eid: int) -> ColdEntry:
         info = self.manifest["layers"][layer]["experts"][eid]
-        off = int(info["off"])
         length = int(info["len"])
-        t0 = time.perf_counter()
-        raw = os.pread(self._fds[layer], length, off)
-        if len(raw) != length:
-            raise IOError(f"short pread for layer {layer} expert {eid}: got {len(raw)} of {length}")
-        self.stats["read_seconds"] = float(self.stats["read_seconds"]) + (time.perf_counter() - t0)
-        self.stats["reads"] = int(self.stats["reads"]) + 1
-        self.stats["bytes_read"] = int(self.stats["bytes_read"]) + length
 
-        mv = memoryview(raw)
+        def load(mv: memoryview) -> ColdEntry:
+            def side(s: dict[str, Any], base: int) -> SideArrays:
+                cb, sb, fid = int(s["codes"]), int(s["scales"]), int(s["fid"])
+                # mx.array copies these views before the next read reuses the buffer.
+                codes = mx.array(np.frombuffer(mv[base:base + cb], dtype="<u4"))
+                dtype = np.uint8 if fid == NVFP4_FID else "<f2"
+                scales = mx.array(np.frombuffer(mv[base + cb:base + cb + sb], dtype=dtype))
+                outer = mx.array([float(s["outer"])], dtype=mx.float32) if fid == NVFP4_FID else None
+                return SideArrays(fid, codes, scales, outer)
 
-        def _side(s: dict[str, Any], base: int) -> SideArrays:
-            cb = int(s["codes"])
-            sb = int(s["scales"])
-            fid = int(s["fid"])
-            codes = mx.array(np.frombuffer(mv[base : base + cb], dtype="<u4").copy())
-            if fid == NVFP4_FID:
-                scales = mx.array(np.frombuffer(mv[base + cb : base + cb + sb], dtype=np.uint8).copy())
-                outer = mx.array(np.array([float(s["outer"])], dtype=np.float32))
-                return SideArrays(fid=fid, codes=codes, scales=scales, outer=outer)
-            scales = mx.array(np.frombuffer(mv[base + cb : base + cb + sb], dtype="<f2").copy())
-            return SideArrays(fid=fid, codes=codes, scales=scales, outer=None)
+            gu = info["gu"]
+            return ColdEntry(side(gu, 0), side(info["dn"], int(gu["codes"]) + int(gu["scales"])), length)
 
-        gu_info = info["gu"]
-        gu = _side(gu_info, 0)
-        dn = _side(info["dn"], int(gu_info["codes"]) + int(gu_info["scales"]))
-        return ColdEntry(gu=gu, dn=dn, nbytes=length)
+        fd, offset = self._fds[layer], int(info["off"])
+        if self.pool is not None:
+            entry = self.pool.read(fd, offset, length, load)
+            self.stats["read_seconds"] = self.pool.read_seconds
+        else:
+            started = time.perf_counter()
+            raw = os.pread(fd, length, offset)
+            if len(raw) != length:
+                raise OSError(f"short pread for layer {layer} expert {eid}: got {len(raw)} of {length}")
+            self.stats["read_seconds"] += time.perf_counter() - started
+            entry = load(memoryview(raw))
+        self.stats["reads"] += 1
+        self.stats["bytes_read"] += length
+        return entry
 
-    def _insert_cache(self, entry: ColdEntry, layer: int, eid: int, pinned: set[int]) -> None:
-        length = entry.nbytes
-        if length > self.cache_limit:
-            return
-        self._tick += 1
-        entry.tick = self._tick
-        while self.cache_bytes + length > self.cache_limit:
-            oldest_k = None
-            oldest_t = 1 << 62
-            for k, v in self.cache.items():
-                if k[0] == layer and k[1] in pinned:
-                    continue
-                if v.tick < oldest_t:
-                    oldest_t = v.tick
-                    oldest_k = k
-            if oldest_k is None:
-                break
-            removed = self.cache.pop(oldest_k)
-            self.cache_bytes -= removed.nbytes
-        if self.cache_bytes + length <= self.cache_limit:
-            self.cache[(layer, eid)] = entry
-            self.cache_bytes += length
-            if self.cache_bytes > self.cache_peak_bytes:
-                self.cache_peak_bytes = self.cache_bytes
+    def _load_miss(self, layer: int, eid: int, admit: bool, pinned: set[int] | None = None) -> ColdEntry:
+        entry = self._read_cold_entry(layer, eid)
+        if self.pool is not None:
+            if admit or self.cache_bytes + entry.resident_bytes <= self.cache_limit:
+                self.pool.insert(layer, eid, entry, entry.resident_bytes)
+            return entry
+
+        # Legacy splits charge on-disk bytes and protect only the supplied siblings.
+        if entry.nbytes > self.cache_limit or (not admit and self.cache_bytes + entry.nbytes > self.cache_limit):
+            return entry
+        while self._cache_bytes + entry.nbytes > self.cache_limit:
+            victim = next((k for k in self._cache if not pinned or k[0] != layer or k[1] not in pinned), None)
+            if victim is None:
+                return entry
+            self._cache_bytes -= self._cache.pop(victim).nbytes
+        self._cache[layer, eid] = entry
+        self._cache_bytes += entry.nbytes
+        self._cache_peak_bytes = max(self._cache_peak_bytes, self._cache_bytes)
+        return entry
 
     def fetch(self, layer: int, eid: int, *, admit_to_cache: bool = True, pinned: set[int] | None = None) -> tuple[ColdEntry, bool]:
+        if self.pool is not None:
+            self.pool.begin_token_layer()
+            for sibling in pinned or ():
+                self.pool.pin(layer, sibling)
         hit = self.lookup_cached(layer, eid)
         if hit is not None:
             return hit, True
-        entry = self._read_cold_entry(layer, eid)
-        if admit_to_cache or (self.cache_bytes + entry.nbytes <= self.cache_limit):
-            self._insert_cache(entry, layer, eid, pinned or set())
-        return entry, False
+        return self._load_miss(layer, eid, admit_to_cache, pinned), False
+
+    def get_expert(self, layer: int, eid: int) -> ColdEntry:
+        """Fetch a cold expert outside a batched layer visit."""
+        return self.fetch(layer, eid)[0]
+
+    def _probe_layer(self, layer: int, eids: list[int]):
+        """Promote all resident siblings before any miss can evict them."""
+        if self.pool is not None:
+            self.pool.begin_token_layer()
+        experts = self.manifest["layers"][layer]["experts"]
+        cold, missing = [], []
+        for eid in eids:
+            self.stats["calls"] += 1
+            if experts[eid]["kept"]:
+                self.stats["kept"] += 1
+            elif (hit := self.lookup_cached(layer, eid)) is not None:
+                self.stats["cached"] += 1
+                cold.append((eid, hit))
+            else:
+                missing.append(eid)
+        missing.sort(key=lambda eid: experts[eid]["off"])
+        return cold, missing
+
+    def fetch_layer(self, layer: int, eids: list[int]) -> list[tuple[int, ColdEntry]]:
+        """Read a decode batch in file order and return its cold experts."""
+        cold, missing = self._probe_layer(layer, eids)
+        pinned = set(eids) if self.pool is None else None
+        for eid in missing:
+            cold.append((eid, self._load_miss(layer, eid, True, pinned)))
+        return cold
+
+
+def repack_inkling_to_unified_lru_split(src_dir: Path, dst_dir: Path, *, cache_bytes: int | None = None) -> Path:
+    """Move kept rows into the page-aligned cold files without requantization."""
+    from runtime_cuda.qwen4.unified_lru import copy_split_assets
+
+    src, dst = Path(src_dir), Path(dst_dir)
+    doc = json.loads((src / "split.json").read_text())
+    if doc["format"] not in ("inkling2-split-v1", "inkling2-split-v2"):
+        raise ValueError("expected an Inkling v1 or v2 split")
+    page = int(doc.get("page", 16384))
+    if page <= 0 or page & (page - 1) or (cache_bytes is not None and cache_bytes < 0):
+        raise ValueError("invalid page or cache size")
+    layers = doc["layers"]
+    stems = [f"layer_{i:02d}_packed" for i in doc.get("layer_ids", range(len(layers)))]
+    replaced = {"split.json", *(layer["cold_file"] for layer in layers)}
+    replaced.update(stem + ext for stem in stems for ext in (".safetensors", ".npz"))
+    copy_split_assets(src, dst, replaced)
+    moved = total = count = 0
+    for layer, stem in zip(layers, stems, strict=True):
+        arrays = load_packed_arrays(src, stem)
+        filename = layer["cold_file"]
+        with (src / filename).open("rb") as old, (dst / filename).open("wb") as out:
+            for expert in layer["experts"]:
+                out.write(bytes(-out.tell() % page))
+                offset = out.tell()
+                if expert["kept"]:
+                    for side in ("gu", "dn"):
+                        info = expert[side]
+                        fid, loc = int(info["fid"]), int(info["loc"])
+                        fmt = "nvfp4" if fid == NVFP4_FID else ID_TO_FMT[fid]
+                        prefix = f"{side}_{fmt}_"
+                        record = {"fid": fid}
+                        for name in ("codes", "scales"):
+                            value = arrays[prefix + name][loc]
+                            out.write(memoryview(value))
+                            record[name] = value.nbytes
+                            moved += value.nbytes
+                        if fid == NVFP4_FID:
+                            outer = arrays[prefix + "outer"][loc]
+                            record["outer"] = float(outer.item())
+                            moved += outer.nbytes
+                        expert[side] = record
+                else:
+                    old.seek(expert["off"])
+                    blob = old.read(expert["len"])
+                    if len(blob) != expert["len"]:
+                        raise EOFError(f"short expert record in {filename}")
+                    out.write(blob)
+                size = out.tell() - offset
+                expert.update(kept=False, off=offset, len=size)
+                total += size
+                count += 1
+        layer.update(kept=[], hot_k=0)
+        fixed = {k: v for k, v in arrays.items() if not (
+            k.startswith(("gu_", "dn_")) and k.endswith(("_codes", "_scales", "_outer", "_map"))
+        )}
+        if (src / (stem + ".safetensors")).exists():
+            mx.save_safetensors(str(dst / (stem + ".safetensors")), {k: mx.array(v) for k, v in fixed.items()})
+        else:
+            np.savez(dst / (stem + ".npz"), **fixed)
+        del arrays, fixed
+    budget = int(doc["cache_bytes"]) + int(doc.get("kept_bytes", moved))
+    doc.update(unified_lru=True, hot_k=0, kept_experts=0, kept_bytes=0, cold_experts=count,
+               cold_bytes=total, page=page, cache_bytes=budget if cache_bytes is None else cache_bytes)
+    # The source placement report includes obsolete per-file and peak sizes.
+    doc.pop("budget_proof", None)
+    doc.pop("static_budget_bytes", None)
+    if "sha256" in doc:
+        for filename in replaced.intersection(doc["sha256"]):
+            if filename != "split.json" and (dst / filename).is_file():
+                with (dst / filename).open("rb") as f:
+                    digest = hashlib.sha256()
+                    while chunk := f.read(1024 * 1024):
+                        digest.update(chunk)
+                    doc["sha256"][filename] = digest.hexdigest()
+    (dst / "split.json").write_text(json.dumps(doc, indent=2))
+    return dst
 
 
 class SplitInt8Embed:
@@ -372,9 +511,12 @@ class SplitPackedMoE:
         self.gu_slabs: dict[int, SideArrays] = {}
         self.dn_slabs: dict[int, SideArrays] = {}
 
+        has_kept = any(e["kept"] for e in self.experts)
         for fid, name in ID_TO_FMT.items():
             if name in luts:
                 self.luts[fid] = luts[name]
+            if not has_kept:
+                continue
             if f"gu_{name}_codes" in arrays and f"gu_{name}_scales" in arrays:
                 self.gu_slabs[fid] = SideArrays(
                     fid=fid,
@@ -390,7 +532,7 @@ class SplitPackedMoE:
 
         for prefix, target in (("gu", self.gu_slabs), ("dn", self.dn_slabs)):
             ck = f"{prefix}_nvfp4_codes"
-            if ck in arrays:
+            if has_kept and ck in arrays:
                 c_u32 = np.ascontiguousarray(arrays[ck]).view("<u4")
                 target[NVFP4_FID] = SideArrays(
                     fid=NVFP4_FID,
@@ -524,6 +666,8 @@ class SplitPackedMoE:
         scores = mx.sigmoid(flat @ self.router_w.T)
         biased = scores + self.router_bias[None, :]
         idx_top = mx.argpartition(-biased, kth=k_top - 1, axis=-1)[:, :k_top]
+        if (routes := mlx_router_assignments.get()) is not None:
+            routes[self].append(idx_top)
         w_raw = mx.take_along_axis(scores, idx_top, axis=-1)
         w_norm = (w_raw / (mx.sum(w_raw, axis=-1, keepdims=True) + 1e-20)) * float(self.cfg.route_scale)
 
@@ -533,46 +677,30 @@ class SplitPackedMoE:
 
         x_rot = x_rot_pre.astype(mx.float32) if x_rot_pre is not None else rht_apply_in(flat, self.gu_signs_in)
 
+        unified = self.store.pool is not None
         if N == 1:
+            if unified or self.dn_signs_out is not None:
+                # Keep the router's reduction order independent of cache residency.
+                cold = self.store.fetch_layer(self.layer_idx, eids)
+                return self._run_kept_batch_decode(eids, w_host, cold, flat, x_rot)
+
+            # Legacy unrotated splits batch the resident subset, then stream misses individually.
+            cached, missing = self.store._probe_layer(self.layer_idx, eids)
+            weights = dict(zip(eids, w_host, strict=True))
             needed = set(eids)
-            kc_eids: list[int] = []
-            kc_w: list[float] = []
-            cached_cold: list[tuple[int, ColdEntry]] = []
-            uncached: list[tuple[int, float]] = []
-            for e, w in zip(eids, w_host):
-                self.store.stats["calls"] = int(self.store.stats["calls"]) + 1
-                if self.experts[e]["kept"]:
-                    self.store.stats["kept"] = int(self.store.stats["kept"]) + 1
-                    kc_eids.append(e)
-                    kc_w.append(w)
-                else:
-                    hit = self.store.lookup_cached(self.layer_idx, e)
-                    if hit is not None:
-                        self.store.stats["cached"] = int(self.store.stats["cached"]) + 1
-                        kc_eids.append(e)
-                        kc_w.append(w)
-                        cached_cold.append((e, hit))
-                    else:
-                        uncached.append((e, w))
-            uncached.sort(key=lambda ew: int(self.experts[ew[0]].get("off", 0)))
-
-            if self.dn_signs_out is not None:
-                # Combine resident and newly read trellis rows before the one down rotation.
-                for e, _ in uncached:
-                    entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=True, pinned=needed)
-                    cached_cold.append((e, entry))
-                return self._run_kept_batch_decode(eids, w_host, cached_cold, flat, x_rot)
-
-            acc: mx.array | None = None
-            if kc_eids:
-                acc = self._run_kept_batch_decode(kc_eids, kc_w, cached_cold, flat, x_rot)
-            for e, w in uncached:
-                entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=True, pinned=needed)
-                contrib = self._run_expert(entry.gu, entry.dn, flat, x_rot, [w])
+            resident = [e for e in eids if e not in missing]
+            acc = None
+            if resident:
+                acc = self._run_kept_batch_decode(resident, [weights[e] for e in resident], cached, flat, x_rot)
+            for e in missing:
+                entry = self.store._load_miss(self.layer_idx, e, True, needed)
+                contrib = self._run_expert(entry.gu, entry.dn, flat, x_rot, [weights[e]])
                 acc = contrib if acc is None else (acc + contrib)
             assert acc is not None
             return acc
 
+        if unified:
+            self.store.pool.begin_token_layer()
         # Prefill (`N > 1`): group by expert so every cold expert is read from disk at most once per visit.
         mx.eval(flat, x_rot)
         groups: dict[int, tuple[list[int], list[float]]] = {}
@@ -603,11 +731,15 @@ class SplitPackedMoE:
                     self.store.stats["cached"] = int(self.store.stats["cached"]) + (m - 1)
                     uncached_eids.append(e)
 
-        uncached_eids.sort(key=lambda e: int(self.experts[e].get("off", 0)))
-        pinned_cached = set(cached_entries)
+        if unified:
+            ordered = sorted(groups)
+            pinned_cached = None
+        else:
+            uncached_eids.sort(key=lambda e: int(self.experts[e].get("off", 0)))
+            ordered = [*kept_eids, *cached_entries, *uncached_eids]
+            pinned_cached = set(cached_entries)
         is_loop = self.cfg.loop_start <= self.layer_idx < self.cfg.loop_end
         sums: dict[bool, mx.array] = {}  # keyed by whether the sum needs the down rotation
-        ordered = [*kept_eids, *cached_entries, *uncached_eids]
         for dispatched, e in enumerate(ordered, 1):
             toks, ws = groups[e]
             info = self.experts[e]
@@ -618,7 +750,7 @@ class SplitPackedMoE:
                 entry = cached_entries.get(e)
                 if entry is None:
                     admit = (is_loop and len(toks) >= 3) or (toks[-1] == N - 1)
-                    entry, _ = self.store.fetch(self.layer_idx, e, admit_to_cache=admit, pinned=pinned_cached)
+                    entry = self.store._load_miss(self.layer_idx, e, admit, pinned_cached)
                 gu, dn = entry.gu, entry.dn
             idx = mx.array(np.asarray(toks, dtype=np.int32))
             contrib = self._run_expert(gu, dn, flat[idx], x_rot[idx], ws)

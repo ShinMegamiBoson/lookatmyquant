@@ -53,11 +53,13 @@ from urllib.parse import urlsplit
 
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
+    add_automaton_profile_arg,
     add_drafter_args,
     add_lora_args,
     add_qwen4_args,
     add_stacked_args,
     add_vision_args,
+    automaton_options,
     qwen4_load_kwargs,
     stacked_load_kwargs,
     validate_draft_args,
@@ -1088,7 +1090,8 @@ class Engine:
         path = resolve_path(args.model)
         fmt = detect_format(path)
         self.fmt = fmt
-        if fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
+        automaton = automaton_options(args)
+        if not automaton and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 or stacked Inkling model")
         if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
             raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
@@ -1107,11 +1110,15 @@ class Engine:
             options["fastpath"] = False
         self.rt = Runtime.load(
             path,
-            drafter=args.drafter,
+            drafter=False if automaton else args.drafter,
             verify=not args.no_verify,
             global_kv=getattr(args, "global_kv", None),
             **options,
         )
+        if automaton:
+            from .automaton_common import active_profile
+
+            active_profile(automaton["automaton_profile"], self.rt._automaton_family())
         self.tok = self.rt.tokenizer
         self.m = _unwrap_model(self.rt.model) if fmt == "inkling2-packed" else self.rt.model
         self.drafter = self.rt.drafter
@@ -1162,7 +1169,7 @@ class Engine:
                 f"{mx.get_active_memory() / 1e9:.2f} GB")
             return
         cache_dir = getattr(args, "prompt_cache_dir", None)
-        req_max_batch = max(1, int(getattr(args, "max_batch", 32)))
+        req_max_batch = 1 if automaton else max(1, int(getattr(args, "max_batch", 32)))
         kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
         kv_single_only = kv_mode_active not in ("fp16", "fp8", "q4", "nested")
         if req_max_batch > 1 and (cache_dir or kv_single_only):
@@ -1276,6 +1283,8 @@ class Engine:
         ctx = self.args.context
         vision = None
         if images:
+            if automaton_options(self.args):
+                raise RequestError(400, "Image input is incompatible with --automaton-profile")
             vision = _prepare_vision(self.rt.vision, ids, images, ctx, req)
             ids = vision.ids
         if not ids:
@@ -1294,7 +1303,7 @@ class Engine:
             top_k = min(top_k, self.m.lm_head.rows)
         elif fmt == "inkling2-packed":
             top_k = min(top_k, self.m.lm_head.order_mx.size)
-        elif top_k or seed is not None:
+        elif not automaton_options(self.args) and (top_k or seed is not None):
             raise RequestError(400, "top_k and seed are unavailable for this MLX model")
         return {
             "ids": ids,
@@ -1390,7 +1399,19 @@ class Engine:
         stats: dict[str, Any] = {}
         mx.reset_peak_memory()
         t0 = time.perf_counter()
-        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+        automaton = automaton_options(self.args)
+        if automaton:
+            is_inkling = self.fmt == "inkling2-packed"
+            thinking = job["effort"] != "off" if self.fmt == "qwen4-packed-1" else job["starts_in_think"]
+            gen = self.rt._token_batches(
+                ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
+                top_k=job["top_k"], seed=job.get("seed"), stats_out=stats, prefill_chunk=self.args.prefill_chunk,
+                prompt_cache=self.prompt_cache if job["use_cache"] else None, tools_enabled=bool(job["tool_names"]),
+                thinking=None if is_inkling else thinking, **automaton,
+            )
+            parser = (OutputParser(self.hf, self.ids, job["tool_names"]) if is_inkling else
+                      Qwen4OutputParser(self.hf, self.eos_ids, job["tool_names"], starts_in_think=thinking))
+        elif getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             from .qwen4 import stream_qwen4
 
             visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
@@ -1477,6 +1498,8 @@ class Engine:
             mx.clear_cache()
         usage = {"prompt_tokens": len(ids), "completion_tokens": n_gen, "total_tokens": len(ids) + n_gen,
                  "prompt_tokens_details": {"cached_tokens": reused}}
+        if "automaton" in stats:
+            usage["automaton"] = stats["automaton"]
         return usage, finish
 
     def warmup(self) -> None:
@@ -1837,6 +1860,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     "input_tokens": int(usage.get("prompt_tokens", 0)),
                     "output_tokens": int(usage.get("completion_tokens", 0)),
                     "cache_read_input_tokens": cached,
+                    **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                 },
             })
 
@@ -1897,6 +1921,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     "output_tokens": int(usage.get("completion_tokens", 0)),
                     "total_tokens": int(usage.get("total_tokens", 0)),
                     "input_tokens_details": {"cached_tokens": cached},
+                    **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                 },
             })
 
@@ -2046,6 +2071,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                         "input_tokens": int(usage.get("prompt_tokens", 0)),
                         "output_tokens": int(usage.get("completion_tokens", 0)),
                         "cache_read_input_tokens": cached,
+                        **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                     },
                 })
                 send_ev("message_stop", {"type": "message_stop"})
@@ -2171,6 +2197,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                         "output_tokens": int(usage.get("completion_tokens", 0)),
                         "total_tokens": int(usage.get("total_tokens", 0)),
                         "input_tokens_details": {"cached_tokens": cached},
+                        **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                     },
                 }
                 send_ev("response.completed", {"response": final_resp})
@@ -2197,6 +2224,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("model", help="packed model directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
     add_drafter_args(p)
+    add_automaton_profile_arg(p)
     add_lora_args(p)
     p.add_argument(
         "--codec",

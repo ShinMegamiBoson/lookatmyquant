@@ -4,7 +4,7 @@ from .batch import BatchSequence, ContinuousBatchScheduler, PagedInklingPool, fo
 from .drafter import DSparkDrafterMLX, quantize_mtp_to_4bit, resolve_drafter_files
 from .generate import PromptCache, generate_dspark, generate_serial, stream_dspark, stream_serial
 from .model import Inkling2Cache, Inkling2Config, Inkling2LoopPackedMLX, Inkling2MLXModel, load_inkling
-from .split import L18FlashMemory, L18State, SplitStore
+from .split import L18FlashMemory, L18State, SplitStore, repack_inkling_to_unified_lru_split
 
 __all__ = [
     "BatchSequence",
@@ -25,6 +25,7 @@ __all__ = [
     "generate_serial",
     "load_inkling",
     "quantize_mtp_to_4bit",
+    "repack_inkling_to_unified_lru_split",
     "resolve_drafter_files",
     "stream_dspark",
     "stream_serial",

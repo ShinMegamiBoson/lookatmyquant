@@ -19,7 +19,7 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 | `deepseek-v41-69gb` | `80gb_h100` | 68.82 | 182.80 | 90.20% |
 | `deepseek-v41-27gb` | `32gb_5090` | 26.55 | 242.86 | 93.78% |
 
-The model cards report these NVIDIA measurements. Agreement counts how often the model and the original reference run chose the same next token across 10,518 reasoning tokens. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
+The model cards report these NVIDIA measurements. Agreement is the share of 10,518 reasoning tokens for which the model and the reference chose the same next token. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
 
 Install with `python -m pip install -e .` on Apple Silicon or `python -m pip install -e '.[cuda]'` on NVIDIA. The same commands work with a model alias, a full Hugging Face repository ID or a local directory. The smallest tier defaults to `32gb_mac` on Apple Silicon.
 
@@ -40,7 +40,7 @@ with MLXRuntime("model", engram_format="fp4") as model:
         print(text, end="", flush=True)
 ```
 
-The server lists models at `/v1/models`. Both streaming and ordinary responses from `/v1/chat/completions` put reasoning in `reasoning_content` and the answer in `content`. Set `--reasoning-effort 0` to skip thinking. Add `--drafter rtr2` for speculative decoding or `--vision auto` for images. See the [CUDA examples](runtime_cuda/README.md#deepseek-v41-flash-1214) for memory settings.
+The server lists models at `/v1/models`. Both streaming and non-streaming responses from `/v1/chat/completions` put reasoning in `reasoning_content` and the answer in `content`. Set `--reasoning-effort 0` to skip thinking. Add `--drafter rtr2` for speculative decoding or `--vision auto` for images. See the [CUDA examples](runtime_cuda/README.md#deepseek-v41-flash-1214) for memory settings.
 
 ### Qwen4-35B-A3B (3.5 GB mobile splits to 18.6 GB, compact and full 16-bit fact table)
 
@@ -233,6 +233,16 @@ Inkling prefill runs in one pass when the prompt fits the estimated MLX memory b
 - `--global-kv k2v1_disk` (recommended on 16–24 GB Macs at 128K–500K): spills exact `Q8_0` global key–value (KV) cache to an unlinked temporary non-volatile memory (NVMe) file (8.1 GiB disk at 500K), keeping only `K2V1` + a 4,096-slot `Q8_0` RAM cache (1.82 GiB KV RAM at 500K, -88% vs. `fp16`), with 2-layer-ahead async NVMe prefetch — fits 5.4 GB + 500K in 6.9 GiB active RAM (12.8 GB + 500K in 13.8 GiB).
 - Also supports `q8` (`q8_0`), `fp8`, `q4`, `lm4`, `lm4_3`, `lm4_2`, `lm3`, `lm3_2`, `lm2`, and `lm2_1`.
 
+### Decoder profiles
+
+Pass `--automaton-profile auto` to select a [decoder profile](https://lookatmyquant.com/decoder-harness/) for the model family. If a reasoning step repeats, the decoder can roll back a stalled attempt and continue from an earlier token. This mode uses the target model alone. Omit the flag for standard generation. In Python, pass `automaton_profile="auto"` to `Runtime.generate`.
+
+```sh
+lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB \
+    --thinking --automaton-profile auto --max-tokens 8192 \
+    -p "What does print(sum(range(11))) output?" --stats
+```
+
 ### Bounded memory and residual recall (`--global-kv bounded_recall`)
 
 Qwen3.5 (`opgraph-packed-1`) and Gemma 4 (`lamq`) packs can run long contexts in constant global KV memory on both Apple Silicon MLX and PyTorch CUDA. Pass `--global-kv bounded` to hold each global layer at a fixed slot count: multi-KV-head hybrids automatically use online spherical `e-means` clustering (64 anchor tokens, 512 centroids, and a 512-token recent window), while single-KV-head `k_eq_v` models use bounded anchor-plus-window streaming (64 anchor tokens and 1,024 recent tokens). Keys retain true rotary positions inside the model's trained context and switch to a bounded position frame only past `max_position_embeddings`. Short prompts that fit inside the exact window match unmodified full attention.
@@ -253,11 +263,13 @@ Use `bounded_emeans` or `bounded_stream` to choose the base cache explicitly. Fo
 | `bounded_recall_qk2` | Use two-bit keys for more precise attention matches | 295 | 1,601 |
 | `bounded_recall_diverse` | Favor distinct passages across 4,096-token blocks without storing attention keys | 1 | 1 |
 
-Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window takes more device memory during readout. The packed archive stays the same size.
+Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window uses more device memory during readout. The packed archive stays the same size.
 
-All four modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+For a smaller index, use `--global-kv bounded_recall_pq` with a 4,096-token readout window or `bounded_recall_pq_8k` with an 8,192-token window. Both modes compress attention keys with product quantization. The index grows with the document even though the base cache stays fixed.
 
-If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. It stores the opening keys plus two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the four key modes and 256 in other recall modes. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
+All six attention recall modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+
+If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. It stores the opening keys plus two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the six key modes and 256 in other recall modes. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
 
 For ranked document slices, call `session.retrieve_blocks(query_ids, count=4)` on an archived recall session. Each pair gives a start offset and an exclusive end offset in document tokens. With `feedback=True`, the model rereads the best span from each selected block before choosing the next one.
 
@@ -292,6 +304,14 @@ for chunk in rt.stream(
 ):
     print(chunk.text, end="", flush=True)
 ```
+
+### Shared expert cache
+
+A split model can share a single cache across layers. Frequently used experts stay in memory, and the runtime evicts the least recently used entries when it needs space. To put all experts on disk and let the cache choose which to retain, use `repack_qwen4_to_unified_lru_split` in `runtime_cuda.qwen4.codec` or `repack_inkling_to_unified_lru_split` in `runtime_mlx.inkling.split`. Write to a new directory so the original pack stays intact.
+
+### Tree verification
+
+The optional tree verifiers visit smaller branches first so they can reuse state buffers. On Apple Silicon, call `verify_gdn_tree_dfs_mlx` in `runtime_mlx.strategies.tree_gdn_dfs_q35`. On NVIDIA, call `verify_gdn_tree_dfs` in `runtime_cuda.turbo4.deltanet_dfs_tree`. Both preserve the initial state.
 
 ### CUDA GPUs
 
@@ -481,6 +501,8 @@ modal run --detach modal_app.py --jobs lm2Math,lm2Math216,lm2TextKL
 - **Differences from our published run:** Our GSM8K solutions were written earlier with thinking off, and our 13-source KL used 52 separately sampled windows (`--sources mix` uses the mix's own evaluation windows, scoring 0.44 where the page reports 0.45).
 
 ### Accuracy-first calibration and allocation
+
+The installed `accuracy_quant` module requires PyTorch. Install the `compiler` extra to run the example below.
 
 LookAtMyQuant originally ranked its stored matrices by Kullback–Leibler (KL) divergence on short prose or code windows, and that works well for general perplexity and higher-bit tiers. Below 2.5 bits per weight on reasoning models, optimizing raw-text KL alone fails because generic prefill text never exercises long chain-of-thought rollouts or thinking-closure (`</think>`) boundaries. At 2.25 bits per weight on Qwen3.5-4B, a policy that cut raw-text calibration KL by 16% (from 0.0620 to 0.0521 nats) drove five-axis downstream accuracy down from 29.78 to 11.80 out of 100 across 200 items as quantized hesitation loops climbed past 72%.
 

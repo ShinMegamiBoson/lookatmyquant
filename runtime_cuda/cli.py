@@ -44,6 +44,28 @@ def validate_lora_args(args):
         raise ValueError("--adapter-q8 is available only with MLX (--device mlx)")
 
 
+def add_automaton_profile_arg(parser):
+    from runtime_mlx.decode_automata import AUTOMATON_PROFILE_CHOICES
+
+    parser.add_argument(
+        "--automaton-profile", choices=AUTOMATON_PROFILE_CHOICES, metavar="PROFILE",
+        help="use serial decoding with loop recovery (auto selects by model family). Choices: "
+             + ", ".join(AUTOMATON_PROFILE_CHOICES),
+    )
+
+
+def automaton_options(args, *, tokenizer=None):
+    name = getattr(args, "automaton_profile", None)
+    if name in (None, "off", "stock"):
+        return {}
+    options = {"automaton_profile": name}
+    if tokenizer is not None:
+        options["tokenizer"] = tokenizer
+        if hasattr(args, "thinking"):
+            options["thinking"] = args.thinking
+    return options
+
+
 def add_drafter_args(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--drafter", metavar="PATH_OR_REPO",
@@ -57,6 +79,23 @@ def add_drafter_args(parser):
 
 
 def validate_draft_args(args):
+    if automaton_options(args):
+        if args.drafter not in (None, False, "none"):
+            raise ValueError("--automaton-profile is incompatible with --drafter or --mtp")
+        for flag in ("draft_block_size", "mode", "block_size", "anchor_query_tokens"):
+            if getattr(args, flag, None) is not None:
+                raise ValueError(f"--automaton-profile is incompatible with --{flag.replace('_', '-')}")
+        for flag in ("dense_drafter", "full_vocab", "no_adaptive", "image"):
+            if getattr(args, flag, False):
+                raise ValueError(f"--automaton-profile is incompatible with --{flag.replace('_', '-')}")
+        if getattr(args, "vision", None) not in (None, "auto") or getattr(args, "vision_mode", "auto") != "auto":
+            raise ValueError("--automaton-profile is incompatible with --vision and --vision-mode")
+        if is_bounded_kv_mode(getattr(args, "global_kv", None)):
+            raise ValueError("--automaton-profile is incompatible with bounded and bounded_recall")
+        if stacked_load_kwargs(args):
+            raise ValueError("--automaton-profile is incompatible with stacked Inkling options")
+        if getattr(args, "engine", None) == "native":
+            raise ValueError("--automaton-profile is incompatible with --engine native")
     steps = getattr(args, "draft_block_size", None)
     if steps is not None and (args.drafter in (False, "none") or steps < 1):
         raise ValueError("--draft-block-size / --draft-steps requires enabled drafting and a positive size")
@@ -138,7 +177,8 @@ def cuda_open_kwargs(args):
         "device": args.device,
         "engine": getattr(args, "engine", None) or "auto",
         "revision": getattr(args, "revision", None),
-        "drafter": args.drafter,
+        "drafter": False if automaton_options(args) else args.drafter,
+        **automaton_options(args),
         **qwen4_load_kwargs(args),
         **stacked_load_kwargs(args),
     }
@@ -237,11 +277,11 @@ def _mlx_benchmark_result(args):
     fmt = detect_format(path)
     if fmt not in ("inkling2-packed", "inkling-stacked-mac-v1") and args.codec != "full":
         raise ValueError("--codec latin requires an Inkling model")
-    if fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (args.top_k or args.seed is not None):
+    if not automaton_options(args) and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (args.top_k or args.seed is not None):
         raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
     if fmt != "qwen4-packed-1" and args.draft_block_size is not None:
         raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
-    rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv,
+    rt = Runtime.load(path, drafter=False if automaton_options(args) else args.drafter, global_kv=args.global_kv,
                       adapter=getattr(args, "adapter", None), adapter_q8=getattr(args, "adapter_q8", False),
                       codec=args.codec,
                       **qwen4_load_kwargs(args), **stacked_load_kwargs(args))
@@ -267,7 +307,7 @@ def _mlx_benchmark_result(args):
         with closing(rt._token_batches(
             inputs, max_tokens=args.max_tokens, temp=args.temperature, eos_ids=eos,
             top_p=args.top_p, top_k=args.top_k, seed=args.seed, draft_steps=args.draft_block_size,
-            prefill_chunk=args.prefill_chunk, stats_out=stats,
+            prefill_chunk=args.prefill_chunk, stats_out=stats, **automaton_options(args),
         )) as chunks:
             for chunk in chunks:
                 last = time.perf_counter()
@@ -309,7 +349,8 @@ def benchmark_result(args):
         output = list(stream_tokens(model, inputs, max_tokens=args.max_tokens, eos_ids=eos_ids(model, tokenizer),
                                     drafter=drafter, draft_block_size=args.draft_block_size,
                                     temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-                                    seed=args.seed, stats_out=stats, prefill_chunk=getattr(args, "prefill_chunk", None)))
+                                    seed=args.seed, stats_out=stats, prefill_chunk=getattr(args, "prefill_chunk", None),
+                                    **automaton_options(args, tokenizer=tokenizer)))
         return {**stats, "prompt_tokens": inputs, "generated_tokens": output, "load_seconds": load_seconds,
                 "text": tokenizer.decode(output, skip_special_tokens=True)}
 
@@ -368,6 +409,7 @@ def add_benchmark_command(sub):
     bench.add_argument("--top-k", type=int, default=0, help="sampling vocabulary limit (0 uses all tokens)")
     bench.add_argument("--seed", type=int)
     add_drafter_args(bench)
+    add_automaton_profile_arg(bench)
     add_lora_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument(

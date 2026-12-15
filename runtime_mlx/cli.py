@@ -21,12 +21,14 @@ from functools import partial
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
     add_anchor_query_arg,
+    add_automaton_profile_arg,
     add_benchmark_command,
     add_drafter_args,
     add_lora_args,
     add_qwen4_args,
     add_stacked_args,
     add_vision_args,
+    automaton_options,
     cuda_open_kwargs,
     qwen4_load_kwargs,
     stacked_load_kwargs,
@@ -53,8 +55,9 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
     parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for Qwen4, stacked Inkling or CUDA sampling")
+    parser.add_argument("--seed", type=int, help="random seed for automaton, Qwen4, stacked Inkling or CUDA sampling")
     add_drafter_args(parser)
+    add_automaton_profile_arg(parser)
     add_lora_args(parser)
     parser.add_argument(
         "--mode",
@@ -146,7 +149,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
 def _load_from_args(args: argparse.Namespace) -> Runtime:
     return Runtime.load(
         args.model,
-        drafter=args.drafter,
+        drafter=False if automaton_options(args) else args.drafter,
         verify=not args.no_verify,
         drafter_int8=not args.dense_drafter,
         full_vocab=args.full_vocab,
@@ -174,6 +177,8 @@ def _format_stats(last) -> str:
                      f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
                      f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
     stats = last.stats or {}
+    if stats.get("automaton"):
+        parts.append(f"automaton={stats['automaton']['profile']}")
     if stats.get("global_kv_mode") not in (None, "fp16"):
         parts.append(f"kv={stats['global_kv_mode']}")
     if stats.get("recall_triggered"):
@@ -240,6 +245,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         adaptive=not args.no_adaptive,
         prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
+        **automaton_options(args),
         **({"explicit_query_end": args.anchor_query_tokens} if getattr(args, "anchor_query_tokens", None) else {}),
         **({"images": args.image} if args.image else {}),
     )) as chunks:
@@ -307,7 +313,7 @@ def _cuda_session(args: argparse.Namespace):
                 model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
                 drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temp,
                 seed=args.seed, top_p=args.top_p, top_k=args.top_k, stats_out=stats, prefill_chunk=args.prefill_chunk,
-                **visual, **query_options,
+                **visual, **query_options, **automaton_options(args, tokenizer=tokenizer),
             )) as tokens:
                 for tid in tokens:
                     if tid in stop_ids:
@@ -352,6 +358,7 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
             "generation_tps": round(result.generation_tps, 2),
             "finish_reason": result.finish_reason,
             "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
+            **({"automaton": result.stats["automaton"]} if result.stats and "automaton" in result.stats else {}),
             **({"vision_stats": result.stats["vision_stats"]} if result.stats and "vision_stats" in result.stats else {}),
         }, ensure_ascii=False))
     else:
@@ -375,7 +382,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
             draft_steps=args.draft_block_size,
             adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
-            max_thinking_tokens=args.max_thinking_tokens,
+            max_thinking_tokens=args.max_thinking_tokens, **automaton_options(args),
         )
         return _chat_loop(args, stream_chat, getattr(rt, "reset_bounded_session", None))
 

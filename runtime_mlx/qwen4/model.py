@@ -34,6 +34,7 @@ from runtime_cuda.qwen4.codec import (
     PLETableReader,
     Qwen4Config,
     SplitRouters,
+    build_expert_slabs,
     compute_qwen4_ngram_ids_np,
     expert_lut_overrides,
     expert_slab_formats,
@@ -47,6 +48,7 @@ from runtime_cuda.qwen4.codec import (
     unpack_signs_np,
 )
 from runtime_cuda.qwen4.embedding import StreamingEmbedding
+from runtime_mlx.automaton_common import mlx_router_assignments
 
 from .. import lamq as L
 from ..chunk_gdn import CHUNK_SIZE, chunk_gated_delta_mlx
@@ -1356,6 +1358,9 @@ class PackedQwen4MoEMLX:
             weights["s_out"] = s_out[e]
         return weights
 
+    def _build_cold_expert(self, raw):
+        return build_expert_slabs(raw, self.H, self.I, mx.array, self._disabled_out_rot)
+
     def _expert_weights(self, e):
         gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
         if self._fast_moe:
@@ -1366,20 +1371,9 @@ class PackedQwen4MoEMLX:
             gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
             dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
         else:
-            raw = self.cold_store.get_expert_raw(self.layer_idx, e)
-
-            def unpack(side, fmt, width):
-                parts = raw[side]
-                weights = {k: mx.array(v) for k, v in parts.items() if k not in ("s_in_bits", "s_out_bits")}
-                if "s_in_bits" in parts:
-                    weights["s_in"] = mx.array(unpack_signs_np(parts["s_in_bits"], self.I), dtype=mx.float32)
-                signs = self._unpack_output_signs(side, fmt, parts.get("s_out_bits"), width)
-                if signs is not None:
-                    weights["s_out"] = signs
-                return weights
-
-            gu = unpack("gu", gf, 2 * self.I)
-            dn = unpack("dn", df, self.H)
+            slabs = self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
+            gu = {k: v[0] for k, v in slabs["gu"].items()}
+            dn = {k: v[0] for k, v in slabs["dn"].items()}
         return gf, df, gu, dn
 
     def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int):
@@ -1447,7 +1441,7 @@ class PackedQwen4MoEMLX:
         _, gu_out = outputs
         ids = np.asarray(part).reshape(-1)
         chunks, positions, pending = [], [], []
-        experts = np.unique(ids)
+        experts = self._active_experts(ids)
         for i, e in enumerate(experts, 1):
             pos = mx.array(np.flatnonzero(ids == e), mx.int32)
             gf, df, gu, dn = self._expert_weights(e)
@@ -1489,6 +1483,8 @@ class PackedQwen4MoEMLX:
             if self.cfg.norm_topk_prob:
                 top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
+        if (routes := mlx_router_assignments.get()) is not None:
+            routes[self].append(part)
         run = self._fast_experts if self._fast_moe else self._stream_experts
         chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._streamed_sides else N
         if self._training_mode:
@@ -1511,6 +1507,12 @@ class PackedQwen4MoEMLX:
             chunks.append(self._stream_experts(x[rows], part[rows], top_w[rows], sh[rows], N * k))
         return mx.concatenate(chunks).reshape(B, T, H)
 
+    def _active_experts(self, ids):
+        active = np.unique(ids).tolist()
+        if self.cold_store is not None:
+            self.cold_store.begin_layer_access(self.layer_idx, active)
+        return active
+
     def _stream_experts(self, x, part, top_w=None, sh=None, routed_slots=None):
         N, H = x.shape
         k = part.shape[1]
@@ -1518,7 +1520,7 @@ class PackedQwen4MoEMLX:
         ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
         positions, outputs, gates = [], [], []
-        for e in np.unique(ids):
+        for e in self._active_experts(ids):
             pos = np.flatnonzero(ids == e)
             tok = mx.array(pos // k, dtype=mx.int32)
             y, gu = self._run_one_expert(e, x[tok], xr_all[tok], routed_slots or N * k)
@@ -2574,7 +2576,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self,
         packed_dir: str | Path,
         router_mode: str | None = None,
-        cold_cache_mb: int = 256,
+        cold_cache_mb: int | None = None,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
@@ -2617,7 +2619,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 opened.callback(self.ple_reader.close)
 
             layer_metas = [json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text()) for i in range(self.config.num_hidden_layers)]
-            self.cold_store = ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024) if self.is_split else None
+            self.cold_store = ColdExpertBlobStore.from_manifest(
+                self.packed_dir, layer_metas, self.manifest, cold_cache_mb,
+            ) if self.is_split else None
             if self.cold_store is not None:
                 opened.callback(self.cold_store.close)
 
@@ -3155,6 +3159,7 @@ def load_qwen4(
     ple_ram_mb: float = 0.0,
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
+    cold_cache_mb: int | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -3165,6 +3170,7 @@ def load_qwen4(
         ple_ram_mb=ple_ram_mb,
         kv_mode=kv_mode,
         ple_table=ple_table,
+        cold_cache_mb=cold_cache_mb,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok
@@ -3196,7 +3202,15 @@ def stream_qwen4(
     image_token_id: int = IMAGE_TOKEN_ID,
     position_ids_3d: np.ndarray | None = None,
     rope_delta: int = 0,
+    automaton_profile=None,
+    tokenizer=None,
+    thinking: bool | None = None,
+    max_thinking_tokens: int | None = None,
+    tools_enabled: bool = False,
 ) -> Iterator[list[int]]:
+    guarded = automaton_profile not in (None, "off", "stock")
+    if guarded:
+        drafter = None
     sampling = temp > 0.0
     if sampling and max_tokens <= 0:
         return
@@ -3237,6 +3251,27 @@ def stream_qwen4(
                           output_head=False)
             snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
             prompt_cache.store(prompt_ids[:-1], snap, model_key=key)
+    if guarded:
+        from ..automaton_mlx import stream_automaton
+
+        def prefill():
+            logits, _ = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk)
+            return cache, logits[0, -1]
+
+        def forward(view, cache, tokens, in_think):
+            ids = np.asarray(tokens, dtype=np.int64).reshape(1, -1)
+            return view(mx.array(ids, dtype=mx.int32), cache=cache, ids_np=ids)[0, -1]
+
+        if stats_out is not None:
+            stats_out["prompt_cached_tokens"] = reused
+        yield from stream_automaton(
+            model, tokenizer, prompt_ids, profile=automaton_profile, model_family="qwen4",
+            max_tokens=max_tokens, eos_ids=eos, temp=temp, top_p=top_p, top_k=top_k, seed=seed,
+            thinking=thinking, max_thinking_tokens=max_thinking_tokens, tools_enabled=tools_enabled,
+            stats_out=stats_out, prefill=prefill, forward=forward,
+        )
+        return
+
     logits, h_cur = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk,
                                   drafter=drafter, d_kv=d_kv, image_embeds=image_embeds,
                                   image_token_id=image_token_id, position_ids_3d=position_ids_3d, rope_delta=rope_delta)

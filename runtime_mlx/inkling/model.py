@@ -27,6 +27,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..automaton_common import mlx_router_assignments
 from ..lora import _add_deltas, _factors, _match_adapters
 
 from ..inkling_codec import build_latin_codec_mask, resolve_codec
@@ -1167,6 +1168,8 @@ class PackedMoE:
                 e_plan = plan_unified_moe_evolved(eids_flat)
             else:
                 sc = compute_moe_sorted_offsets(eids_flat) if T > 32 else None
+        if (routes := mlx_router_assignments.get()) is not None:
+            routes[self].append(eids_flat)
         y_dn = self._project_fast(h_mlp_f16, x_rot_gu_f16, eids_flat, sc, gu_plan, dn_plan, dyn, e_plan)
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
         if self.dn_signs_out is None:
@@ -1206,6 +1209,8 @@ class PackedMoE:
             logits_f16 = flat_f16 @ self.router_w_f16.T
             eids_flat, w_norm = sigmoid_top8_norm_fast(logits_f16, self.router_bias, self.cfg.route_scale)
             x_rot = rht_in_2304_fast(flat, self.gu_signs_in, n_signs=1, T=N, out_dtype=mx.float16)
+            if (routes := mlx_router_assignments.get()) is not None:
+                routes[self].append(eids_flat)
             e_plan = plan_unified_moe_evolved(eids_flat) if (_has_mpp() and N > 32) else None
             sc = None if (_has_mpp() and N > 32) else (compute_moe_sorted_offsets(eids_flat) if N > 8 else None)
             y_dn = self._project_fast(flat_f16, x_rot, eids_flat, sc, evolved_plan=e_plan)
@@ -1220,6 +1225,8 @@ class PackedMoE:
         w_norm = (w_raw / (mx.sum(w_raw, axis=-1, keepdims=True) + 1e-20)) * self.cfg.route_scale
 
         eids_flat = idx_top.reshape(-1)
+        if (routes := mlx_router_assignments.get()) is not None:
+            routes[self].append(eids_flat)
         gu_fids = self.gu_map_fid[eids_flat]
         gu_locs = self.gu_map_loc[eids_flat]
         dn_fids = self.dn_map_fid[eids_flat]

@@ -1,7 +1,8 @@
 """NVIDIA CUDA / PyTorch runtime for LookAtMyQuant `qwen4-packed-1` and `qwen4-packed-1-split` models."""
 from __future__ import annotations
 
-from .codec import QWEN4_MTP_REPO, Qwen4Config
+from .codec import QWEN4_MTP_REPO, Qwen4Config, repack_qwen4_to_unified_lru_split
+from .unified_lru import UnifiedCrossLayerLRUPool
 
 _MODEL_EXPORTS = (
     "Qwen4Cache",
@@ -27,4 +28,9 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["QWEN4_MTP_REPO", "Qwen4Config", *_MODEL_EXPORTS, *_MTP_EXPORTS]
+__all__ = [
+    "QWEN4_MTP_REPO",
+    "Qwen4Config",
+    "UnifiedCrossLayerLRUPool",
+    "repack_qwen4_to_unified_lru_split",
+] + list(_MODEL_EXPORTS + _MTP_EXPORTS)

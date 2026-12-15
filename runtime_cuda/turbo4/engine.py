@@ -1179,6 +1179,38 @@ class Turbo4CUDAEngine:
             self._mtp_post_attention(x[-1:], "sync_top4", self.step0_tok4_buf, self.mtp_h0_buf, self.step0_lp4_buf)
         self.mtp_pos_buf.fill_(end)
 
+    @property
+    def gdn_rec(self):
+        return dict(enumerate(self.S_all.unbind()))
+
+    def clone_state(self):
+        # Attention reads only the prefix ending at base_pos_buf. Serial target
+        # steps overwrite rejected rows after a rewind, leaving the prefix intact.
+        return self.base_pos_buf.clone(), self.S_all.clone(), self.conv_all.clone()
+
+    def restore_state(self, saved):
+        for dest, src in zip((self.base_pos_buf, self.S_all, self.conv_all), saved, strict=True):
+            dest.copy_(src)
+
+    @torch.no_grad()
+    def stream_profile(self, ids, controller, *, max_tokens, prefill_chunk, stops, blocked, stats):
+        self._ensure_seq(len(ids) + max_tokens, preserve=0)
+        start = time.perf_counter()
+        logits = self.prefill(ids, sync_mtp=False, return_logits=True, prefill_chunk=prefill_chunk)
+        stats["prefill_seconds"] = time.perf_counter() - start
+
+        def feed(token):
+            self.draft_tok_buf[0] = token
+            return self._forward_target_body(1, tree_name=None, return_logits=True)[0]
+
+        groups = controller.stream(self, logits, feed, stop_ids=stops, blocked=blocked)
+        try:
+            for group in groups:
+                yield from group
+        finally:
+            groups.close()
+            stats["automaton"] = controller.telemetry()
+
     def prefill(
         self,
         prompt_ids: list[int],
@@ -1187,7 +1219,10 @@ class Turbo4CUDAEngine:
         temperature: float = 0.0,
         gen: torch.Generator | None = None,
         prefill_chunk: int | None = None,
-    ) -> int:
+        return_logits: bool = False,
+    ) -> int | torch.Tensor:
+        if return_logits and sync_mtp:
+            raise ValueError("External sampling requires sync_mtp=False")
         T = len(prompt_ids)
         if not T:
             raise ValueError("Turbo4 prefill requires a nonempty prompt")
@@ -1207,7 +1242,7 @@ class Turbo4CUDAEngine:
         self.reset_caches()
         sync_mtp = sync_mtp and self.mtp_variant != "none"
         if T == 1 or chunk == 1:
-            return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen)
+            return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen, return_logits=return_logits)
 
         depths = torch.arange(min(chunk, T), dtype=torch.int32, device=self.device)
         # One path owns each head. Each step reads the three live convolution slots
@@ -1227,6 +1262,8 @@ class Turbo4CUDAEngine:
             )
             self.base_pos_buf.fill_(end)
             if final:
+                if return_logits:
+                    return logits[0]
                 if temperature > 0.0:
                     curr_tok = self._sample_token(logits, temperature, gen)
                 else:
@@ -1241,7 +1278,7 @@ class Turbo4CUDAEngine:
             self.draft_tok_buf[0] = curr_tok
         return curr_tok
 
-    def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen) -> int:
+    def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen, *, return_logits=False) -> int | torch.Tensor:
         T = len(prompt_ids)
         block_size = 16
         if sync_mtp:
@@ -1256,7 +1293,7 @@ class Turbo4CUDAEngine:
             s1 = min(s0 + block_size, T)
             for t in range(s0, s1):
                 self.draft_tok_buf[0] = prompt_ids[t]
-                if temperature > 0.0 and t == T - 1:
+                if (temperature > 0.0 or return_logits) and t == T - 1:
                     last_lg = self._forward_target_body(1, tree_name=None, return_logits=True)
                 else:
                     assert self.dense_graph is not None
@@ -1269,6 +1306,8 @@ class Turbo4CUDAEngine:
                         h20_blk[b].copy_(self.h20_buf[0])
 
             if s1 == T:
+                if return_logits:
+                    return last_lg[0]
                 curr_tok = (self._sample_token(last_lg, temperature, gen) if last_lg is not None
                             else int(self.argmax_buf[0].item()))
             if sync_mtp:

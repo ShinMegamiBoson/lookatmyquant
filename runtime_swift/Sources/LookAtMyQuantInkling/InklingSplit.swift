@@ -2,9 +2,8 @@ import Foundation
 import MLX
 
 /// A memory-and-disk split of bit-packed Inkling-2-Mini (`inkling2-split-v1` / `inkling2-split-v2`, keyed on `split.json`).
-/// Each layer's most-called experts are loaded with the layer and stay; the others sit in a raw `layer_XX_cold.bin`,
-/// one page-aligned record an expert, and are read when the router picks them, through a small cache of the most
-/// recently used. The input table is 8-bit rows, memory-mapped.
+/// Each layer can keep zero or more experts resident. All other experts share a byte-limited
+/// cache across layers, backed by page-aligned records in `layer_XX_cold.bin`.
 
 protocol InklingEmbedding {
     func callAsFunction(_ inputIds: [Int]) -> MLXArray
@@ -93,6 +92,8 @@ public struct InklingSplitManifest: Decodable {
     }
 
     public let cache_bytes: Int
+    public let unified_lru: Bool?
+    public let hot_k: Int?
     public let kept_experts: Int
     public let kept_bytes: Int
     public let cold_experts: Int
@@ -149,27 +150,31 @@ public final class InklingSplitStore {
         }
     }
 
-    struct Side {
+    package struct Side {
         let fid: Int
-        let codes: MLXArray
+        package let codes: MLXArray
         let scales: MLXArray
         let outer: MLXArray?
     }
 
-    final class Entry {
-        let gu: Side
+    package final class Entry {
+        package let gu: Side
         let dn: Side
         let bytes: Int
-        var tick: UInt64 = 0
+        let key: Key
+        // The dictionary owns every live entry. Links must not retain evicted payloads.
+        weak var prev: Entry?
+        weak var next: Entry?
 
-        init(gu: Side, dn: Side, bytes: Int) {
+        init(key: Key, gu: Side, dn: Side, bytes: Int) {
+            self.key = key
             self.gu = gu
             self.dn = dn
             self.bytes = bytes
         }
     }
 
-    private struct Key: Hashable {
+    struct Key: Hashable {
         let layer: Int
         let eid: Int
     }
@@ -177,15 +182,13 @@ public final class InklingSplitStore {
     final class PrefetchJob: @unchecked Sendable {
         let layer: Int
         let eid: Int
-        let slot: Int
         let len: Int
         let group = DispatchGroup()
         var readSeconds: Double = 0
 
-        init(layer: Int, eid: Int, slot: Int, len: Int) {
+        init(layer: Int, eid: Int, len: Int) {
             self.layer = layer
             self.eid = eid
-            self.slot = slot
             self.len = len
         }
     }
@@ -201,31 +204,25 @@ public final class InklingSplitStore {
     public private(set) var cacheBytes = 0
     public private(set) var cachePeakBytes = 0
     private var cache: [Key: Entry] = [:]
-    private var tick: UInt64 = 0
+    private var head: Entry?
+    private var tail: Entry?
     private var fds: [Int32] = []
-    private let buffers: [UnsafeMutableRawPointer]
-    private let bufferBytes: Int
+    private let scratch: UnsafeMutableRawBufferPointer
+    private var pending: PrefetchJob?
     private let ioQueue = DispatchQueue(label: "lamq.inkling.split.io", qos: .userInitiated)
 
-    init(directory: URL) throws {
+    package init(directory: URL) throws {
         self.directory = directory
         manifest = try JSONDecoder().decode(InklingSplitManifest.self, from: Data(contentsOf: directory.appending(path: "split.json")))
         cacheLimit = Self.cacheBytesOverride ?? manifest.cache_bytes
         routerBiasDelta = Self.routerBiasDelta
         routerModeOverride = Self.routerModeOverride
         let page = manifest.page
-        let longest = manifest.layers.flatMap(\.experts).compactMap(\.len).max() ?? page
-        bufferBytes = (longest + page - 1) / page * page
-        var bufs: [UnsafeMutableRawPointer] = []
-        for _ in 0 ..< 2 {
-            var raw: UnsafeMutableRawPointer?
-            guard posix_memalign(&raw, page, bufferBytes) == 0, let raw else {
-                for b in bufs { free(b) }
-                throw NSError(domain: "InklingSplitStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "no read buffer"])
-            }
-            bufs.append(raw)
+        guard page > 0 && page.nonzeroBitCount == 1 else {
+            throw NSError(domain: "InklingSplitStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid page alignment"])
         }
-        buffers = bufs
+        let longest = manifest.layers.lazy.flatMap(\.experts).compactMap(\.len).max() ?? page
+        scratch = .allocate(byteCount: max(1, longest), alignment: page)
         for layer in manifest.layers {
             let fd = open(directory.appending(path: layer.cold_file).path, O_RDONLY)
             guard fd >= 0 else {
@@ -240,7 +237,7 @@ public final class InklingSplitStore {
     deinit {
         ioQueue.sync {}
         for fd in fds { close(fd) }
-        for b in buffers { free(b) }
+        scratch.deallocate()
     }
 
     public func resetStats() {
@@ -251,6 +248,8 @@ public final class InklingSplitStore {
     public func markPrefillDone() { prefillStats = stats }
 
     public func clearCache() {
+        head = nil
+        tail = nil
         cache.removeAll()
         cacheBytes = 0
     }
@@ -317,11 +316,26 @@ public final class InklingSplitStore {
         return dr.bypass_l18_on_effort0 ?? true
     }
 
-    func lookupCached(layer: Int, eid: Int) -> Entry? {
-        tick += 1
-        let key = Key(layer: layer, eid: eid)
-        guard let hit = cache[key] else { return nil }
-        hit.tick = tick
+    private func unlink(_ entry: Entry) {
+        if let prev = entry.prev { prev.next = entry.next } else { head = entry.next }
+        if let next = entry.next { next.prev = entry.prev } else { tail = entry.prev }
+        entry.prev = nil
+        entry.next = nil
+    }
+
+    private func prepend(_ entry: Entry) {
+        entry.next = head
+        head?.prev = entry
+        head = entry
+        if tail == nil { tail = entry }
+    }
+
+    package func lookupCached(layer: Int, eid: Int) -> Entry? {
+        guard let hit = cache[Key(layer: layer, eid: eid)] else { return nil }
+        if hit !== head {
+            unlink(hit)
+            prepend(hit)
+        }
         return hit
     }
 
@@ -339,49 +353,46 @@ public final class InklingSplitStore {
         }
         let gu = side(info.gu, at: 0)
         let dn = side(info.dn, at: info.gu.codes! + info.gu.scales!)
-        return Entry(gu: gu, dn: dn, bytes: len)
+        let scales = (gu.outer == nil ? 0 : 1) + (dn.outer == nil ? 0 : 1)
+        return Entry(key: Key(layer: layer, eid: eid), gu: gu, dn: dn, bytes: len + scales * MemoryLayout<Float>.size)
     }
 
-    private func insertCache(_ entry: Entry, layer: Int, eid: Int, pinned: Set<Int>) {
-        let len = entry.bytes
-        guard len <= cacheLimit else { return }
-        tick += 1
-        entry.tick = tick
-        while cacheBytes + len > cacheLimit {
-            var oldestKey: Key?
-            var oldestTick: UInt64 = .max
-            for (k, v) in cache {
-                if k.layer == layer && pinned.contains(k.eid) { continue }
-                if v.tick < oldestTick {
-                    oldestTick = v.tick
-                    oldestKey = k
-                }
-            }
-            guard let evictKey = oldestKey, let removed = cache.removeValue(forKey: evictKey) else { break }
-            cacheBytes -= removed.bytes
+    private func insertCache(_ entry: Entry, pinned: Set<Int>) {
+        guard entry.bytes <= cacheLimit else { return }
+        // A layer looks up all resident siblings first, then inserts misses.
+        // Thus the pinned entries form the MRU prefix. A protected tail means
+        // the whole cache is pinned and this expert must remain transient.
+        while cacheBytes > cacheLimit - entry.bytes {
+            guard let victim = tail else { return }
+            if victim.key.layer == entry.key.layer && pinned.contains(victim.key.eid) { return }
+            unlink(victim)
+            cache.removeValue(forKey: victim.key)
+            cacheBytes -= victim.bytes
         }
-        if cacheBytes + len <= cacheLimit {
-            cache[Key(layer: layer, eid: eid)] = entry
-            cacheBytes += len
-            cachePeakBytes = max(cachePeakBytes, cacheBytes)
-        }
+        cache[entry.key] = entry
+        prepend(entry)
+        cacheBytes += entry.bytes
+        cachePeakBytes = max(cachePeakBytes, cacheBytes)
     }
 
-    /// Starts an asynchronous page-aligned `pread` into double-buffer `slot` (0 or 1) so NVMe runs concurrently with GPU.
-    func startPrefetch(layer: Int, eid: Int, slot: Int) -> PrefetchJob {
+    /// Only one read is outstanding. Its successor overlaps the current expert's Metal work.
+    func startPrefetch(layer: Int, eid: Int) -> PrefetchJob {
+        precondition(pending == nil)
         let info = manifest.layers[layer].experts[eid]
         let off = info.off!, len = info.len!
-        let want = min(bufferBytes, (len + manifest.page - 1) / manifest.page * manifest.page)
+        precondition(len > 0 && len <= scratch.count)
         let fd = fds[layer]
-        let bufAddr = UInt(bitPattern: buffers[slot])
-        let job = PrefetchJob(layer: layer, eid: eid, slot: slot, len: len)
+        let bufAddr = UInt(bitPattern: scratch.baseAddress!)
+        let job = PrefetchJob(layer: layer, eid: eid, len: len)
+        pending = job
         job.group.enter()
         ioQueue.async {
             let buf = UnsafeMutableRawPointer(bitPattern: bufAddr)!
             let started = CFAbsoluteTimeGetCurrent()
             var got = 0
             while got < len {
-                let r = pread(fd, buf + got, want - got, off_t(off + got))
+                let r = pread(fd, buf + got, len - got, off_t(off + got))
+                if r < 0 && errno == EINTR { continue }
                 precondition(r > 0, "short read of layer \(layer) expert \(eid)")
                 got += r
             }
@@ -391,26 +402,29 @@ public final class InklingSplitStore {
         return job
     }
 
-    /// Waits for `job`, wraps the read buffer into MLXArrays (copying out so `job.slot` is immediately reusable), and
-    /// optionally admits the entry into the LRU cache.
+    /// MLXArray copies the borrowed bytes before the scratch buffer becomes reusable.
     func finishPrefetch(_ job: PrefetchJob, admitToCache: Bool, pinned: Set<Int>) -> Entry {
+        precondition(pending === job)
         job.group.wait()
         stats.readSeconds += job.readSeconds
         stats.reads += 1
         stats.bytesRead += job.len
-        let entry = buildEntry(layer: job.layer, eid: job.eid, from: buffers[job.slot], len: job.len)
-        if admitToCache || cacheBytes + job.len <= cacheLimit {
-            insertCache(entry, layer: job.layer, eid: job.eid, pinned: pinned)
+        let entry = buildEntry(layer: job.layer, eid: job.eid, from: scratch.baseAddress!, len: job.len)
+        pending = nil
+        if admitToCache || cacheBytes + entry.bytes <= cacheLimit {
+            insertCache(entry, pinned: pinned)
         }
         return entry
     }
 
     /// Synchronous convenience fetch (kept for compatibility).
-    func fetch(layer: Int, eid: Int, pinned: Set<Int>) -> (Entry, cached: Bool) {
+    package func fetch(layer: Int, eid: Int, pinned: Set<Int>) -> (Entry, cached: Bool) {
         if let hit = lookupCached(layer: layer, eid: eid) {
             return (hit, true)
         }
-        let job = startPrefetch(layer: layer, eid: eid, slot: 0)
+        // Standalone fetches have no preceding batch lookup.
+        for sibling in pinned { _ = lookupCached(layer: layer, eid: sibling) }
+        let job = startPrefetch(layer: layer, eid: eid)
         return (finishPrefetch(job, admitToCache: true, pinned: pinned), false)
     }
 }
@@ -451,7 +465,7 @@ final class InklingInt8Embed: InklingEmbedding {
     }
 }
 
-final class InklingSplitMoE: InklingMoELayer {
+package final class InklingSplitMoE: InklingMoELayer {
     static let nvfp4Fid = 7
 
     private struct Format {
@@ -478,7 +492,7 @@ final class InklingSplitMoE: InklingMoELayer {
     private let guSlabByFid: [Int: InklingSplitStore.Side]
     private let dnSlabByFid: [Int: InklingSplitStore.Side]
 
-    init(layer: Int, arrays: [String: MLXArray], luts: [String: MLXArray], routerW: MLXArray, routerBias: MLXArray,
+    package init(layer: Int, arrays: [String: MLXArray], luts: [String: MLXArray], routerW: MLXArray, routerBias: MLXArray,
          cfg: Inkling2Config, store: InklingSplitStore) {
         self.layer = layer
         self.cfg = cfg
@@ -496,19 +510,20 @@ final class InklingSplitMoE: InklingMoELayer {
         var fmts: [Int: Format] = [:]
         var gu: [InklingSplitStore.Side] = []
         var dn: [InklingSplitStore.Side] = []
+        let hasKept = experts.contains(where: \.kept)
         for (fid, name, k, g, K, hmult) in InklingPackedMoE.idToFmt {
             if let lut = luts[name] { fmts[Int(fid)] = Format(k: k, g: g, K: K, hashMult: hmult, lut: lut) }
-            if let c = arrays["gu_\(name)_codes"], let s = arrays["gu_\(name)_scales"] {
+            if hasKept, let c = arrays["gu_\(name)_codes"], let s = arrays["gu_\(name)_scales"] {
                 gu.append(.init(fid: Int(fid), codes: c, scales: s, outer: nil))
             }
-            if let c = arrays["dn_\(name)_codes"], let s = arrays["dn_\(name)_scales"] {
+            if hasKept, let c = arrays["dn_\(name)_codes"], let s = arrays["dn_\(name)_scales"] {
                 dn.append(.init(fid: Int(fid), codes: c, scales: s, outer: nil))
             }
         }
-        if let c = arrays["gu_nvfp4_codes"], let s = arrays["gu_nvfp4_scales"], let o = arrays["gu_nvfp4_outer"] {
+        if hasKept, let c = arrays["gu_nvfp4_codes"], let s = arrays["gu_nvfp4_scales"], let o = arrays["gu_nvfp4_outer"] {
             gu.append(.init(fid: Self.nvfp4Fid, codes: c, scales: s, outer: o.asType(.float32)))
         }
-        if let c = arrays["dn_nvfp4_codes"], let s = arrays["dn_nvfp4_scales"], let o = arrays["dn_nvfp4_outer"] {
+        if hasKept, let c = arrays["dn_nvfp4_codes"], let s = arrays["dn_nvfp4_scales"], let o = arrays["dn_nvfp4_outer"] {
             dn.append(.init(fid: Self.nvfp4Fid, codes: c, scales: s, outer: o.asType(.float32)))
         }
         formats = fmts
@@ -668,7 +683,7 @@ final class InklingSplitMoE: InklingMoELayer {
         var keptEids: [Int] = []
         var cachedCold: [(eid: Int, entry: InklingSplitStore.Entry)] = []
         var uncachedEids: [Int] = []
-        var pinnedCached = Set<Int>()
+        let pinned = Set(groups.keys)
 
         for (e, grp) in groups {
             let m = grp.toks.count
@@ -678,7 +693,6 @@ final class InklingSplitMoE: InklingMoELayer {
             } else if let hit = store.lookupCached(layer: layer, eid: e) {
                 store.countCalls(m, cached: m)
                 cachedCold.append((e, hit))
-                pinnedCached.insert(e)
             } else {
                 // One disk read serves all `m` tokens in this chunk (extra m-1 uses are served without another read).
                 store.countCalls(m, cached: m - 1)
@@ -688,7 +702,7 @@ final class InklingSplitMoE: InklingMoELayer {
         uncachedEids.sort { (experts[$0].off ?? 0) < (experts[$1].off ?? 0) }
 
         // Start reading the first cold expert on the I/O thread while GPU computes all kept + cached experts.
-        var nextJob = uncachedEids.first.map { store.startPrefetch(layer: layer, eid: $0, slot: 0) }
+        var nextJob = uncachedEids.first.map { store.startPrefetch(layer: layer, eid: $0) }
 
         var accOut = MLXArray.zeros([N, H], dtype: .float32)
         var dispatched = 0
@@ -737,9 +751,9 @@ final class InklingSplitMoE: InklingMoELayer {
             let grp = groups[e]!
             let hasLast = grp.toks.last == Int32(N - 1)
             let admit = (isLoopLayer && grp.toks.count >= 3) || hasLast
-            let entry = store.finishPrefetch(job, admitToCache: admit, pinned: pinnedCached)
+            let entry = store.finishPrefetch(job, admitToCache: admit, pinned: pinned)
             if i + 1 < uncachedEids.count {
-                nextJob = store.startPrefetch(layer: layer, eid: uncachedEids[i + 1], slot: (i + 1) & 1)
+                nextJob = store.startPrefetch(layer: layer, eid: uncachedEids[i + 1])
             } else {
                 nextJob = nil
             }
@@ -763,7 +777,7 @@ final class InklingSplitMoE: InklingMoELayer {
         return accOut.reshaped(B, T, H)
     }
 
-    func callAsFunction(_ hiddenStates: MLXArray) -> MLXArray {
+    package func callAsFunction(_ hiddenStates: MLXArray) -> MLXArray {
         let B = hiddenStates.dim(0), T = hiddenStates.dim(1), H = hiddenStates.dim(2)
         let N = B * T
         let kTop = cfg.numExpertsPerTok
@@ -812,7 +826,7 @@ final class InklingSplitMoE: InklingMoELayer {
         }
         uncached.sort { (experts[$0.eid].off ?? 0) < (experts[$1.eid].off ?? 0) }
 
-        var nextJob = uncached.first.map { store.startPrefetch(layer: layer, eid: $0.eid, slot: 0) }
+        var nextJob = uncached.first.map { store.startPrefetch(layer: layer, eid: $0.eid) }
         let xRot = InklingKernels.rhtApplyIn(flat, signsF32: guSignsIn)
 
         var acc: MLXArray? = nil
@@ -838,7 +852,7 @@ final class InklingSplitMoE: InklingMoELayer {
             let job = nextJob!
             let entry = store.finishPrefetch(job, admitToCache: true, pinned: needed)
             if i + 1 < uncached.count {
-                nextJob = store.startPrefetch(layer: layer, eid: uncached[i + 1].eid, slot: (i + 1) & 1)
+                nextJob = store.startPrefetch(layer: layer, eid: uncached[i + 1].eid)
             } else {
                 nextJob = nil
             }
