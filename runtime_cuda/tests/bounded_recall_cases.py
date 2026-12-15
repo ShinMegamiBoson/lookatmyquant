@@ -2,7 +2,9 @@
 
 import subprocess
 import sys
+from collections import defaultdict
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +13,9 @@ import pytest
 
 from runtime_mlx._bounded_common import (
     Complements,
+    Edges,
+    FastNgramIndex,
+    TurnRoleIndex,
     _Replay,
     allocate_windows,
     bridge_gain,
@@ -18,7 +23,6 @@ from runtime_mlx._bounded_common import (
     dominant,
     exclude_seeds,
     first_seeds,
-    numerical_links,
     propagate,
     repair,
     select_diverse_blocks,
@@ -28,6 +32,7 @@ from runtime_mlx._bounded_common import (
 from runtime_mlx.bounded_kv_config import (
     BOUNDED_HELP,
     BoundedKVConfig,
+    TurnHeaders,
     depth_layer_groups,
     derive_role_replacements,
     format_replay_intervals,
@@ -38,11 +43,13 @@ from runtime_mlx.bounded_kv_config import (
     split_prompt_for_top_query,
 )
 
+ADAPTIVE_MODES = ("recall_qk", "recall_qk2", "recall_qk_8k", "recall_qk2_8k")
+
 
 def check_adaptive_session(session, monkeypatch, *, opening):
     cfg = session.cfg
     question = [12, 13, 14, 15, 16, 17, 18]
-    n = 3 * cfg.block_size + 157 if opening else 4369
+    n = 3 * cfg.block_size + 157 if opening else cfg.readout_window + 273
     doc = np.random.default_rng(42).integers(8, 90, size=n).tolist()
     for i in range(5, n - 32, 31):
         doc[i : i + 2] = [2, 95]
@@ -58,12 +65,21 @@ def check_adaptive_session(session, monkeypatch, *, opening):
     prompt, stats = [], {}
     step = session._step
 
-    def capture(cache, part, *, last):
-        prompt.extend(part)
+    decode = []
+
+    def capture(cache, part, *, last=True):
+        if not decode:
+            prompt.extend(part)
+        if last:
+            decode.append(cache)
         return step(cache, part, last=last)
 
     monkeypatch.setattr(session, "_step", capture)
-    assert len(list(session.stream_answer(ids, max_tokens=1, stats_out=stats, **options))) == 1
+    assert len(list(session.stream_answer(ids, max_tokens=3, stats_out=stats, **options))) == 3
+    assert len(decode) == 3 and all(cache is decode[0] for cache in decode)
+    assert decode[0] is not session.cache
+    assert all(f.window == cfg.readout_window for f in session._fields(decode[0]))
+    assert session._field(decode[0]).length == len(session.archived_ids) + len(prompt) + 2
     assert stats["recall_triggered"] and 2 <= stats["recall_hops"] <= 3
     assert 0 < stats["recall_peaks"] <= 96
     windows = stats["recall_intervals"]
@@ -106,6 +122,15 @@ class RecallCases:
     def test_import_isolation(self):
         source = f"import sys, {self.backend.__name__}; assert '{self.other_framework}' not in sys.modules"
         subprocess.run([sys.executable, "-c", source], check=True, cwd=Path(__file__).resolve().parents[2])
+
+    @pytest.mark.parametrize("alias", ADAPTIVE_MODES)
+    def test_adaptive_presets(self, alias):
+        cfg = parse_bounded_kv_config(alias)
+        assert cfg == parse_bounded_kv_config("bounded_" + alias)
+        assert cfg.mode in BOUNDED_HELP and cfg.mode == "bounded_" + alias
+        assert cfg.enable_recall and cfg.adaptive_recall and cfg.diverse_blocks
+        assert cfg.qk_bits == (2 if "qk2" in alias else 1)
+        assert (cfg.readout_window, cfg.replay_budget) == ((8192, 6144) if alias.endswith("_8k") else (4096, 3072))
 
     def test_modes_and_validation(self):
         for alias, bits, diverse in (("recall_qk", 1, True), ("recall_qk2", 2, True), ("recall_diverse", 0, True)):
@@ -191,7 +216,7 @@ class RecallCases:
         assert not trimmed_z_np(np.ones(16)).any()
         boundary = np.arange(81, dtype=np.float32)
         boundary[76:] += 100
-        bg = boundary[:76]
+        bg = boundary[:77]
         np.testing.assert_array_equal(trimmed_z_np(boundary), np.maximum((boundary - bg.mean()) / bg.std(), 0))
 
         eligible = np.arange(512) <= 400
@@ -254,21 +279,26 @@ class RecallCases:
         session.reverse_index = self.reverse(session.cfg)
         masks, queries, conditioned = [], [], []
 
-        def score(dense, heads, eligible, *, include_reverse=False, span_size=None):
-            if span_size == 128:
-                assert not include_reverse
-                np.testing.assert_array_equal(eligible, masks[-1].reshape(-1, 4).any(1))
-                return np.zeros(len(eligible))
-            assert include_reverse == (not masks)
-            masks.append(eligible.copy())
-            curve = np.zeros(128)
-            if len(masks) == 1:
-                curve[[*seeds, 40, 50]] = [12, 11, 10, 9]
-            elif len(masks) == 2:
-                curve[bridges] = strength
-            else:
-                curve[110] = 9
-            return curve
+        scans = []
+
+        def score(dense, heads, width, *specs, include_reverse=False):
+            scans.append(width)
+            results = []
+            for eligible, target, soft in specs:
+                curve = np.zeros(len(eligible))
+                if target == 128:
+                    np.testing.assert_array_equal(eligible, masks[-1].reshape(-1, 4).any(1))
+                elif not soft:
+                    assert include_reverse == (not masks)
+                    masks.append(eligible.copy())
+                    if len(masks) == 1:
+                        curve[[*seeds, 40, 50]] = [12, 11, 10, 9]
+                    elif len(masks) == 2:
+                        curve[bridges] = strength
+                    else:
+                        curve[110] = 9
+                results.append(curve)
+            return results
 
         monkeypatch.setattr(session, "_field", lambda cache: SimpleNamespace(n=512))
         monkeypatch.setattr(session, "_score_adaptive_hop", score)
@@ -277,7 +307,8 @@ class RecallCases:
         intervals, spans, meta = session._retrieve_adaptive(None, None, [12, 13], [20], {3, 4}, 3072)
         assert meta["recall_hops"] == len(masks) == hops
         assert len(queries) == hops - 1 and meta["recall_intervals"] == intervals
-        assert conditioned == [[12, 13], *queries]
+        assert conditioned == [[12, 13]]
+        assert scans == [16] + [32] * hops
         assert spans == sorted({i // 256 for lo, hi in intervals for i in range(lo, hi)})
         np.testing.assert_array_equal(masks[0], np.arange(128) < 112)
         np.testing.assert_array_equal(masks[1], exclude_seeds(masks[0], seeds, 8))
@@ -309,17 +340,17 @@ class RecallCases:
         active = np.flatnonzero(eligible)
         res = np.arange(64, dtype=np.float32)
         key = res[::-1]
-        monkeypatch.setattr(session.index, "robust_votes", lambda q, a, **kw: res[a])
-        monkeypatch.setattr(session.qk_index, "robust_votes", lambda q, a, **kw: key[a])
+        monkeypatch.setattr(session.index, "scan_votes", lambda q, w, specs: (res[specs[0][0]],))
+        monkeypatch.setattr(session.qk_index, "scan_votes", lambda q, w, specs: (key[specs[0][0]],))
         a, b = trimmed_z_np(res[active]), trimmed_z_np(key[active])
         c = trimmed_z_np(reverse.robust_votes(active))
-        scores = session._score_adaptive_hop(None, None, eligible, include_reverse=True)
+        (scores,) = session._score_adaptive_hop(None, None, 32, (eligible, 32, False), include_reverse=True)
         assert scores.argmax() == 41 and scores[5] == 0
         np.testing.assert_array_equal(scores[active], (a + b + c) / 3 + 0.5 * np.maximum(np.maximum(a, b), c))
-        followup = session._score_adaptive_hop(None, None, eligible)
+        (followup,) = session._score_adaptive_hop(None, None, 32, (eligible, 32, False))
         np.testing.assert_array_equal(followup[active], 0.5 * (a + b) + 0.5 * np.maximum(a, b))
         session.qk_index = None
-        single = session._score_adaptive_hop(None, None, eligible)
+        (single,) = session._score_adaptive_hop(None, None, 32, (eligible, 32, False))
         np.testing.assert_array_equal(single[active], 1.5 * a)
 
     @pytest.mark.parametrize("arch", ["gemma", "qwen"])
@@ -437,19 +468,132 @@ class RecallCases:
         assert dominant(hops, ranked, 8192, 3072, 1) == [(0, 2400), (4952, 5064), (7000, 7112)]
         assert dominant(hops, ranked, 8192, 160, 1) == [(1995, 2155)]
 
+    def test_turn_headers_clipping_and_counts(self):
+        class Template:
+            bos_token_id = 1
+            all_special_ids = (1, 13, 14, 15)
+
+            def __init__(self):
+                self.added_tokens_decoder = {11: SimpleNamespace(special=True)}
+                self.calls = 0
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.calls += 1
+                # A system preamble, shared delimiter and optional empty thought channel.
+                return [1, 11, 7, 3, 13, 11, 4, 3, 30, 13, 11, 5, 3, 14, 15, 40, 13]
+
+            def encode(self, text, **kwargs):
+                return {"A": [30], "B": [40], "\n": [3, 6], "\n[user]\n": [3, 4, 3], "\n[assistant]\n": [3, 5, 3]}[text]
+
+        tok = Template()
+        h = TurnHeaders.probe(tok)
+        assert h.user_open == (11, 4, 3) and h.assistant_open == (11, 5, 3)
+        cold = [60, 61, *h.user_open, 21, 22, 23, 13, *h.assistant_open, 14, 15, 31, 32, 33, 13]
+        turns = TurnRoleIndex(h, cold)
+        assert turns.internal and turns.nbytes < 1024 and tok.calls == 1
+        assert turns.turns == [(2, 5, 0), (9, 12, 1)]
+        assert turns.format_intervals([(6, 8)]) == [3, 4, 3, 22, 23]
+        assert turns.format_intervals([(15, 17)]) == [3, 5, 3, 32, 33]
+        assert turns.format_intervals([(3, 7)]) == [3, 4, 3, 21, 22]
+        assert turns.format_intervals([(2, 4)]) == [3, 4, 3]
+        assert turns.format_intervals([(3, 7)], preserve_roles=False) == [21, 22]
+        combined = turns.format_intervals([(15, 17), (0, 8), (3, 16)])
+        assert combined == [60, 61, 3, 4, 3, 21, 22, 23, 3, 6, 3, 5, 3, 3, 6, 3, 6, 31, 32, 33]
+        assert turns.format_intervals([(0, 17)], max_tokens=5) == combined[:5]
+        cases = [[], [(0, 3), (4, 7), (11, 14)], [(8, 10), (2, 6), (3, 9)]]
+        cases.extend([(a, b)] for a in range(len(cold)) for b in range(a + 1, len(cold) + 1))
+        for opts in ({}, {"preserve_roles": False}, {"legacy": True}):
+            for windows in cases:
+                assert turns.rendered_length(windows, **opts) == len(turns.format_intervals(windows, **opts))
+        turns.cold = None  # Measurement may use boundary offsets only.
+        assert turns.rendered_length([(0, 17)]) == len(combined)
+        history = TurnRoleIndex(h, cold * 80)
+        assert len(history.turns) == 160 and history.nbytes < 1024
+        for prefix in ([], [1, 11, 7, 3, 13]):
+            single = TurnRoleIndex(h, [*prefix, *h.user_open, 21, 22, 23])
+            assert not single.internal and single.format_intervals([(len(prefix) + 4, len(prefix) + 6)]) == [22, 23]
+        bare = TurnRoleIndex(object(), [21, 22])
+        assert not bare.internal and bare.format_intervals([(0, 2)]) == [21, 22]
+        wrapped = SimpleNamespace(
+            _tokenizer=SimpleNamespace(apply_chat_template=tok.apply_chat_template),
+            encode=tok.encode,
+            all_special_ids=(1, 11, 13, 14, 15),
+        )
+        assert TurnHeaders.probe(wrapped) == h
+        tok.apply_chat_template = lambda *args, **kwargs: [11, 13]
+        fallback = TurnRoleIndex(tok, [21, 13, 22])
+        assert not fallback.internal and fallback.format_intervals([(0, 3)]) == [21, 3, 6, 22]
+
+    def test_extended_growth_and_measured_core(self):
+        def allocate(budget, distributed=False):
+            return allocate_windows({30: 5}, 32768, budget_tokens=budget, distributed=distributed, readout_window=8192)[
+                0
+            ]
+
+        p = 30 * 32 + 20
+        assert allocate(128) == [(p - 32, p + 96)]
+        assert allocate(384) == [(p - 96, p + 288)]
+        assert allocate(6144, True) == [(p - 64, p + 384)]
+        values = dict.fromkeys(range(10, 970, 12), 1)
+        windows, count = allocate_windows(values, 32768, budget_tokens=6144, distributed=True, readout_window=8192)
+        assert count == len(windows) == 80
+        for (lo, hi), c in zip(windows, values, strict=True):
+            assert 64 <= hi - lo <= 448 and c * 32 + 20 - lo == min((hi - lo) // 4, 64)
+        mask = np.ones(1024, bool)
+        curve = np.zeros(1024)
+        curve[40] = 10
+        headers = TurnHeaders((1,), (2,), ((3, 4, 3), (3, 5, 3)), frozenset({1, 2}), (3,), {})
+        turns = TurnRoleIndex(headers, [7, 1] + [21] * 32766)
+        core = dominant([(curve, mask)], [40], 32768, 6144, 1, measure=turns.rendered_length)
+        assert core == [(480, 2880)] and turns.rendered_length(core) == 2403
+        tight = dominant([(curve, mask)], [40], 32768, 512, 1, measure=turns.rendered_length)
+        assert turns.rendered_length(tight) == 512 and tight[0][1] - tight[0][0] == 509
+
+    @pytest.mark.parametrize("window,concentrated,width", [(4096, False, 88), (8192, True, 96), (8192, False, 112)])
+    def test_repair_threshold_width_and_limits(self, window, concentrated, width):
+        cfg = BoundedKVConfig(readout_window=window)
+        n = 32768
+        turns = TurnRoleIndex(TurnHeaders((), (), (), frozenset(), (3,), {}), np.zeros(n, np.int32))
+        ctx = _Replay(turns, [7], cfg, lambda: pytest.fail("graph should be reused"))
+        mask = np.ones(n // 32, bool)
+        direct = np.zeros(len(mask))
+        graph = direct, Edges(np.empty(0, int), np.empty(0, int), np.empty(0))
+        used = 3072 if concentrated or window == 4096 else 6144
+        core = [(64, 64 + used)]
+        cap = window - 82
+
+        def plan(limit=cap):
+            return repair(ctx, core, [(np.zeros(len(mask)), mask)], limit, graph, concentrated=concentrated)
+
+        direct[300] = 0.349 / 1.8
+        assert plan() == core
+        direct[300] = 0.35 / 1.8
+        start = 300 * 32 - 24
+        assert plan() == [*core, (start, start + width)]
+        assert plan(used + width) == core
+        direct[300::13] = 1
+        windows = plan()
+        available = 1536 if window == 8192 else cap - used
+        assert len(windows) - 1 == available // (width + 1)
+        assert turns.rendered_length(windows) <= used + available
+
     def test_rare_sequences_and_two_hop_repair(self):
         ids = np.arange(2048, dtype=np.int32) + 110000
         ids[640:644] = ids[128:132]
         ids[1280:1284] = ids[648:652]
         ids[1600:1604] = ids[1540:1544]  # Near duplicates must not form a long-range link.
-        ctx = _Replay(ids, ids[128:132].tolist(), [7], set(), {})
+        query = ids[128:132].tolist()
+        headers = TurnHeaders((), (), (), frozenset(), (7,), {})
+        with np.errstate(over="raise"):
+            index = FastNgramIndex(ids)
+        ctx = _Replay(TurnRoleIndex(headers, ids), query, BoundedKVConfig(), lambda: index)
         mask = np.ones(64, bool)
         strength = np.zeros(64)
         strength[[4, 20, 50]] = 1
         with np.errstate(over="raise"):
-            direct, links = numerical_links(ctx, mask, strength)
+            direct, links = ctx.query_links(mask, strength)
         assert np.flatnonzero(direct).tolist() == [4, 20] and direct[4] == 4
-        assert not links[50] and [b for b, _ in links[20]] == [4, 40]
+        assert list(zip(links.edge_u, links.edge_v, strict=True)) == [(4, 20), (20, 40)]
         first = propagate(np.eye(64)[4], links, mask)
         assert first[40] == 0
         assert propagate(first, links, mask)[40] == pytest.approx(6.48)
@@ -459,6 +603,146 @@ class RecallCases:
         assert repair(ctx, initial, hops, 120) == initial
         assert repair(ctx, initial, hops, 205) == [*initial, (616, 704)]
         assert repair(ctx, initial, hops, 300) == [*initial, (616, 704), (1256, 1344)]
+
+    def test_vectorized_links_match_token_sequences(self):
+        # Compare the compressed postings to a literal enumeration of rare sequences.
+        rng = np.random.default_rng(42)
+        ids = rng.integers(0, 1 << 18, 4099, dtype=np.int32)
+        for start in range(180, len(ids) - 60, 157):
+            ids[start : start + 48] = ids[start - 120 : start - 72]
+        ids[::17] = 7
+        query = np.tile(ids[:180], 2)
+        n = (len(ids) + 31) // 32
+        mask = rng.random(n) > 0.1
+        initial = (rng.random(n) > 0.8) * rng.random(n)
+        source = np.maximum.reduce([w * np.pad(initial, 2)[i : i + n] for i, w in enumerate((0.45, 0.8, 1, 0.8, 0.45))])
+        expected, pairs = np.zeros(n), defaultdict(float)
+        for width, factor in enumerate((0.32, 1.0, 0.85, 0.5), 1):
+            positions = defaultdict(list)
+            for i in range(len(ids) - width + 1):
+                positions[tuple(ids[i : i + width])].append(i)
+            keys = {tuple(query[i : i + width]) for i in range(len(query) - width + 1)}
+            for key, places in positions.items():
+                if key in keys and len(places) <= (12 if width == 1 else 64):
+                    for p in places:
+                        expected[p // 32] += factor / np.sqrt(len(places))
+                if len(places) <= (5 if width == 1 else 10):
+                    for a, b in combinations(places, 2):
+                        u, v = a // 32, b // 32
+                        if b - a >= 96 and max(source[u], source[v]) > 0.045:
+                            pairs[u, v] += factor / np.sqrt(len(places) - 1)
+        idx = FastNgramIndex(ids)
+        direct, edges = idx.query_links(query, mask, initial)
+        np.testing.assert_allclose(direct, np.minimum(expected, 4) * mask, atol=1e-12, rtol=0)
+        assert list(zip(edges.edge_u, edges.edge_v, strict=True)) == sorted(pairs)
+        weights = [min(3.2, np.sqrt(pairs[p])) for p in sorted(pairs)]
+        np.testing.assert_allclose(edges.edge_w, weights, atol=1e-12, rtol=0)
+        assert all(t.offsets[-1] == len(t.spans) for t in idx.tables)
+        for values in (initial, np.ones(n), rng.random(n)):
+            votes = [[] for _ in range(n)]
+            for (u, v), weight in zip(sorted(pairs), weights, strict=True):
+                votes[u].append(values[v] * weight)
+                votes[v].append(values[u] * weight)
+            ordered = [sorted(row, reverse=True) for row in votes]
+            totals = np.array([row[0] + 0.4 * sum(row[1:5]) if row else 0 for row in ordered])
+            np.testing.assert_allclose(propagate(values, edges, mask), totals * mask, atol=1e-12, rtol=0)
+        tied = Edges(np.zeros(9, int), np.arange(1, 10), np.ones(9))
+        assert propagate(np.ones(10), tied, np.ones(10, bool))[0] == pytest.approx(2.6)
+
+    @pytest.mark.parametrize("pairs", [200, 300])
+    def test_speaker_labels_in_the_readout_branch(self, pairs):
+        session = self.session("gemma", parse_bounded_kv_config("recall_qk_8k"))
+        session.tokenizer = SimpleNamespace(
+            all_special_ids=(11, 12, 13),
+            encode=lambda text, **kw: {
+                "A": [30],
+                "B": [40],
+                "\n": [3],
+                "\n[user]\n": [3, 4, 3],
+                "\n[assistant]\n": [3, 5, 3],
+            }[text],
+            apply_chat_template=lambda *a, **kw: [11, 30, 13, 12, 40, 13],
+        )
+        doc = [11, 30, 13, 12, 40, 13] * pairs
+        question = [17, 19]
+        stats, prompt = {}, []
+        step = session._step
+
+        def capture(cache, ids, *, last):
+            prompt.extend(ids)
+            return step(cache, ids, last=last)
+
+        session._step = capture
+        stream = session.stream_answer(doc + question, explicit_query_start=len(doc), max_tokens=1, stats_out=stats)
+        assert len(list(stream)) == 1
+        expected = [3, 4, 3, 30, 3, 3, 5, 3, 40, 3] * pairs
+        assert prompt == expected + question and stats["recall_tokens"] == len(expected)
+        if pairs == 200:
+            assert session._turn_index.nbytes < 1024
+        else:
+            assert session._turn_index is None
+
+    def test_lazy_indexes_follow_the_archive(self):
+        session = self.session("qwen", parse_bounded_kv_config("recall_qk"))
+        session.archive(list(range(10, 81)))
+        assert session._turn_index is session._ngram_index is None
+        turns, graph = session._turns([3], {2, 95}), session._ngrams()
+        assert session._turns([3], {2, 95}) is turns and session._ngrams() is graph
+        for query in ([10, 11], [20, 21, 22]):
+            mask = np.ones(3, bool)
+            assert graph.query_links(query, mask, mask)[0].any()
+        session.archive([11, 12])
+        assert session._turn_index is session._ngram_index is None
+        assert session._turns([3], {2, 95}).length == session._ngrams().length == 73
+        assert session._turn_index is not turns and session._ngram_index is not graph
+        session.reset()
+        assert session._turn_index is session._ngram_index is None
+        session.archive([13] * 71)
+        assert not session._ngrams().direct([10, 11], np.ones(3, bool)).any()
+
+    @pytest.mark.parametrize("mode", ["recall_qk", "recall_qk2"])
+    def test_pooled_maxima_and_single_vector_transfers(self, mode, monkeypatch):
+        cfg = replace(parse_bounded_kv_config(mode), diverse_blocks=False)
+        eye = np.eye(cfg.bits, dtype=np.float32)
+        p = self.backend.Projection(0, self.array(eye[0] * 0), self.array(eye))
+        binary = self.session("gemma", cfg, (p, p)).index
+        keys = self.keys(cfg, [0, 1, 1])
+        n = 16384 + 37
+        rng = np.random.default_rng(23)
+        x = self.array(rng.standard_normal((n, cfg.bits)).astype(np.float32))
+        binary.append(range(n), (x, x))
+        keys.append(self.array(rng.standard_normal((2, 1, n, 16)).astype(np.float16)))
+        dense = (self.array(eye[:3]),) * 2
+        heads = self.array(rng.standard_normal((3, 2, 4, 16)).astype(np.float16))
+        negative = self.array(-np.arange(1, 8, dtype=np.float32)[None])
+        assert binary.pool_maxima(negative, 32, 128).tolist() == [[-1.0, -5.0]]
+        with pytest.raises(ValueError):
+            binary.pool_maxima(negative, 16, 24)
+        for index, queries in ((binary, dense), (keys, heads)):
+            batches = {width: list(index._pool_view(width)._maxima_batches(queries)) for width in (16, 32, 128)}
+            for width, target in ((16, 32), (32, 128)):
+                for fine, expected in zip(batches[width], batches[target], strict=True):
+                    pooled = index.pool_maxima(fine, width, target)
+                    assert pooled.shape == expected.shape
+                    assert np.asarray(pooled).tobytes() == np.asarray(expected).tobytes()
+                specs = [
+                    (np.arange((n + w - 1) // w)[1:], w, soft)
+                    for w, soft in ((width, True), (target, False), (target, True))
+                ]
+                transfers = []
+                convert = index._numpy
+
+                def record(x, transfers=transfers, convert=convert):
+                    transfers.append(x.shape)
+                    return convert(x)
+
+                with monkeypatch.context() as guard:
+                    guard.setattr(index, "_numpy", record)
+                    fused = index.scan_votes(queries, width, specs)
+                assert transfers == [(len(active),) for active, _, _ in specs]
+                for actual, (active, w, soft) in zip(fused, specs, strict=True):
+                    expected = index.robust_votes(queries, active, span_size=w, soft=soft)
+                    np.testing.assert_array_equal(actual, expected)
 
     @pytest.mark.parametrize("budget,window", [(99, 256), (256, 256), (28, 28)])
     def test_strict_replay_limit(self, budget, window):
@@ -473,7 +757,7 @@ class RecallCases:
             doc + question + suffix, explicit_query_start=len(doc), max_tokens=1, stats_out=stats
         )
         assert len(list(stream)) == 1
-        cap = min(budget, max(0, window - len(question) - len(suffix) - 32))
+        cap = min(budget, max(0, window - len(question) - max(32, len(suffix))))
         assert stats["recall_triggered"] and stats["recall_tokens"] <= cap
         assert bool(stats["recall_tokens"]) == bool(cap)
 
@@ -503,11 +787,14 @@ class RecallCases:
         session.index = SimpleNamespace(cold_ids=np.arange(8191), sink_skip=4)
         scans, queries = [], []
 
-        def score(dense, heads, mask, *, span_size=32, soft=False, include_reverse=False):
-            scans.append((span_size, soft))
-            curve = np.zeros(len(mask), np.float32)
-            curve[5::6] = 10
-            return curve * mask
+        def score(dense, heads, width, *specs, include_reverse=False):
+            scans.append(width)
+            outputs = []
+            for mask, _, _ in specs:
+                curve = np.zeros(len(mask), np.float32)
+                curve[5::6] = 10
+                outputs.append(curve * mask)
+            return outputs
 
         def query(ids, *, conditioned=False):
             queries.append((conditioned, len(ids)))
@@ -516,8 +803,7 @@ class RecallCases:
         monkeypatch.setattr(session, "_score_adaptive_hop", score)
         monkeypatch.setattr(session, "_project_query", query)
         windows, _, meta = session._retrieve_adaptive(None, None, [11], [3], set(), 3072)
-        assert scans[:2] == [(32, False), (128, False)]
-        assert scans.count((16, True)) == 3 and scans.count((32, True)) == 7
+        assert scans == [16, 32, 16, 16, 32, 32, 32]
         assert queries[0] == (True, 1) and len(queries) == 6
         assert all(not cached and size <= 193 for cached, size in queries[1:])
         assert 32 < meta["recall_peaks"] <= 96
@@ -530,7 +816,7 @@ class RecallCases:
         p = self.backend.Projection(0, self.array(eye[0] * 0), self.array(eye))
         session = self.session("gemma", cfg, (p, p))
         session.qk_index = self.keys(cfg)
-        n = 4205
+        n = cfg.readout_window + 109
         x = -np.ones((n, cfg.bits), np.float32)
         k = np.zeros((1, n, 1), np.float16)
         if not diffuse:
@@ -557,7 +843,9 @@ class RecallCases:
             return dense, heads
 
         session._project_query = project
-        intervals, _, meta = session._retrieve_adaptive(dense, heads, [21, 22], [3], {2, 95}, 3072, repair_limit=4050)
+        intervals, _, meta = session._retrieve_adaptive(
+            dense, heads, [21, 22], [3], {2, 95}, cfg.replay_budget, repair_limit=cfg.readout_window - 46
+        )
         assert before == (session.index.memory_bytes(), session.qk_index.memory_bytes())
         assert intervals and meta["recall_intervals"] == intervals
         if diffuse:
@@ -568,7 +856,7 @@ class RecallCases:
             assert any(lo <= 1347 < hi and hi - lo >= 2400 for lo, hi in intervals)
         return votes, intervals
 
-    @pytest.mark.parametrize("mode", ["recall_qk", "recall_qk2"])
+    @pytest.mark.parametrize("mode", ADAPTIVE_MODES)
     @pytest.mark.parametrize("diffuse", [False, True])
     def test_adaptive_archive(self, mode, diffuse):
         self._adaptive_archive(mode, diffuse)

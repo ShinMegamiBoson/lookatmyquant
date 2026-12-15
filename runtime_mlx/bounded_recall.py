@@ -15,6 +15,7 @@ from ._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    DeviceVotes,
     NoPEKeyIndex,
     RecallSession,
     ReverseAnchorIndex,
@@ -23,7 +24,6 @@ from ._bounded_common import (
     fork_native_layer,
     query_input,
     residual_layers,
-    robust_votes_np,
 )
 from ._bounded_common import (
     Projection as BaseProjection,
@@ -118,7 +118,12 @@ def span_scores(maxima, eligible, tau=2.5):
     return (p * weight[:, None]).sum(0)
 
 
-class _MLXOps:
+class _MLXOps(DeviceVotes):
+    _int32 = mx.int32
+    _float32 = mx.float32
+    _sqrt = staticmethod(mx.sqrt)
+    _round = staticmethod(mx.round)
+    _clip = staticmethod(mx.clip)
     _cat = staticmethod(mx.concatenate)
     _stack = staticmethod(mx.stack)
     _max = staticmethod(mx.max)
@@ -141,16 +146,16 @@ class _MLXOps:
     def _float(x):
         return x.astype(mx.float32)
 
-    def _robust_votes(self, maxima, active, *, soft=False):
-        if len(active) <= 1:
-            return np.zeros(len(active), np.float32)
-        x = mx.take(maxima, self._array(active, maxima), axis=1).astype(mx.float32)
-        # Choose the lower middle value for even populations on both backends.
+    @staticmethod
+    def _center_votes(maxima, active):
+        x = mx.take(maxima, active, axis=1).astype(mx.float32)
         mid = (len(active) - 1) // 2
-        centered = x - mx.sort(x, axis=-1)[:, mid : mid + 1]
-        mad = mx.sort(mx.abs(centered), axis=-1)[:, mid : mid + 1]
-        mx.eval(centered, mad)
-        return robust_votes_np(self._numpy(centered), self._numpy(mad), soft=soft)
+        d = x - mx.sort(x, axis=-1)[:, mid : mid + 1]
+        mad = mx.sort(mx.abs(d), axis=-1)[:, mid : mid + 1]
+        flat = (x.max(-1) - x.min(-1) <= 1e-6)[:, None]
+        # Release the sort workspace before building the softmax graph.
+        mx.eval(d, mad, flat)
+        return d, mad, flat
 
     @staticmethod
     def _pad(x, left, right, value):

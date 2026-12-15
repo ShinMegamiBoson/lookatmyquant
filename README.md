@@ -217,9 +217,11 @@ Use `bounded_emeans` or `bounded_stream` to choose the base cache explicitly. Fo
 | `bounded_recall_qk2` | Use two-bit keys for more precise attention matches | 295 | 1,601 |
 | `bounded_recall_diverse` | Favor distinct passages across 4,096-token blocks without storing attention keys | 1 | 1 |
 
-Both key modes compare 32-token matches with 128-token passages and check 16-token spans when matches are weak or numerous. They favor passages that gain relevance after an earlier match and use a graph of rare token ID sequences to link distant evidence.
+Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window takes more device memory during readout. The packed archive stays the same size.
 
-If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. It stores the opening keys plus two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the two key modes and 256 in other recall modes. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
+All four modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+
+If the question comes first, add `--anchor-query-tokens N` to `lamq generate` with any recall mode. Count the first N tokens of the user message, excluding the chat header. For raw input, count from the start of the prompt. The model scores passages against the opening question as it reads, then repeats the question after the retrieved passages. It stores the opening keys plus two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the four key modes and 256 in other recall modes. The server accepts `anchor_query_tokens` and the Python API accepts `explicit_query_end`.
 
 For ranked document slices, call `session.retrieve_blocks(query_ids, count=4)` on an archived recall session. Each pair gives a start offset and an exclusive end offset in document tokens. With `feedback=True`, the model rereads the best span from each selected block before choosing the next one.
 

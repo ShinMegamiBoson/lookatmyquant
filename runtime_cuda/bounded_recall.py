@@ -18,6 +18,7 @@ from runtime_mlx._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    DeviceVotes,
     NoPEKeyIndex,
     RecallSession,
     ReverseAnchorIndex,
@@ -26,7 +27,6 @@ from runtime_mlx._bounded_common import (
     fork_native_layer,
     query_input,
     residual_layers,
-    robust_votes_np,
 )
 from runtime_mlx._bounded_common import (
     Projection as BaseProjection,
@@ -109,7 +109,12 @@ def _sync(*xs):
         torch.cuda.synchronize(xs[0].device)
 
 
-class _TorchOps:
+class _TorchOps(DeviceVotes):
+    _int32 = torch.int32
+    _float32 = torch.float32
+    _sqrt = staticmethod(torch.sqrt)
+    _round = staticmethod(torch.round)
+    _clip = staticmethod(torch.clamp)
     _cat = staticmethod(torch.cat)
     _stack = staticmethod(torch.stack)
     _max = staticmethod(torch.amax)
@@ -127,14 +132,12 @@ class _TorchOps:
     def _numpy(x):
         return x.detach().cpu().numpy()
 
-    def _robust_votes(self, maxima, active, *, soft=False):
-        if len(active) <= 1:
-            return np.zeros(len(active), np.float32)
-        # Excluded columns must not influence the background or the row weights.
-        x = maxima.index_select(1, torch.as_tensor(active, device=maxima.device)).float()
-        centered = x - x.median(dim=-1, keepdim=True).values
-        mad = centered.abs().median(dim=-1, keepdim=True).values
-        return robust_votes_np(self._numpy(centered), self._numpy(mad), soft=soft)
+    @staticmethod
+    def _center_votes(maxima, active):
+        x = maxima.index_select(1, active).float()
+        d = x - x.median(dim=-1, keepdim=True).values
+        mad = d.abs().median(dim=-1, keepdim=True).values
+        return d, mad, (x.amax(-1) - x.amin(-1) <= 1e-6)[:, None]
 
     @staticmethod
     def _pad(x, left, right, value):

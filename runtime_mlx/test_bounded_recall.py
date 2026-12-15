@@ -6,7 +6,11 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from runtime_cuda.tests.bounded_recall_cases import RecallCases, check_adaptive_session
+from runtime_cuda.tests.bounded_recall_cases import (
+    ADAPTIVE_MODES,
+    RecallCases,
+    check_adaptive_session,
+)
 from runtime_mlx._bounded_common import (
     allocate_windows,
     collect_peaks,
@@ -126,7 +130,7 @@ class TestCompactRecall(RecallCases):
         return BoundedRecallSessionMLX(tiny(arch), Tokenizer(), cfg, projections)
 
 
-@pytest.mark.parametrize("mode", ["bounded_recall_qk", "bounded_recall_qk2"])
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
 def test_adaptive_session(arch, mode, monkeypatch):
     session = BoundedRecallSessionMLX(tiny(arch), Tokenizer(), parse_bounded_kv_config(mode))
@@ -181,7 +185,7 @@ def test_adaptive_cross_backend(index_backends, n, soft):
     assert selections[0] == selections[1]
 
 
-@pytest.mark.parametrize("mode", ["recall_qk", "recall_qk2"])
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
 @pytest.mark.parametrize("diffuse", [False, True])
 def test_multiscale_replay_cross_backend(index_backends, mode, diffuse):
     from runtime_cuda.tests.test_bounded_recall import TestCompactRecall as TorchRecall

@@ -15,7 +15,11 @@ from runtime_cuda.bounded_recall import (
     fit_projection,
     pack_signs,
 )
-from runtime_cuda.tests.bounded_recall_cases import RecallCases, check_adaptive_session
+from runtime_cuda.tests.bounded_recall_cases import (
+    ADAPTIVE_MODES,
+    RecallCases,
+    check_adaptive_session,
+)
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
     double_hadamard_basis_np,
@@ -115,12 +119,32 @@ class TestCompactRecall(RecallCases):
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-@pytest.mark.parametrize("mode", ["bounded_recall_qk", "bounded_recall_qk2"])
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
 @torch.no_grad()
 def test_adaptive_session(arch, mode, device, monkeypatch):
     session = BoundedRecallSessionTorch(tiny(arch, device), Tokenizer(), parse_bounded_kv_config(mode))
     check_adaptive_session(session, monkeypatch, opening=arch == "gemma")
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("soft", [False, True])
+def test_pooled_votes_match_native_log_softmax(device, soft):
+    x = torch.randn(17, 1031, generator=torch.Generator().manual_seed(14)).to(device)
+    x[1] = 1
+    x[:, 0] = -torch.inf
+    active = np.flatnonzero(np.arange(x.shape[1]) % 7)
+    actual = br._TorchOps()._robust_votes(x, active, soft=soft)
+    values = x.index_select(1, torch.as_tensor(active, device=device))
+    d = values - values.median(-1, keepdim=True).values
+    mad = d.abs().median(-1, keepdim=True).values
+    rms = d.square().mean(-1, keepdim=True).sqrt()
+    z = d / torch.maximum(1.4826 * mad, 0.25 * rms).clamp_min(1e-6)
+    logp = (2 * z.clamp(-10, 20)).log_softmax(-1)
+    kl = (logp.exp() * (logp + np.log(len(active)))).sum(-1).clamp_min(0)
+    weight, scale, floor = (kl.sqrt(), 5, 1.35) if soft else (kl.square(), 8, 2.5)
+    expected = (weight[:, None] * scale * torch.tanh(torch.relu(z - floor) / scale)).sum(0)
+    np.testing.assert_allclose(actual, expected.cpu().numpy(), rtol=0, atol=1e-4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires an NVIDIA device")
@@ -136,7 +160,7 @@ def test_adaptive_cuda_matches_cpu():
             return BoundedRecallSessionTorch(tiny(arch, "cuda"), Tokenizer(), cfg, projections)
 
     cpu, gpu = TestCompactRecall(), CUDA()
-    for mode in ("recall_qk", "recall_qk2"):
+    for mode in ADAPTIVE_MODES:
         for diffuse in (False, True):
             expected, windows = cpu._adaptive_archive(mode, diffuse)
             actual, selected = gpu._adaptive_archive(mode, diffuse)

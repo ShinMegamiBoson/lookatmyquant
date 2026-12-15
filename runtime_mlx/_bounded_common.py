@@ -6,17 +6,20 @@ import copy
 import math
 import time
 from array import array
+from bisect import bisect_left
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import numpy as np
 
 from .bounded_kv_config import (
+    LARGE_READOUT,
+    LARGE_REPLAY,
     BoundedKVConfig,
-    control_ids,
+    TurnHeaders,
     depth_layer_groups,
-    derive_role_replacements,
-    format_replay_intervals,
     format_replay_tokens,
     interleave_rankings,
     merge_intervals,
@@ -30,28 +33,79 @@ BLOCK = 16384
 _VOTE_ELEMENTS = 1 << 19
 
 
-def robust_votes_np(centered, mad, *, soft=False):
-    """Use the same float32 reduction order for pooled rows on both devices."""
-    rms = np.sqrt(np.square(centered).mean(axis=1, keepdims=True))
-    scale = np.maximum(np.maximum(1.4826 * mad, 0.25 * rms), 1e-6)
-    z = centered / scale
-    logp = np.clip(z, -10.0, 20.0) * 2.0
-    logp -= logp.max(axis=1, keepdims=True)
-    logp -= np.log(np.exp(logp).sum(axis=1, keepdims=True))
-    kl = np.maximum((np.exp(logp) * (logp + math.log(z.shape[1]))).sum(axis=1), 0)
-    kl[np.ptp(centered, axis=1) <= 1e-6] = 0
-    weight, cutoff, cap = (np.sqrt(kl), 1.35, 5.0) if soft else (np.square(kl), 2.5, 8.0)
-    excess = np.tanh(np.maximum(z - cutoff, 0.0) / cap)
-    return ((weight[:, None] * cap) * excess).sum(axis=0)
+class DeviceVotes:
+    """Keep pooling, row statistics and accumulation on the device until a complete vote vector is ready."""
+
+    def _sum_last(self, x):
+        # Use the same balanced reduction tree on both backends. A small error in
+        # the log normalizer otherwise gets amplified by squaring and summing.
+        n = x.shape[-1]
+        size = 1 << (n - 1).bit_length()
+        if size > n:
+            x = self._pad(x, 0, size - n, 0)
+        while size > 1:
+            size //= 2
+            x = x[..., :size] + x[..., size:]
+        return x
+
+    def _exp(self, x):
+        # Both exponentials have bounded, non-positive arguments. Reduce to
+        # |r| <= log(2)/2 before evaluating exp(r) with identical float32 ops.
+        k = self._round(x * math.log2(math.e))
+        hi = 0.693359375  # Exact leading part of log(2) for the integer product.
+        r = (x - k * hi) - k * (math.log(2) - hi)
+        p = 1 / math.factorial(8)
+        for i in range(7, 0, -1):
+            p = 1 / math.factorial(i) + r * p
+        return (1 + r * p) * (2.0**k)
+
+    def _log_normalizer(self, x):
+        # x >= 1 after max subtraction. Split x = 2**k * m with 1 <= m < 2.
+        # log(m) = 2 atanh((m - 1) / (m + 1)), whose argument is below 1/3.
+        bits = x.view(self._int32)
+        k = (bits >> 23) - 127
+        m = (bits - (k << 23)).view(self._float32)
+        y = (m - 1) / (m + 1)
+        square = y * y
+        p = 1 / 15
+        for i in range(13, 0, -2):
+            p = 1 / i + square * p
+        return self._float(k) * math.log(2) + 2 * y * p
+
+    def _vote_terms(self, maxima, active):
+        d, mad, flat = self._center_votes(maxima, active)
+        rms = self._sqrt(self._sum_last(d * d) / len(active))
+        scale = self._maximum(mad * 1.4826, rms * 0.25)
+        z = d / self._clip(scale, 1e-6, math.inf)
+        logits = 2 * self._clip(z, -10, 20)
+        logits = logits - self._max(logits, -1)[:, None]
+        # Expand log-softmax in KL so the same exponential serves both sums.
+        e = self._exp(logits)
+        total = self._sum_last(e)
+        kl = math.log(len(active)) - self._log_normalizer(total) + self._sum_last(e * logits) / total
+        return z, self._where(flat, 0, self._clip(kl, 0, math.inf))
+
+    def _vote_sum(self, z, kl, soft):
+        weight, scale, cutoff = (self._sqrt(kl), 5.0, 1.35) if soft else (kl * kl, 8.0, 2.5)
+        # tanh saturates at one in float32 by 10. Reuse the same exponential.
+        e = self._exp(-2 * self._clip((z - cutoff) / scale, 0, 10))
+        excess = (1 - e) / (1 + e)
+        return self._sum_last((weight * scale * excess).swapaxes(0, 1)).reshape(-1)
+
+    def _robust_votes(self, maxima, active, *, soft=False):
+        if len(active) <= 1:
+            return np.zeros(len(active), np.float32)
+        terms = self._vote_terms(maxima, self._array(active, maxima))
+        return self._numpy(self._vote_sum(*terms, soft))
 
 
 def trimmed_z_np(s):
     """Estimate the background without the strongest five percent of votes."""
     if len(s) <= 1:
         return np.zeros_like(s)
-    # The scoring tensors use a float32 quantile and a double-precision rank.
-    # Rounding the rank first can admit an extra background sample at a boundary.
-    bg = s[s <= np.quantile(s, float(np.float32(0.95)))]
+    # Include all ties at the lower 95th-percentile order statistic.
+    k = 95 * (len(s) - 1) // 100
+    bg = s[s <= np.partition(s, k)[k]]
     if len(bg) < 2:
         bg = s
     return np.maximum((s - bg.mean()) / max(bg.std(), 1e-6), 0.0)
@@ -126,41 +180,162 @@ def collect_peaks(hops, seeds, *, separation=3):
     return dict(list(chosen.items())[:32])
 
 
+class TurnRoleIndex:
+    """Index only changes of speaker and controls that affect rendered length."""
+
+    def __init__(self, tok_or_headers, cold_ids):
+        h = tok_or_headers if isinstance(tok_or_headers, TurnHeaders) else TurnHeaders.probe(tok_or_headers)
+        self.headers = h
+        # A persistent NumPy view would prevent the session from appending tokens.
+        self.cold = cold_ids if isinstance(cold_ids, array) else np.asarray(cold_ids, dtype=np.int32)
+        self.length = len(self.cold)
+        self._openings = h.user_open, h.assistant_open
+        code = "H" if self.length <= 65536 else "I"
+        self.starts = array(code)
+        # A single bit identifies a speaker. A population count gives the number
+        # of each header type between two binary searches.
+        roles = bytearray()
+        self._stray = array(code)
+        self._legacy_delta = None
+        self._has_stray = False
+        end = 0
+        for p in np.flatnonzero(np.isin(self.cold, list(h.controls))):
+            p = int(p)
+            if p < end:
+                continue
+            token = int(self.cold[p])
+            for role, opening in enumerate(self._openings):
+                if opening and token == opening[0] and tuple(self.cold[p : p + len(opening)]) == opening:
+                    self.starts.append(p)
+                    roles.append(role)
+                    end = p + len(opening)
+                    break
+            else:
+                self._has_stray = True
+                delta = len(h.legacy.get(token, h.separator)) - 1
+                if delta or len(h.separator) != 1:
+                    if self._legacy_delta is None and delta != len(h.separator) - 1:
+                        self._legacy_delta = array(
+                            "i", (i * (len(h.separator) - 1) for i in range(len(self._stray) + 1))
+                        )
+                    self._stray.append(p)
+                    if self._legacy_delta is not None:
+                        self._legacy_delta.append(self._legacy_delta[-1] + delta)
+        self._assistants = int.from_bytes(np.packbits(roles, bitorder="little").tobytes(), "little")
+        self.internal = bool(self.starts and self.starts[-1] > 0)
+        # A template can place a beginning-of-sequence token or system preamble
+        # before a lone user message. Neither introduces a second speaker.
+        if len(self.starts) == 1 and self.starts[0] == len(h.preamble) and not self._role(0):
+            self.internal = tuple(self.cold[: self.starts[0]]) != h.preamble
+
+    def _role(self, i):
+        return (self._assistants >> i) & 1
+
+    def _end(self, i):
+        return self.starts[i] + len(self._openings[self._role(i)])
+
+    @property
+    def turns(self):
+        return [(start, self._end(i), self._role(i)) for i, start in enumerate(self.starts)]
+
+    @property
+    def nbytes(self):
+        offsets = (self.starts, self._stray, self._legacy_delta)
+        return sum(len(a) * a.itemsize for a in offsets if a is not None) + (len(self.starts) + 7) // 8
+
+    def _ranges(self, intervals, tagged, legacy):
+        """Clip partial headers identically for measurement and final rendering."""
+        for lo, hi in merge_intervals(intervals):
+            if not 0 <= lo < hi <= self.length:
+                raise ValueError("Replay outside archive")
+            i = bisect_left(self.starts, lo)
+            j = bisect_left(self.starts, hi)
+            prefix = ()
+            if not legacy:
+                if i and (i == len(self.starts) or self.starts[i] != lo):
+                    if tagged:
+                        prefix = self.headers.tags[self._role(i - 1)]
+                    lo = max(lo, self._end(i - 1))
+                if j:
+                    hi = max(hi, self._end(j - 1))
+            yield lo, hi, i, j, prefix
+
+    def rendered_length(self, intervals, *, preserve_roles=True, legacy=False):
+        h = self.headers
+        legacy = legacy or not h.user_open
+        tagged = preserve_roles and self.internal
+        sep = len(h.separator)
+        if legacy:
+            changes = [len(h.legacy.get(opening[0], h.separator)) - 1 if opening else 0 for opening in self._openings]
+        else:
+            changes = [(len(h.tags[i]) if tagged else sep) - len(opening) for i, opening in enumerate(self._openings)]
+        total = 0
+        for lo, hi, i, j, prefix in self._ranges(intervals, tagged, legacy):
+            if total:
+                total += sep
+            assistants = ((self._assistants >> i) & ((1 << (j - i)) - 1)).bit_count()
+            total += hi - lo + len(prefix) + (j - i - assistants) * changes[0] + assistants * changes[1]
+            if self._stray:
+                a, b = bisect_left(self._stray, lo), bisect_left(self._stray, hi)
+                if legacy and self._legacy_delta is not None:
+                    total += self._legacy_delta[b] - self._legacy_delta[a]
+                else:
+                    total += (b - a) * (sep - 1)
+        return total
+
+    def format_intervals(self, intervals, *, preserve_roles=True, max_tokens=None, legacy=False):
+        h = self.headers
+        legacy = legacy or not h.user_open
+        tagged = preserve_roles and self.internal
+        result = []
+
+        def append(lo, hi):
+            tokens = self.cold[lo:hi].tolist()
+            if not self._has_stray and not (legacy and self.starts):
+                result.extend(tokens)
+                return
+            for token in tokens:
+                if token in h.controls:
+                    result.extend(h.legacy.get(token, h.separator) if legacy else h.separator)
+                else:
+                    result.append(token)
+
+        for lo, hi, i, j, prefix in self._ranges(intervals, tagged, legacy):
+            if result:
+                result.extend(h.separator)
+            result.extend(prefix)
+            if not legacy:
+                for k in range(i, j):
+                    append(lo, self.starts[k])
+                    result.extend(h.tags[self._role(k)] if tagged else h.separator)
+                    lo = self._end(k)
+            append(lo, hi)
+        return result if max_tokens is None else result[:max_tokens]
+
+
 @dataclass(frozen=True)
 class _Replay:
-    """A query and a view of the existing document. No token state survives the search."""
+    """Per-query inputs referencing the session's document indexes."""
 
-    cold_ids: np.ndarray
+    turns: TurnRoleIndex
     query_ids: list[int]
-    separator_ids: list[int]
-    special_ids: set[int]
-    role_replacements: dict[int, list[int]]
-    micro_span: int = BoundedKVConfig.micro_span
+    cfg: BoundedKVConfig
+    ngrams: Callable[[], FastNgramIndex]
 
-    def render(self, windows):
-        return format_replay_intervals(
-            self.cold_ids,
-            windows,
-            self.separator_ids,
-            special_ids=self.special_ids,
-            role_replacements=self.role_replacements,
-        )
-
-    def measure(self, windows):
-        if len(self.separator_ids) == 1 and all(len(ids) == 1 for ids in self.role_replacements.values()):
-            return _raw_cost(windows, 1)
-        return len(self.render(windows))
+    def query_links(self, mask, initial):
+        return self.ngrams().query_links(self.query_ids, mask, initial)
 
     def allocate(self, values, budget, *, points=None):
         return allocate_windows(
             values,
-            len(self.cold_ids),
-            micro_span=self.micro_span,
+            self.turns.length,
+            micro_span=self.cfg.micro_span,
             budget_tokens=budget,
-            separator_tokens=len(self.separator_ids),
-            measure=self.measure,
+            separator_tokens=len(self.turns.headers.separator),
+            measure=self.turns.rendered_length,
             distributed=points is not None,
             points=points,
+            readout_window=self.cfg.readout_window,
         )
 
 
@@ -191,68 +366,146 @@ def _raw_cost(windows, sep):
     return sum(b - a for a, b in windows) + max(0, len(windows) - 1) * sep
 
 
-def _fingerprints(x, width):
-    # Vector arithmetic wraps modulo 2**64, including four-token sequences.
-    x = np.asarray(x, dtype=np.uint64)
-    h = x[: max(0, len(x) - width + 1)].copy()
+def _fingerprints(ids, width):
+    """Unsigned polynomial fingerprints, including wraparound at 64 bits."""
+    size = max(0, len(ids) - width + 1)
+    hashes = np.asarray(ids[:size], dtype=np.uint64).copy()
     for j in range(1, width):
-        h = h * np.uint64(1_000_003) + x[j : j + len(h)]
-    return h.view(np.int64)
+        hashes *= np.uint64(1_000_003)
+        hashes += ids[j : j + size]
+    return hashes
 
 
-def numerical_links(ctx, mask, initial):
-    """Score rare query matches and link distant spans sharing short token sequences."""
-    ids = np.asarray(ctx.cold_ids, dtype=np.uint64)
-    q = np.asarray(ctx.query_ids, dtype=np.uint64)
-    m, micro = len(mask), ctx.micro_span
-    direct = np.zeros(m)
-    edges = {}
-    links = [[] for _ in range(m)]
-    if len(ids) < 16 or not m:
-        return direct, links
-    source = _spread(initial)
-    for width, factor in ((1, 0.32), (2, 1.0), (3, 0.85), (4, 0.5)):
-        h = _fingerprints(ids, width)
-        keys, inv, cnt = np.unique(h, return_inverse=True, return_counts=True)
-        inv = inv.reshape(-1)
-        freq = cnt[inv]
-        cap = 12 if width == 1 else 64
-        if len(q) >= width:
-            match = np.isin(keys, _fingerprints(q, width))[inv] & (freq <= cap)
-            pos = np.flatnonzero(match)
-            np.add.at(direct, pos // micro, factor / np.sqrt(freq[pos]))
-        cap = 5 if width == 1 else 10
-        pos = np.flatnonzero((freq >= 2) & (freq <= cap))
-        if not len(pos):
-            continue
-        order = pos[np.argsort(inv[pos], kind="stable")]
-        for offset in range(1, cap):
-            a, b = order[:-offset], order[offset:]
-            keep = (inv[a] == inv[b]) & (np.abs(a - b) >= 96)
-            a, b = a[keep], b[keep]
-            if not len(a):
+class Postings(NamedTuple):
+    keys: np.ndarray
+    offsets: np.ndarray
+    spans: np.ndarray
+    weights: np.ndarray
+
+
+class Edges(NamedTuple):
+    edge_u: np.ndarray
+    edge_v: np.ndarray
+    edge_w: np.ndarray
+
+
+class FastNgramIndex:
+    """Host-only postings and aggregated span pairs. No query enters the build."""
+
+    def __init__(self, cold_ids, micro_span=BoundedKVConfig.micro_span):
+        ids = np.asarray(cold_ids, dtype=np.uint64).reshape(-1)
+        self.length = len(ids)
+        self.nspans = math.ceil(self.length / micro_span)
+        self.tables = []
+        codes, weights = [], []
+        if len(ids) >= 16:
+            for width, factor in enumerate((0.32, 1.0, 0.85, 0.5), 1):
+                h = _fingerprints(ids, width)
+                order = h.argsort(kind="stable")
+                ordered = h[order]
+                starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
+                counts = np.diff(np.r_[starts, len(h)])
+                freq = np.repeat(counts, counts)
+                cap = 12 if width == 1 else 64
+                rare = counts <= cap
+                offsets = np.r_[0, counts[rare].cumsum()].astype(np.int32)
+                self.tables.append(
+                    Postings(
+                        ordered[starts[rare]],
+                        offsets,
+                        (order[freq <= cap] // micro_span).astype(np.int32),
+                        factor / np.sqrt(counts[rare]),
+                    )
+                )
+                cap = 5 if width == 1 else 10
+                keep = (freq >= 2) & (freq <= cap)
+                positions, keys, freq = order[keep], ordered[keep], freq[keep]
+                # A group has at most cap positions. Pair entire diagonals of
+                # the sorted posting list, never individual tokens in Python.
+                for shift in range(1, cap):
+                    a, b = positions[:-shift], positions[shift:]
+                    ok = (keys[:-shift] == keys[shift:]) & (b - a >= 96)
+                    u, v = a[ok] // micro_span, b[ok] // micro_span
+                    # Stable sorting keeps each pair in document order.
+                    codes.append((u.astype(np.uint64) << 32) | v.astype(np.uint64))
+                    weights.append(factor / np.sqrt(freq[:-shift][ok] - 1))
+        if codes:
+            keys, inverse = np.unique(np.concatenate(codes), return_inverse=True)
+            sums = np.bincount(inverse.ravel(), weights=np.concatenate(weights))
+        else:
+            keys, sums = np.empty(0, np.uint64), np.empty(0)
+        self.edge_u = (keys >> 32).astype(np.int32)
+        self.edge_v = (keys & ((1 << 32) - 1)).astype(np.int32)
+        self.edge_w = np.minimum(3.2, np.sqrt(sums))
+
+    @property
+    def nbytes(self):
+        return sum(x.nbytes for t in self.tables for x in t) + sum(
+            x.nbytes for x in (self.edge_u, self.edge_v, self.edge_w)
+        )
+
+    def direct(self, query_ids, mask):
+        q = np.asarray(query_ids, dtype=np.uint64)
+        direct = np.zeros(self.nspans)
+        for width, t in enumerate(self.tables, 1):
+            if len(q) < width:
+                break
+            h = np.unique(_fingerprints(q, width))
+            lookup = np.searchsorted(t.keys, h)
+            inside = lookup < len(t.keys)
+            matched = lookup[inside]
+            matched = matched[t.keys[matched] == h[inside]]
+            if not len(matched):
                 continue
-            u, v = a // micro, b // micro
-            useful = (source[u] > 0.045) | (source[v] > 0.045)
-            u, v, a = u[useful], v[useful], a[useful]
-            weights = factor / np.sqrt(freq[a] - 1)
-            for x, y, w in zip(u.tolist(), v.tolist(), weights.tolist(), strict=True):
-                key = (min(x, y), max(x, y))
-                edges[key] = edges.get(key, 0.0) + w
-    for (a, b), w in edges.items():
-        w = min(3.2, math.sqrt(w))
-        links[a].append((b, w))
-        links[b].append((a, w))
-    return np.minimum(direct, 4.0) * mask, links
+            starts = t.offsets[matched]
+            sizes = t.offsets[matched + 1] - starts
+            # Expand only the matched ranges of the compressed posting list.
+            ends = sizes.cumsum()
+            positions = np.arange(ends[-1]) + np.repeat(starts + sizes - ends, sizes)
+            np.add.at(direct, t.spans[positions], np.repeat(t.weights[matched], sizes))
+        return np.minimum(direct, 4.0) * mask
+
+    def query_links(self, query_ids, mask, initial):
+        source = _spread(initial)
+        active = (source[self.edge_u] > 0.045) | (source[self.edge_v] > 0.045)
+        return self.direct(query_ids, mask), Edges(self.edge_u[active], self.edge_v[active], self.edge_w[active])
 
 
 def propagate(source, links, mask):
-    result = np.zeros(len(mask))
-    for c, row in enumerate(links):
-        if row and mask[c]:
-            vals = sorted((source[j] * w for j, w in row), reverse=True)
-            result[c] = vals[0] + 0.4 * sum(vals[1:5])
-    return result
+    """Five parallel segmented maxima. Equal votes occupy distinct slots."""
+    u, v, w = links
+    dest = np.concatenate((u, v))
+    x = np.concatenate((source[v] * w, source[u] * w))
+    n = len(mask)
+    result = np.zeros(n)
+    remaining = np.full(n, 5)
+    for j in range(5):
+        if not len(x):
+            break
+        best = np.full(n, -np.inf)
+        np.maximum.at(best, dest, x)
+        winners = x == best[dest]
+        take = np.minimum(remaining, np.bincount(dest[winners], minlength=n))
+        best[take == 0] = 0
+        result += best * (0.4 * take + (0.6 if j == 0 else 0.0))
+        remaining -= take
+        keep = ~winners & (remaining[dest] > 0)
+        dest, x = dest[keep], x[keep]
+    return result * mask
+
+
+def _covered_bonus(links, covered):
+    u, v, w = links
+    weight = np.minimum(2.0, w)
+    return 0.42 * (
+        np.bincount(u, weights=weight * covered[v], minlength=len(covered))
+        + np.bincount(v, weights=weight * covered[u], minlength=len(covered))
+    )
+
+
+def _cost(windows, sep, measure):
+    raw = _raw_cost(windows, sep)
+    return raw if measure is None else max(raw, measure(windows))
 
 
 def allocate_windows(
@@ -265,13 +518,14 @@ def allocate_windows(
     measure=None,
     distributed=False,
     points=None,
+    readout_window=BoundedKVConfig.readout_window,
 ):
     """Place compact windows for diffuse matches or grow context around strong peaks."""
     sep, budget = separator_tokens, budget_tokens
+    extended = readout_window >= LARGE_READOUT
 
     def cost(windows):
-        raw = _raw_cost(windows, sep)
-        return raw if measure is None else max(raw, measure(windows))
+        return _cost(windows, sep, measure)
 
     centers = list(values)
     if distributed:
@@ -279,11 +533,14 @@ def allocate_windows(
 
     def interval(c, width):
         p = points[c] if points is not None else c * micro_span + min(20, micro_span - 1)
-        return max(0, p - width // 2), min(n, p + (width + 1) // 2)
+        back = min(width // 4, 64) if extended else width // 2
+        return max(0, p - back), min(n, p + width - back)
 
     gap = 5 if distributed else 32
-    width = 96
-    if distributed:
+    width = 128 if extended else 96
+    if distributed and extended:
+        width = max(64, min(128, (budget // max(len(centers), 1) - sep) // 4 * 4))
+    elif distributed:
         count = min(len(centers), max(1, budget // (48 + sep)))
         width = max(40, min(88, (budget // max(1, count) - sep - 2) // 4 * 4))
     windows, retained = [], []
@@ -295,7 +552,7 @@ def allocate_windows(
         elif not distributed:
             break
     while retained and cost(windows) > budget:
-        if distributed and width > 36:
+        if distributed and width > (64 if extended else 36):
             width -= 4
         else:
             retained.pop()
@@ -306,26 +563,31 @@ def allocate_windows(
     steps = dict.fromkeys(centers, 0)
     widths = dict.fromkeys(centers, width)
     used = cost(windows)
-    for _ in range(160):
-        if used >= budget:
-            break
+    rounds = 0
+    while used < budget and (extended or rounds < 160):
+        rounds += 1
         best = None
         current = _raw_cost(windows, sep)
         step = min(16 if distributed else 64, budget - used)
         i = 0
         for c in centers:
+            inc = step
             if distributed:
                 w = widths[c]
-                if w >= 256:
+                if extended:
+                    inc = min(step, 448 - w)
+                elif w >= 256:
                     continue
-                trial = merge_intervals(windows + [interval(c, w + step)], gap)
+                if inc <= 0:
+                    continue
+                trial = merge_intervals(windows + [interval(c, w + inc)], gap)
                 delta = _raw_cost(trial, sep) - current
                 if delta <= 0:
-                    widths[c] += step
+                    widths[c] += inc
                     continue
                 if delta > budget - used:
                     continue
-                priority = math.sqrt(max(0.001, values[c])) * step / ((w + 8) * delta)
+                priority = math.sqrt(max(0.001, values[c])) * inc / ((w + 8) * delta)
             else:
                 while i + 1 < len(windows) and c * micro_span >= windows[i][1]:
                     i += 1
@@ -339,20 +601,32 @@ def allocate_windows(
                 priority = max(0.001, values[c]) ** 2 / max(1, hi - lo)
             key = priority, values[c], -c
             if best is None or key > best[0]:
-                best = key, c, trial
+                best = key, c, trial, inc
         if best is None:
             break
-        _, c, trial = best
+        _, c, trial, inc = best
         length = cost(trial)
-        if length > budget:
+        if length > budget or (extended and length <= used):
             break
         windows, used = trial, length
         steps[c] += 1
-        widths[c] += step
+        widths[c] += inc
     return windows, len(retained)
 
 
-def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_span):
+def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_span, measure=None):
+    """Fit the core and satellites into the original budget, including speaker labels."""
+    cap = remaining = min(BoundedKVConfig.replay_budget, budget)
+    while remaining > 0:
+        windows = _dominant_plan(hops, ranked, n, remaining, sep, micro_span)
+        excess = _cost(windows, sep, measure) - cap
+        if excess <= 0:
+            return windows
+        remaining -= excess
+    return []
+
+
+def _dominant_plan(hops, ranked, n, budget, sep, micro_span):
     """Optimize a tapered core and the marginal benefit of separate supporting windows."""
     if not ranked or not n or budget <= 0:
         return []
@@ -414,10 +688,16 @@ def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_s
     return windows
 
 
-def repair(ctx, windows, hops, budget, graph=None):
-    """Spend remaining space on uncovered evidence reachable in one or two links."""
-    n, sep, micro = len(ctx.cold_ids), len(ctx.separator_ids), ctx.micro_span
-    used = max(_raw_cost(windows, sep), ctx.measure(windows))
+def repair(ctx, windows, hops, budget, graph=None, *, concentrated=False):
+    """Recover compact linked evidence, including separators and labels in the cap."""
+    n, sep = ctx.turns.length, len(ctx.turns.headers.separator)
+    micro = ctx.cfg.micro_span
+    measure = ctx.turns.rendered_length
+    used = _cost(windows, sep, measure)
+    forward = 64
+    if ctx.cfg.readout_window >= LARGE_READOUT:
+        budget = min(budget, used + 1536)
+        forward = 72 if concentrated else 88
     if not windows or budget - used < 40 or n < 256:
         return windows
     scores, mask = hops[0]
@@ -428,7 +708,7 @@ def repair(ctx, windows, hops, budget, graph=None):
     covered = np.zeros(len(mask), dtype=bool)
     for a, b in windows:
         covered |= (loc >= a) & (loc < b)
-    direct, links = graph if graph is not None else numerical_links(ctx, mask, strength)
+    direct, links = graph if graph is not None else ctx.query_links(mask, strength)
     source = _spread(strength) * (0.2 + 0.8 * covered) + 0.9 * direct
     linked = propagate(source, links, mask)
     evidence = 1.8 * direct + 0.24 * strength + linked
@@ -437,23 +717,24 @@ def repair(ctx, windows, hops, budget, graph=None):
     plan = windows
     for _ in range(32):
         current = _raw_cost(plan, sep)
+        bonus = _covered_bonus(links, covered)
         best = None
         for c in candidates:
             if covered[c]:
                 continue
-            a, b = max(0, micro * c - 24), min(n, micro * c + 64)
+            a, b = max(0, micro * c - 24), min(n, micro * c + forward)
             trial = merge_intervals(plan + [(a, b)], 6)
             delta = _raw_cost(trial, sep) - current
             if delta <= 0 or used + delta > budget:
                 continue
-            gain = evidence[c] + 0.42 * sum(min(2.0, w) for j, w in links[c] if covered[j])
+            gain = evidence[c] + bonus[c]
             key = gain / (delta + 24), gain, -c
             if best is None or key > best[0]:
                 best = key, c, trial, a, b
         if best is None:
             break
         _, c, trial, a, b = best
-        length = max(_raw_cost(trial, sep), ctx.measure(trial))
+        length = _cost(trial, sep, measure)
         covered[c] = True
         if length <= budget:
             plan, used = trial, length
@@ -461,50 +742,47 @@ def repair(ctx, windows, hops, budget, graph=None):
     return plan
 
 
-def diversified(session, ctx, dense, heads, conditioned, raw, mixed, mask, budget):
+def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, cached):
     """Localize diffuse or crowded evidence with softer votes and independent follow-ups."""
-    n, micro = len(ctx.cold_ids), ctx.micro_span
+    n, micro = ctx.turns.length, ctx.cfg.micro_span
     parts = 2 if micro % 2 == 0 else 1
     fine_width = micro // parts
-    starts = np.arange(0, n, fine_width)
-    fine_mask = np.repeat(mask, parts)[: len(starts)]
-    fine_mask &= np.minimum(starts + fine_width, n) > session.index.sink_skip
-    score_hop = session._score_adaptive_hop
-    fine = score_hop(dense, heads, fine_mask, span_size=fine_width, soft=True)
 
     def paired(x):
         return np.pad(x, (0, parts * len(mask) - len(x))).reshape(-1, parts).max(1)
 
-    soft = score_hop(dense, heads, mask, soft=True)
-    cached = score_hop(*conditioned, mask, soft=True)
     curves = [_normalize_evidence(x, mask) for x in (raw, mixed, soft, cached, paired(fine))]
     combined = np.mean(curves, axis=0) + 0.25 * np.max(curves, axis=0)
     padded = np.pad(combined, 2)
     score = combined + 0.09 * sum(padded[i : i + len(mask)] for i in range(5))
-    graph = numerical_links(ctx, mask, score)
+    graph = ctx.query_links(mask, score)
     direct, links = graph
     score += 0.52 * np.minimum(direct, 2.5)
     anchors = _peaks(score, mask, 6, separation=5)
     bridge, support = np.zeros_like(score), np.zeros_like(score)
     fine_bridge, linked = np.zeros_like(fine), []
     for i, c in enumerate(anchors[:5]):
-        snippet = ctx.render([(max(0, c * micro - 56), min(n, c * micro + 104))])
+        snippet = ctx.turns.format_intervals([(max(0, c * micro - 56), min(n, c * micro + 104))])
         valid = exclude_seeds(mask, [c], 4)
         if not snippet or valid.sum() < 2:
             continue
         state = session._project_query(snippet[: min(192, budget)] + ctx.query_ids)
-        gain = bridge_gain(soft, score_hop(*state, valid, soft=True), valid)
+        if i < 2:
+            valid_fine = np.repeat(valid, parts)[: len(fine)] & fine_mask
+            updated, detail = session._score_adaptive_hop(
+                *state, fine_width, (valid, micro, True), (valid_fine, fine_width, True)
+            )
+            fine_bridge = np.maximum(
+                fine_bridge, _normalize_evidence(bridge_gain(fine, detail, valid_fine), valid_fine)
+            )
+        else:
+            (updated,) = session._score_adaptive_hop(*state, micro, (valid, micro, True))
+        gain = bridge_gain(soft, updated, valid)
         contrast = _normalize_evidence(gain, valid)
         weight = 1.0 if i < 2 else 0.75
         bridge = np.maximum(bridge, weight * contrast)
         support += np.minimum(contrast, 2) * weight
         linked.extend(_peaks(gain, valid, 6, separation=2, avoid=linked, distance=2))
-        if i < 2:
-            valid_fine = np.repeat(valid, parts)[: len(fine)] & fine_mask
-            detail = score_hop(*state, valid_fine, span_size=fine_width, soft=True)
-            fine_bridge = np.maximum(
-                fine_bridge, _normalize_evidence(bridge_gain(fine, detail, valid_fine), valid_fine)
-            )
     detail = _normalize_evidence(fine, fine_mask) + 0.65 * fine_bridge
     score += 0.78 * bridge + 0.14 * support + 0.20 * paired(detail)
     source = _spread(_normalize_evidence(score, mask)) + direct
@@ -727,16 +1005,48 @@ class _SpanIndex:
         view._schedule = schedule
         return view
 
-    def _vote_rows(self, maxima, active, *, soft=False):
-        # Each query row has its own background. Only its final votes are additive.
-        self._realize(maxima)
-        step = max(1, _VOTE_ELEMENTS // max(1, len(active)))
-        if len(maxima) <= step:
-            return self._robust_votes(maxima, active, soft=soft)
-        votes = np.zeros(len(active), np.float32)
-        for start in range(0, len(maxima), step):
-            votes += self._robust_votes(maxima[start : start + step], active, soft=soft)
-        return votes
+    def pool_maxima(self, maxima, width, target):
+        """Pool before masking, with no votes from the incomplete final span's padding."""
+        if width <= 0 or target < width or target % width:
+            raise ValueError("Expected an integer multiple of the scan width")
+        return maxima if width == target else self._pool(maxima, target // width)
+
+    def _reduce_maxima(self, batches, width, requests):
+        # Requests sharing an active set and resolution also share the median,
+        # scale and softmax. Only the weight and excess differ for soft votes.
+        groups = {}
+        totals = [None] * len(requests)
+        for i, (active, target, _) in enumerate(requests):
+            if len(active) > 1:
+                groups.setdefault((target, id(active)), []).append(i)
+        if groups:
+            step = max(1, _VOTE_ELEMENTS // max(len(active) for active, _, _ in requests))
+            columns = {}
+            for maxima in batches:
+                self._realize(maxima)
+                for start in range(0, len(maxima), step):
+                    rows = maxima[start : start + step]
+                    for key, indices in groups.items():
+                        target, _ = key
+                        if key not in columns:
+                            columns[key] = self._array(requests[indices[0]][0], rows)
+                        pooled = self.pool_maxima(rows, width, target)
+                        terms = self._vote_terms(pooled, columns[key])
+                        for i in indices:
+                            votes = self._vote_sum(*terms, requests[i][2])
+                            totals[i] = votes if totals[i] is None else totals[i] + votes
+                        self._realize(*(totals[i] for i in indices))
+        return tuple(
+            np.zeros(len(active), np.float32) if total is None else self._numpy(total)
+            for total, (active, _, _) in zip(totals, requests, strict=True)
+        )
+
+    def scan_votes(self, queries, width, requests):
+        batches = self._pool_view(width)._maxima_batches(queries)
+        return self._reduce_maxima(batches, width, requests)
+
+    def robust_votes(self, queries, active, *, span_size, soft=False):
+        return self.scan_votes(queries, span_size, [(active, span_size, soft)])[0]
 
     def _pool(self, sim, size, *, skip=0, offset=0):
         n = sim.shape[-1]
@@ -859,17 +1169,14 @@ class BinaryIndex(_SpanIndex):
         query = tuple(self._numpy(self._dense(q)) for q in queries)
         return block, self._numpy(scores), query
 
-    def robust_votes(self, queries, active, *, span_size, soft=False):
-        view = self._pool_view(span_size)
-        step = max(1, _VOTE_ELEMENTS // max(view.spans, view.page_size))
+    def _maxima_batches(self, queries):
+        step = max(1, _VOTE_ELEMENTS // max(self.spans, min(len(self._ids), self.page_size), 1))
         if sum(map(len, queries)) <= step:
-            maxima = self._cat([view._maxima(q, i, self.sink_skip) for i, q in enumerate(queries)])
-            return self._vote_rows(maxima, active, soft=soft)
-        votes = np.zeros(len(active), np.float32)
+            yield self._cat([self._maxima(q, i, self.sink_skip) for i, q in enumerate(queries)])
+            return
         for i, q in enumerate(queries):
             for start in range(0, len(q), step):
-                votes += self._vote_rows(view._maxima(q[start : start + step], i, self.sink_skip), active, soft=soft)
-        return votes
+                yield self._maxima(q[start : start + step], i, self.sink_skip)
 
     def append(self, token_ids, residuals):
         if len(residuals) != 2 or any(len(x) != len(token_ids) for x in residuals):
@@ -1044,19 +1351,19 @@ class NoPEKeyIndex(_SpanIndex):
             [self._owner_maxima(i, q) for i in self.groups for q in self._owner_queries(query_nope_heads, i)]
         )
 
-    def robust_votes(self, query_nope_heads, active, *, span_size, soft=False):
+    def scan_votes(self, queries, width, requests):
         self.finalize_calibration()
-        view = self._pool_view(span_size)
-        votes = np.zeros(len(active), np.float32)
+        return super().scan_votes(queries, width, requests)
+
+    def _maxima_batches(self, query_nope_heads):
         for owner, pages in self._pages.items():
             # A shared owner can have many query layers. Limit pooled half-precision
             # rows to 4 MiB, then reduce them in smaller float32 batches.
-            columns = sum(math.ceil(page[0].shape[1] / span_size) for page in pages)
+            columns = sum(math.ceil(page[0].shape[1] / self.span_size) for page in pages)
             heads = self.rotations[owner].shape[0]
             step = max(1, 4 * _VOTE_ELEMENTS // (heads * max(columns, self.page_size)))
             for q in self._owner_queries(query_nope_heads, owner, step):
-                votes += self._vote_rows(view._owner_maxima(owner, q), active, soft=soft)
-        return votes
+                yield self._owner_maxima(owner, q)
 
     def score_spans(self, query_nope_heads, eligible, *, block_size=None):
         maxima = self._span_maxima(query_nope_heads)
@@ -1124,7 +1431,9 @@ class ReverseAnchorIndex(_SpanIndex):
 
     def robust_votes(self, active):
         if self.length:
-            return self._vote_rows(self._cat(self._maxima(), 1), active)
+            return self._reduce_maxima(
+                [self._cat(self._maxima(), 1)], self._span_size, [(active, self._span_size, False)]
+            )[0]
         return None
 
     def score_spans(self, eligible):
@@ -1176,6 +1485,7 @@ class RecallSession:
     """Archive only the reusable body. Replay and generation belong to a private branch."""
 
     def reset(self, *, opening=(), query_prefix_skip=0):
+        self._ngram_index = self._turn_index = None
         self.cache = self._fresh_cache()
         self.archived_ids = []
         self.opening = list(opening)
@@ -1229,13 +1539,9 @@ class RecallSession:
     def _archive_step(self, part, observe):
         return self._capture_chunk(self.cache, part, observe)
 
-    def _query_with_cache(self, ids):
-        """Capture a continuation on a private branch, without inserting a second BOS."""
-        if not len(ids):
-            raise ValueError("A cache-conditioned query cannot be empty")
+    def _readout_branch(self, prompt_length):
         branch = self._fork()
-        position = len(self.archived_ids)
-        room = max(0, self.cfg.readout_window - len(ids))
+        room = max(0, self.cfg.readout_window - prompt_length)
         for field in self._fields(branch):
             # A fork stores its ring in chronological order. Retain the newest prefix
             # tokens that fit, without moving the absolute position of the query.
@@ -1244,6 +1550,15 @@ class RecallSession:
                     for x in field.tail:
                         x[..., :room, :] = field._clone(x[..., field.n - room : field.n, :])
                 field.n = room
+        return branch
+
+    def _query_with_cache(self, ids):
+        """Capture a continuation on a private branch, without inserting a second BOS."""
+        if not len(ids):
+            raise ValueError("A cache-conditioned query cannot be empty")
+        branch = self._readout_branch(len(ids))
+        position = len(self.archived_ids)
+        for field in self._fields(branch):
             field.decode_limit = position + len(ids)
         obs = self._observe(queries=self.qk_index is not None, keys=False)
         chunks = [
@@ -1276,6 +1591,8 @@ class RecallSession:
         return self._chunks(ids, size, len(self.archived_ids), self._field(self.cache))
 
     def archive(self, token_ids, chunk_size=512):
+        if len(token_ids):
+            self._ngram_index = self._turn_index = None
         for part in self._archive_chunks(token_ids, chunk_size):
             obs = self._observe(queries=self.reverse_index is not None, keys=self.qk_index is not None)
             residuals = self._archive_step(part, obs)
@@ -1342,33 +1659,66 @@ class RecallSession:
         hops = self.index.chain(dense, exact_recent_len=recent, rank=rank)
         return sorted(i for hop in hops for i in hop)
 
-    def _role_replacements(self):
+    def _turn_headers(self):
         cached = getattr(self, "_role_cache", None)
         if cached is None or cached[0] is not self.tokenizer:
-            self._role_cache = self.tokenizer, derive_role_replacements(self.tokenizer)
+            self._role_cache = self.tokenizer, TurnHeaders.probe(self.tokenizer)
         return self._role_cache[1]
+
+    def _role_replacements(self):
+        return self._turn_headers().legacy
+
+    def _ngrams(self):
+        if self._ngram_index is None or self._ngram_index.length != len(self.index.cold_ids):
+            self._ngram_index = FastNgramIndex(self.index.cold_ids, self.cfg.micro_span)
+        return self._ngram_index
+
+    def _turns(self, newline, special_ids):
+        headers = self._turn_headers()
+        if tuple(newline) != headers.separator or not headers.controls.issuperset(special_ids):
+            headers = replace(headers, separator=tuple(newline), controls=headers.controls.union(special_ids))
+        cold = getattr(self.index, "_ids", self.index.cold_ids)
+        index = self._turn_index
+        if index is None or index.length != len(cold) or index.headers != headers:
+            self._turn_index = TurnRoleIndex(headers, cold)
+        return self._turn_index
 
     def _project_query(self, ids, *, conditioned=False):
         hidden, heads = self._query_with_cache(ids) if conditioned else self._query(ids)
         return self.index.project(hidden), heads
 
-    def _score_adaptive_hop(self, dense, heads, eligible, *, span_size=None, soft=False, include_reverse=False):
-        active = np.flatnonzero(eligible)
-        scores = np.zeros(len(eligible), np.float32)
-        if len(active) > 1:
-            width = self.cfg.micro_span if span_size is None else span_size
-            signals = [trimmed_z_np(self.index.robust_votes(dense, active, span_size=width, soft=soft))]
-            if self.qk_index is not None:
-                signals.append(trimmed_z_np(self.qk_index.robust_votes(heads, active, span_size=width, soft=soft)))
-            if include_reverse and self.reverse_index is not None and self.reverse_index.length:
-                signals.append(trimmed_z_np(self.reverse_index.robust_votes(active)))
-            scores[active] = np.mean(signals, axis=0) + 0.5 * np.max(signals, axis=0)
-        return scores
+    def _score_adaptive_hop(self, dense, heads, width, *specs, include_reverse=False):
+        """Score all requested masks, widths and vote modes in one pass over each archive."""
+        columns = {}
+        for mask, _, _ in specs:
+            if id(mask) not in columns:
+                columns[id(mask)] = np.flatnonzero(mask)
+        requests = [(columns[id(mask)], target, soft) for mask, target, soft in specs]
+        votes = [self.index.scan_votes(dense, width, requests)]
+        if self.qk_index is not None:
+            votes.append(self.qk_index.scan_votes(heads, width, requests))
+        outputs = []
+        for i, (mask, target, soft) in enumerate(specs):
+            scores = np.zeros(len(mask), np.float32)
+            active = columns[id(mask)]
+            if len(active) > 1:
+                signals = [trimmed_z_np(channel[i]) for channel in votes]
+                if (
+                    include_reverse
+                    and not soft
+                    and target == self.cfg.micro_span
+                    and self.reverse_index is not None
+                    and self.reverse_index.length
+                ):
+                    signals.append(trimmed_z_np(self.reverse_index.robust_votes(active)))
+                scores[active] = np.mean(signals, axis=0) + 0.5 * np.max(signals, axis=0)
+            outputs.append(scores)
+        return tuple(outputs)
 
     def _retrieve_adaptive(self, dense, heads, query, newline, special_ids, budget_tokens, *, repair_limit=None):
         micro = self.cfg.micro_span
-        ctx = _Replay(self.index.cold_ids, query, newline, special_ids, self._role_replacements(), micro)
-        n = len(ctx.cold_ids)
+        ctx = _Replay(self._turns(newline, special_ids), query, self.cfg, self._ngrams)
+        n = ctx.turns.length
         if repair_limit is None:
             repair_limit = budget_tokens
 
@@ -1392,20 +1742,38 @@ class RecallSession:
         group = math.gcd(4, *(getattr(i, "page_size", 4 * micro) // micro for i in (self.index, self.qk_index)))
         hops, tokens = [], query
         for hop in range(3):
-            if hop:
-                dense, heads = self._project_query(tokens)
-            raw = self._score_adaptive_hop(
-                dense, heads, eligible, include_reverse=hop == 0 and self.reverse_index is not None
-            )
-            conditioned = self._project_query(tokens, conditioned=True)
             broad = np.logical_or.reduceat(eligible, np.arange(0, len(eligible), group))
-            wide = self._score_adaptive_hop(*conditioned, broad, span_size=micro * group)
+            narrow_spec = (eligible, micro, False)
+            wide_spec = (broad, micro * group, False)
+            if hop == 0:
+                # Reduce both vote modes while the short query's rows are resident.
+                # Only the small score vectors survive the first pair of scans.
+                parts = 2 if micro % 2 == 0 else 1
+                fine_width = micro // parts
+                starts = np.arange(0, n, fine_width)
+                fine_mask = np.repeat(eligible, parts)[: len(starts)]
+                fine_mask &= np.minimum(starts + fine_width, n) > self.index.sink_skip
+                soft_spec = (eligible, micro, True)
+                raw, soft, fine = self._score_adaptive_hop(
+                    dense,
+                    heads,
+                    fine_width,
+                    narrow_spec,
+                    soft_spec,
+                    (fine_mask, fine_width, True),
+                    include_reverse=self.reverse_index is not None,
+                )
+                wide, cached = self._score_adaptive_hop(
+                    *self._project_query(query, conditioned=True), micro, wide_spec, soft_spec
+                )
+            else:
+                raw, wide = self._score_adaptive_hop(*self._project_query(tokens), micro, narrow_spec, wide_spec)
             scores = np.where(eligible, 0.75 * raw + 0.25 * np.repeat(wide, group)[: len(raw)], 0)
             if hop == 0:
                 high = _peaks(scores, eligible, 80, max(4.5, 0.25 * scores.max()))
                 if max(scores.max(), raw.max()) < 5 or len(high) > 28:
                     windows, count, evidence, graph = diversified(
-                        self, ctx, dense, heads, conditioned, raw, scores, eligible, budget_tokens
+                        self, ctx, raw, scores, eligible, budget_tokens, fine_mask, fine, soft, cached
                     )
                     windows = repair(ctx, windows, evidence, repair_limit, graph)
                     return finish(windows, count, len(evidence))
@@ -1426,7 +1794,7 @@ class RecallSession:
                 break
             snippets = []
             for c in centers:
-                snippet = ctx.render([(max(0, c * micro - 40), min(n, c * micro + 88))])
+                snippet = ctx.turns.format_intervals([(max(0, c * micro - 40), min(n, c * micro + 88))])
                 if snippet:
                     snippets.extend(snippet)
                     snippets.extend(newline)
@@ -1434,12 +1802,17 @@ class RecallSession:
 
         values = collect_peaks(hops, seeds)
         ranked = sorted(values, key=values.get, reverse=True)
-        if ranked and values[ranked[0]] >= 5 and (len(ranked) == 1 or values[ranked[0]] > 2 * values[ranked[1]]):
-            windows = dominant(hops, ranked, n, budget_tokens, len(newline), micro_span=micro)
+        concentrated = bool(
+            ranked and values[ranked[0]] >= 5 and (len(ranked) == 1 or values[ranked[0]] > 2 * values[ranked[1]])
+        )
+        if concentrated:
+            windows = dominant(
+                hops, ranked, n, budget_tokens, len(newline), micro_span=micro, measure=ctx.turns.rendered_length
+            )
             count = sum(any(lo <= c * micro < hi for lo, hi in windows) for c in ranked)
         else:
             windows, count = ctx.allocate(values, budget_tokens)
-        return finish(repair(ctx, windows, hops, repair_limit), count, len(hops))
+        return finish(repair(ctx, windows, hops, repair_limit, concentrated=concentrated), count, len(hops))
 
     def _feedback(self, ids, summary, previous):
         prefix = int(ids[0] == self._bos)
@@ -1566,9 +1939,10 @@ class RecallSession:
             self._sync()
             search = time.perf_counter()
             if cfg.adaptive_recall:
-                limit = max(0, cfg.readout_window - len(query) - len(suffix) - 32)
+                limit = max(0, cfg.readout_window - len(query) - max(32, len(suffix)))
                 budget = min(cfg.replay_budget, limit)
-                repair_limit = limit if cfg.replay_budget == BoundedKVConfig.replay_budget else budget
+                normal = LARGE_REPLAY if cfg.readout_window >= LARGE_READOUT else BoundedKVConfig.replay_budget
+                repair_limit = limit if cfg.replay_budget == normal else budget
             dense = heads = None
             if not cfg.adaptive_recall or (budget and len(body) > repair_limit and len(body) >= 16):
                 hidden, heads = self._opening_query if opening else self._query(query)
@@ -1576,20 +1950,18 @@ class RecallSession:
                 self._sync(*dense)
             scan = time.perf_counter()
             if cfg.adaptive_recall:
-                newline = list(self.tokenizer.encode("\n", add_special_tokens=False))
-                special_ids = control_ids(self.tokenizer)
+                headers = self._turn_headers()
+                newline, special_ids = headers.separator, headers.controls
                 intervals, spans, meta = self._retrieve_adaptive(
                     dense, heads, query, newline, special_ids, budget, repair_limit=repair_limit
                 )
                 end = time.perf_counter()
                 stats.update(meta)
-                replay = format_replay_intervals(
-                    self.index.cold_ids,
-                    intervals,
-                    newline,
-                    special_ids=special_ids,
-                    role_replacements=self._role_replacements(),
-                )[:repair_limit]
+                replay = self._turn_index.format_intervals(intervals, max_tokens=repair_limit)
+                # Exceptionally dense turn histories use query-local workspace.
+                # Keep less than one KiB of boundary data between requests.
+                if self._turn_index.nbytes >= 1024:
+                    self._turn_index = None
             else:
                 spans = self._retrieve(dense, heads)
                 end = time.perf_counter()
@@ -1615,7 +1987,7 @@ class RecallSession:
                 + stats["diverse_centroid_bytes"],
                 cold_token_bytes=memory["cold_token_bytes"],
             )
-            branch = self._fork()
+            branch = self._readout_branch(len(prompt)) if cfg.adaptive_recall else self._fork()
             position = len(prefix)
             for field in self._fields(branch):
                 field.decode_limit = position + len(prompt) + max(64, max_tokens)

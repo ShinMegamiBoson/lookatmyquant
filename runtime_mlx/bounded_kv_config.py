@@ -122,6 +122,10 @@ class BoundedKVConfig:
         return self.anchor + self.recent_window
 
 
+LARGE_READOUT = 8192
+LARGE_REPLAY = 6144
+
+
 _MODES = {
     cfg.mode: cfg
     for cfg in (
@@ -132,12 +136,30 @@ _MODES = {
         BoundedKVConfig("bounded_recall_multihop", enable_recall=True, hops=(6, 2, 2)),
         BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1, diverse_blocks=True, adaptive_recall=True),
         BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2, diverse_blocks=True, adaptive_recall=True),
+        BoundedKVConfig(
+            "bounded_recall_qk_8k",
+            enable_recall=True,
+            qk_bits=1,
+            diverse_blocks=True,
+            adaptive_recall=True,
+            readout_window=LARGE_READOUT,
+            replay_budget=LARGE_REPLAY,
+        ),
+        BoundedKVConfig(
+            "bounded_recall_qk2_8k",
+            enable_recall=True,
+            qk_bits=2,
+            diverse_blocks=True,
+            adaptive_recall=True,
+            readout_window=LARGE_READOUT,
+            replay_budget=LARGE_REPLAY,
+        ),
         BoundedKVConfig("bounded_recall_diverse", enable_recall=True, diverse_blocks=True),
     )
 }
 BOUNDED_HELP = (
     "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
-    "bounded_recall_qk and bounded_recall_qk2 adapt the replay length to each match. "
+    "The two _8k modes double the adaptive readout window to 8,192 tokens. "
 )
 
 
@@ -288,48 +310,102 @@ def control_ids(tokenizer):
     return ids
 
 
+@dataclass(frozen=True)
+class TurnHeaders:
+    """Token sequences that identify a speaker and their plain-text replacements."""
+
+    user_open: tuple
+    assistant_open: tuple
+    tags: tuple
+    controls: frozenset
+    separator: tuple
+    legacy: dict
+    preamble: tuple = ()
+
+    @classmethod
+    def probe(cls, tokenizer):
+        special, separator, legacy = set(), (), {}
+
+        def fallback():
+            return cls((), (), (), frozenset(special), separator, legacy)
+
+        try:
+            special = control_ids(tokenizer)
+            inner = getattr(tokenizer, "_tokenizer", None)
+            tok = inner if callable(getattr(inner, "apply_chat_template", None)) else tokenizer
+            other = tokenizer if tok is inner else inner
+            encoder = getattr(tok, "encode", None) or getattr(other, "encode", None)
+            if not callable(encoder):
+                return fallback()
+
+            def encode(text):
+                return list(encoder(text, add_special_tokens=False))
+
+            separator = tuple(encode("\n"))
+            if not callable(getattr(tok, "apply_chat_template", None)):
+                return fallback()
+            messages = [{"role": "user", "content": "A"}, {"role": "assistant", "content": "B"}]
+            out = tok.apply_chat_template(
+                messages, enable_thinking=True, add_generation_prompt=False, tokenize=True, return_dict=False
+            )
+            result = out["input_ids"] if isinstance(out, dict) else getattr(out, "input_ids", out)
+            ids = np.asarray(result).reshape(-1).tolist()
+
+            def locate(probe, start):
+                if not probe:
+                    raise ValueError("Empty role probe")
+                return next(i for i in range(start, len(ids)) if ids[i : i + len(probe)] == probe)
+
+            a, b = encode("A"), encode("B")
+            i = locate(a, 0)
+            j = locate(b, i + len(a))
+            first, middle, last = ids[:i], ids[i + len(a) : j], ids[j + len(b) :]
+            template = set(first + middle + last)
+            # Some templates include added tokens for an empty thinking channel.
+            special.update(template.intersection(getattr(tok, "added_tokens_decoder", {}) or {}))
+            newline = list(separator)
+            replacements = {s: newline for s in template & special}
+            opening = [s for s in first if s in special and s != getattr(tok, "bos_token_id", None)]
+            reply = [s for s in middle if s in special and s not in last]
+            if opening and reply and opening[-1] not in middle:
+                for token, role in zip((opening[-1], reply[-1]), ("user", "assistant"), strict=True):
+                    replacements[token] = encode(f"\n[{role}]\n")
+            if any(s in special for tokens in replacements.values() for s in tokens):
+                return fallback()
+            legacy = replacements
+            user = first[1:] if first and first[0] == getattr(tok, "bos_token_id", None) else first
+            # Ignore template preambles before the final shared opening delimiter.
+            shared = next(
+                (
+                    p
+                    for p in reversed(range(len(user)))
+                    if user[p] in special and user[p] in middle and user[p] not in last
+                ),
+                None,
+            )
+            if shared is not None:
+                user = user[shared:]
+            if not user or user[0] not in special:
+                return fallback()
+            cut = next((p for p, token in enumerate(middle) if token == user[0]), None)
+            if cut is None:
+                cut = next((p for p, token in enumerate(middle) if token in special and token not in last), None)
+            if cut is None:
+                return fallback()
+            reply = middle[cut:]
+            # Empty thought channels following the speaker are optional.
+            end = next((p for p, token in enumerate(reply[1:], 1) if token in special), len(reply))
+            tags = tuple(tuple(encode(f"\n[{role}]\n")) for role in ("user", "assistant"))
+            if user == reply[:end] or any(not tag or special.intersection(tag) for tag in (*tags, separator)):
+                return fallback()
+            preamble = tuple(first[: len(first) - len(user)])
+            return cls(tuple(user), tuple(reply[:end]), tags, frozenset(special), separator, legacy, preamble)
+        except Exception:  # noqa: BLE001 - template engines can raise tokenizer-specific errors.
+            return fallback()
+
+
 def derive_role_replacements(tokenizer):
-    """Probe a completed turn to distinguish shared delimiters from dedicated role IDs."""
-    try:
-        inner = getattr(tokenizer, "_tokenizer", None)
-        tok = inner if callable(getattr(inner, "apply_chat_template", None)) else tokenizer
-        if not callable(getattr(tok, "apply_chat_template", None)):
-            return {}
-        messages = [{"role": "user", "content": "A"}, {"role": "assistant", "content": "B"}]
-        out = tok.apply_chat_template(
-            messages, enable_thinking=True, add_generation_prompt=False, tokenize=True, return_dict=False
-        )
-        result = out["input_ids"] if isinstance(out, dict) else getattr(out, "input_ids", out)
-        ids = np.asarray(result).reshape(-1).tolist()
-
-        def encode(text):
-            return list(tok.encode(text, add_special_tokens=False))
-
-        def locate(probe, start):
-            if not probe:
-                raise ValueError("Empty role probe")
-            return next(i for i in range(start, len(ids)) if ids[i : i + len(probe)] == probe)
-
-        a, b = encode("A"), encode("B")
-        i = locate(a, 0)
-        j = locate(b, i + len(a))
-        first, middle, last = ids[:i], ids[i + len(a) : j], ids[j + len(b) :]
-        template = set(first + middle + last)
-        special = control_ids(tokenizer)
-        # Some templates include added tokens for an empty thinking channel.
-        special.update(template.intersection(getattr(tok, "added_tokens_decoder", {}) or {}))
-        newline = encode("\n")
-        replacements = {s: newline for s in template & special}
-        opening = [s for s in first if s in special and s != getattr(tok, "bos_token_id", None)]
-        reply = [s for s in middle if s in special and s not in last]
-        if opening and reply and opening[-1] not in middle:
-            for token, role in zip((opening[-1], reply[-1]), ("user", "assistant"), strict=True):
-                replacements[token] = encode(f"\n[{role}]\n")
-        if any(s in special for tokens in replacements.values() for s in tokens):
-            return {}
-        return replacements
-    except Exception:  # noqa: BLE001 - third-party templates can raise tokenizer-specific errors.
-        return {}
+    return TurnHeaders.probe(tokenizer).legacy
 
 
 def format_replay_intervals(cold_ids, intervals, separator_ids, *, special_ids=(), role_replacements=None) -> list[int]:
