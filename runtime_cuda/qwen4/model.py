@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 import weakref
@@ -29,7 +30,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as st_load_pt
 
 from .. import open_model as open_model
-from ..format_metadata import CUSTOM_RTR_FORMATS
+from ..format_metadata import CUSTOM_RTR_FORMATS, FMT_PARAMS
 from ..inkling.formats import (
     decode_lm,
     decode_nvfp4,
@@ -39,6 +40,7 @@ from ..inkling.formats import (
 )
 from .codec import (
     ColdExpertBlobStore,
+    FMT_TO_ID,
     ID_TO_FMT,
     PLETableReader,
     Qwen4Config,
@@ -672,6 +674,58 @@ class _RoutedExperts(torch.autograd.Function):
         return dx.to(x.dtype), None, dw, None
 
 
+# Amortize sorting and per-format launches only on long prefill. Bound the per-pair
+# rotation workspace independently of the caller's chunk size.
+GROUPED_MOE_MIN_PAIRS_PER_EXPERT = 64
+GROUPED_MOE_MAX_TOKENS = 2048
+
+
+def _grouped_expert_side(mats, m: int, n: int, eids: torch.Tensor, x: torch.Tensor, x_div: int,
+                         x_nv: torch.Tensor | None = None) -> torch.Tensor:
+    """`y[p] = W[eids[p]] @ x[p // x_div]` for every routed pair, grouped by expert through `packed_matmul`.
+
+    `mats` holds one `(fmt, local_of [E] int64, n_local, codes, scales, table)` per expert format, `local_of` being -1
+    for experts stored in another format. Trellis experts read the rotated `x`; NVFP4 (`nvfp4r`) experts read `x_nv`,
+    one block-rotated row per pair, with `scales` the block scales and `table` the per-expert outer scales."""
+    from ..inkling.triton_kernels import SMALL_BLOCK_T, group_by_expert, packed_matmul, prefill_block_t
+
+    P = eids.numel()
+    y = torch.zeros(P, m, dtype=torch.float32, device=eids.device)
+    for fmt, local_of, n_local, codes, scales, table in mats:
+        loc = local_of[eids]
+        pairs = torch.nonzero(loc >= 0).squeeze(1)
+        if pairs.numel() == 0:
+            continue
+        kernel_fmt = "nvfp4" if fmt == "nvfp4r" else fmt
+        # As in Inkling: 64-token blocks only once this format's experts average more than 32 pairs.
+        bt = prefill_block_t(kernel_fmt, eids.device) if pairs.numel() > n_local * 32 else SMALL_BLOCK_T
+        block_expert, block_pairs = group_by_expert(loc[pairs], n_local, bt)
+        block_pairs = torch.where(block_pairs >= 0, pairs.to(torch.int32)[block_pairs.clamp(min=0).long()], block_pairs)
+        nv = fmt == "nvfp4r"
+        levels = nv or fmt.startswith("lm")
+        packed_matmul(x_nv if nv else x, codes, scales, kernel_fmt, m, n,
+                      lut=None if levels else table, levels=table if levels else None,
+                      block_expert=block_expert, block_pairs=block_pairs, n_pairs=P,
+                      x_div=1 if nv else x_div, BLOCK_T=bt, out=y)
+    return y
+
+
+def _grouped_expert_mats(slabs: dict, luts: dict, fmt_ids, slots, device) -> list | None:
+    """Per-format inputs of `_grouped_expert_side`, or None when a format has no grouped kernel."""
+    mats = []
+    for fmt, d in slabs.items():
+        if fmt not in FMT_TO_ID or (fmt not in FMT_PARAMS and fmt != "nvfp4r" and not fmt.startswith("lm")):
+            return None
+        local_of = torch.from_numpy(np.where(fmt_ids == FMT_TO_ID[fmt], slots, -1).astype(np.int64))
+        codes = d["codes"]
+        if fmt == "nvfp4r":
+            mats.append((fmt, local_of.to(device), codes.shape[0], codes, d["block_scales"], d["outer"].float().reshape(-1)))
+        else:
+            codes = codes.view(torch.int32) if codes.dtype == torch.uint8 else codes
+            mats.append((fmt, local_of.to(device), codes.shape[0], codes, d["scales"], luts[fmt]))
+    return mats
+
+
 class PackedQwen4MoE:
     """256-expert MoE + gated shared expert with zero-sync fused `MoESideGEMV` on whole-RAM CUDA builds."""
 
@@ -763,6 +817,7 @@ class PackedQwen4MoE:
 
         # Build zero-sync single-launch MoESideGEMV for whole-RAM CUDA decode
         self._fast_moe = False
+        self._grouped_mats = None
         if device.type == "cuda" and not self.is_split:
             self._init_fast_cuda_moe(em, device)
 
@@ -835,6 +890,9 @@ class PackedQwen4MoE:
             self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_out_mask, self._dn_has_nv,
         ) = _build_side(self.dn_slabs, self.dn_luts, dn_non_nv, self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
         self._fast_moe = True
+        gu_mats = _grouped_expert_mats(self.gu_slabs, self.gu_luts, self.gu_fmt, self.gu_slot, device)
+        dn_mats = _grouped_expert_mats(self.dn_slabs, self.dn_luts, self.dn_fmt, self.dn_slot, device)
+        self._grouped_mats = None if gu_mats is None or dn_mats is None else {"gu": gu_mats, "dn": dn_mats}
 
     @staticmethod
     def _rotate_expert_output(y: torch.Tensor, eids: torch.Tensor, signs: torch.Tensor | None,
@@ -932,39 +990,49 @@ class PackedQwen4MoE:
         # Shared input RHT computed ONCE for all K active experts
         xr_all = _fast_rht_in(x, self.gu_s_in)
 
-        # Zero-sync fused CUDA MoESideGEMV path (CUDA-Graph safe for T<=4; micro-sliced at 64 tokens for fast low-VRAM prefill!)
         if self._fast_moe and x.is_cuda:
-            def _fast_moe_slice(x_s: torch.Tensor, xr_s: torch.Tensor, idx_s: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
-                n_s = int(x_s.shape[0])
-                eids = idx_s.reshape(-1).to(torch.int32)  # [n_s*K]
-                eids_l = eids.long()
+            grouped = (self._grouped_mats is not None and not x.requires_grad
+                       and N * K >= GROUPED_MOE_MIN_PAIRS_PER_EXPERT * self.E)
+
+            def _fast_moe_slice(x_s, xr_s, idx_s, w_s):
+                eids = idx_s.reshape(-1).long()
+                ids = None if grouped else eids.to(torch.int32)
+                x_nv = None
                 if self._gu_has_nv:
-                    x_rep = x_s.repeat_interleave(K, dim=0)
-                    xr_rep = xr_s.repeat_interleave(K, dim=0)
-                    x_nv = _block16_rht_in(x_rep, self._gu_s_blk_all.index_select(0, eids_l))
-                    gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw=x_nv)
+                    x_nv = _block16_rht_in(x_s.repeat_interleave(K, dim=0), self._gu_s_blk_all.index_select(0, eids))
+                if grouped:
+                    gu_y = _grouped_expert_side(self._grouped_mats["gu"], 2 * self.I, H, eids, xr_s, K, x_nv)
+                elif x_nv is not None:
+                    gu_y = self._gu_side(xr_s.repeat_interleave(K, dim=0), ids, x_div=1, x_raw=x_nv)
                 else:
-                    gu_y = self._gu_side(xr_s, eids, x_div=K)
-                gu_out = self._rotate_expert_output(gu_y, eids_l, self._gu_s_out_all, self._gu_out_mask).to(x_s.dtype)
-
-                mid = fused_swiglu_split(gu_out)  # [n_s*K, I]
-                xr_dn = _fast_rht_in(mid.unsqueeze(1), self._dn_s_in_all.index_select(0, eids_l)).squeeze(1)
-                if self._dn_has_nv:
-                    mid_nv = _block16_rht_in(mid, self._dn_s_blk_all.index_select(0, eids_l))
-                    dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw=mid_nv)
+                    gu_y = self._gu_side(xr_s, ids, x_div=K)
+                gu_out = self._rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).to(x_s.dtype)
+                mid = fused_swiglu_split(gu_out)
+                del gu_y, gu_out, x_nv
+                xr_dn = _fast_rht_in(mid.unsqueeze(1), self._dn_s_in_all.index_select(0, eids)).squeeze(1)
+                mid_nv = _block16_rht_in(mid, self._dn_s_blk_all.index_select(0, eids)) if self._dn_has_nv else None
+                if grouped:
+                    dn_y = _grouped_expert_side(self._grouped_mats["dn"], H, self.I, eids, xr_dn, 1, mid_nv)
                 else:
-                    dn_y = self._dn_side(xr_dn, eids, x_div=1)
-                dn_out = self._rotate_expert_output(dn_y, eids_l, self._dn_s_out_all, self._dn_out_mask).to(x_s.dtype)
-
-                return (dn_out.view(n_s, K, H).float() * w_s.float().unsqueeze(-1)).sum(dim=1).to(x_s.dtype)
+                    dn_y = self._dn_side(xr_dn, ids, x_div=1, x_raw=mid_nv)
+                dn_out = self._rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask).to(x_s.dtype)
+                return (dn_out.view(len(x_s), K, H).float() * w_s.float().unsqueeze(-1)).sum(dim=1).to(x_s.dtype)
 
             if N <= 64:
-                out = _fast_moe_slice(x, xr_all, topk_idx, topk_w)
-            else:
-                out = torch.empty_like(x)
-                for s0 in range(0, N, 64):
-                    s1 = min(N, s0 + 64)
-                    out[s0:s1] = _fast_moe_slice(x[s0:s1], xr_all[s0:s1], topk_idx[s0:s1], topk_w[s0:s1])
+                return _fast_moe_slice(x, xr_all, topk_idx, topk_w)
+            out = torch.empty_like(x)
+            start = 0
+            while start < N:
+                end = min(start + (GROUPED_MOE_MAX_TOKENS if grouped else 64), N)
+                try:
+                    out[start:end] = _fast_moe_slice(x[start:end], xr_all[start:end], topk_idx[start:end], topk_w[start:end])
+                except torch.cuda.OutOfMemoryError:
+                    if not grouped:
+                        raise
+                    # Drop the large temporaries before retrying this slice via the low-memory path.
+                    grouped = False
+                    continue
+                start = end
             return out
 
         # Prefill / split-Flash / CPU reference path
@@ -2009,9 +2077,6 @@ class Qwen4CUDAModel:
                     ple_reader=self.ple_reader, cold_store=self.cold_store,
                 ))
                 del lt
-            # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
-            self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
-
             self.final_mixer = Qwen4GatedResidual(
                 "model.language_model.hyper_connection_mixer", None, None, None, self.steering, self.luts, self.config, self.device, use_combine=False
             )
@@ -2024,6 +2089,15 @@ class Qwen4CUDAModel:
             self.sin_table: torch.Tensor = torch.empty(0, device=self.device)
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
+            if self.is_split and self.device.type == "cuda":
+                mode = os.getenv("LAMQ_QWEN4_COLD_EXPERTS", "disk").strip().lower()
+                if mode not in ("disk", "resident"):
+                    raise ValueError("LAMQ_QWEN4_COLD_EXPERTS must be disk or resident")
+                if mode == "resident" and HAS_TRITON:
+                    from .resident import load_resident
+                    load_resident(self)
+            # Only fused layers avoid host routing during capture, for both whole and split packs.
+            self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
             self._close_files = weakref.finalize(self, opened.pop_all().close)
 
     def _ensure_rope(self, needed: int) -> None:
@@ -2095,7 +2169,12 @@ class Qwen4CUDAModel:
                 raise ValueError(f"Unknown router mode {mode!r} for a whole Qwen4 pack. Available mode: stock")
             return
         for layer, weight in zip(self.layers, self._split_routers.for_mode(mode)):
-            layer.mlp.router_w = weight.to(device=self.device, dtype=torch.float32).contiguous()
+            if self.device.type == "cuda" and self._graph_safe_experts:
+                # Captured graphs retain the router address. CPU weights can alias the mode table.
+                with torch.inference_mode():
+                    layer.mlp.router_w.copy_(weight)
+            else:
+                layer.mlp.router_w = weight.to(device=self.device, dtype=torch.float32).contiguous()
         self.active_router_mode = mode
 
     def close(self) -> None:
@@ -2260,7 +2339,6 @@ class Qwen4CUDAModel:
         can_graph = (
             use_cuda_graph
             and self.device.type == "cuda"
-            and (not self.is_split)
             and self._graph_safe_experts
             and cache is not None
             and getattr(cache, "automaton_routes", None) is None

@@ -860,18 +860,41 @@ class ColdExpertBlobStore:
             return builder(self.get_expert_raw(layer_idx, expert_id))
         return self._get(layer_idx, expert_id, builder)
 
+    @staticmethod
+    def _parse(entry, data, *, copy):
+        parsed = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
+        pos = 0
+        for part in entry["parts"]:
+            size = part["nbytes"]
+            dtype = np.dtype(part["dtype"])
+            arr = np.frombuffer(data, dtype=dtype, count=size // dtype.itemsize, offset=pos).reshape(part["shape"])
+            parsed[part["side"]][part["name"]] = arr.copy() if copy else arr
+            pos += size
+        return parsed
+
+    def layer_index(self, layer: int) -> dict[int, dict[str, Any]]:
+        return self._index[layer]
+
+    def read_layer(self, layer: int, builder: Callable) -> Any:
+        """One sequential read for resident loading. The builder must not retain the borrowed arrays."""
+        index = self._index[layer]
+        if not index:
+            return builder({})
+
+        def load(data):
+            return builder({
+                e: self._parse(entry, data[entry["offset"]:entry["offset"] + entry["nbytes"]], copy=False)
+                for e, entry in index.items()
+            })
+
+        end = max(entry["offset"] + entry["nbytes"] for entry in index.values())
+        return self.pool.read(self._fds[layer], 0, end, load)
+
     def _get(self, layer: int, expert: int, builder: Callable | None):
         entry = self._index[layer][expert]
 
         def load(mv):
-            parsed = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
-            pos = 0
-            for part in entry["parts"]:
-                size = part["nbytes"]
-                dtype = np.dtype(part["dtype"])
-                arr = np.frombuffer(mv, dtype=dtype, count=size // dtype.itemsize, offset=pos).reshape(part["shape"])
-                parsed[part["side"]][part["name"]] = arr.copy() if builder is None else arr
-                pos += size
+            parsed = self._parse(entry, mv, copy=builder is None)
             return parsed if builder is None else builder(parsed)
 
         def charge(payload):
