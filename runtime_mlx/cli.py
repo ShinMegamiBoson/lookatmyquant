@@ -20,8 +20,18 @@ from functools import partial
 
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
-    add_benchmark_command, add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args,
-    cuda_open_kwargs, qwen4_load_kwargs, stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
+    add_benchmark_command,
+    add_drafter_args,
+    add_lora_args,
+    add_qwen4_args,
+    add_stacked_args,
+    add_vision_args,
+    cuda_open_kwargs,
+    qwen4_load_kwargs,
+    stacked_load_kwargs,
+    validate_draft_args,
+    validate_lora_args,
+    validate_stacked_args,
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
@@ -234,6 +244,7 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
 @contextmanager
 def _cuda_session(args: argparse.Namespace):
     from tokenizers.decoders import DecodeStream
+
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
     with open_model(args.model, **cuda_open_kwargs(args)) as (model, tokenizer):
@@ -536,6 +547,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run LookAtMyQuant quantized models on Apple silicon or NVIDIA CUDA.",
     )
     sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("run", help="run DeepSeek-V4.1-Flash-1214")
+    sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
+    sub.add_parser("download", help="download a DeepSeek tier and its companion tables")
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
@@ -638,6 +652,10 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from deepseek_v41.cli import dispatch
+    result = dispatch(sys.argv[1:] if argv is None else argv, cuda=False)
+    if result is not None:
+        return result
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command in ("generate", "chat"):

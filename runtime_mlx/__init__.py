@@ -1,5 +1,7 @@
 """Apple Silicon MLX runtime for LookAtMyQuant packed models."""
 
+from deepseek_v41.bundle import resolve_deepseek_bundle
+
 from .runtime import (
     Chunk,
     GenerationResult,
@@ -50,9 +52,6 @@ def __getattr__(name: str):
 
 
 __all__ = [
-    *_LORA_IO_EXPORTS,
-    *_LORA_EXPORTS,
-    *_SENTINEL_EXPORTS,
     "Chunk",
     "GenerationResult",
     "Runtime",
@@ -61,5 +60,7 @@ __all__ = [
     "encode_prompt",
     "inspect_model",
     "load",
+    "resolve_deepseek_bundle",
     "resolve_path",
 ]
+__all__.extend((*_LORA_IO_EXPORTS, *_LORA_EXPORTS, *_SENTINEL_EXPORTS))

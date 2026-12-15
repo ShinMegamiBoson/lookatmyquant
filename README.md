@@ -6,6 +6,42 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 
 ## Published models
 
+### DeepSeek-V4.1-Flash-1214
+
+[The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/deepseek-v41-flash-1214-lookatmyquant-6b20be2de33cc9d1f2403d3e) has six model sizes and four shared downloads. Choose a model by available memory. The smallest tier streams experts from disk or host memory, so it still needs 177 GB of storage before embeddings and Engram tables.
+
+| Model alias | CUDA preset | Peak GPU memory (GB) | Peak host memory (GB) | Next token agreement |
+|---|---|---:|---:|---:|
+| `deepseek-v41-297gb` | `all` | 297.92 | 107.13 | 98.02% |
+| `deepseek-v41-215gb` | `all` | 215.83 | 18.65 | 95.32% |
+| `deepseek-v41-181gb` | `all` | 181.55 | 18.46 | 94.31% |
+| `deepseek-v41-99gb` | 128gb | 99.19 | 183.48 | 91.74% |
+| `deepseek-v41-69gb` | `80gb_h100` | 68.82 | 182.80 | 90.20% |
+| `deepseek-v41-27gb` | `32gb_5090` | 26.55 | 242.86 | 93.78% |
+
+The model cards report these NVIDIA measurements. Agreement counts how often the model and the original reference run chose the same next token across 10,518 reasoning tokens. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
+
+Install with `python -m pip install -e .` on Apple Silicon or `python -m pip install -e '.[cuda]'` on NVIDIA. The same commands work with a model alias, a full Hugging Face repository ID or a local directory. The smallest tier defaults to `32gb_mac` on Apple Silicon.
+
+```sh
+lamq download deepseek-v41-27gb --directory model --engram fp4
+lamq run model --engram fp4 -p "What is 17 times 23?"
+lamq bench model --engram fp4 --max-tokens 128
+lamq serve model --engram fp4 --port 8080
+```
+
+```python
+from runtime_mlx.deepseek_v41 import MLXRuntime
+# On NVIDIA, use the following import and replace MLXRuntime with CUDARuntime.
+# from runtime_cuda.deepseek_v41 import CUDARuntime
+
+with MLXRuntime("model", engram_format="fp4") as model:
+    for text in model.stream_generate("What is 17 times 23?", reasoning_effort=100):
+        print(text, end="", flush=True)
+```
+
+The server lists models at `/v1/models`. Both streaming and ordinary responses from `/v1/chat/completions` put reasoning in `reasoning_content` and the answer in `content`. Set `--reasoning-effort 0` to skip thinking. Add `--drafter rtr2` for speculative decoding or `--vision auto` for images. See the [CUDA examples](runtime_cuda/README.md#deepseek-v41-flash-1214) for memory settings.
+
 ### Qwen4-35B-A3B (3.5 GB mobile splits to 18.6 GB, compact and full 16-bit fact table)
 
 Five quantization tiers of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (69.06 GB of transformer weights; 111.04 GB total including the 1.02 GB 16-bit input token embedding and the 40.96 GB 160-million-row Layer-1 n-gram fact table), spanning **3.5 GB peak RAM** disk-streaming mobile splits up to **18.6 GB** full-precision parity — with zero fine-tuning or retraining.

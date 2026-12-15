@@ -73,6 +73,10 @@ def resolve_path(path_or_repo: str | Path) -> Path:
     path = Path(path_or_repo).expanduser()
     if path.exists():
         return path
+    from deepseek_v41.bundle import CATALOG
+    if str(path_or_repo) in CATALOG or str(path_or_repo) in CATALOG.values():
+        from runtime_cuda.downloads import resolve_path as verified_path
+        return verified_path(path_or_repo)
     spec = str(path_or_repo)
     if spec.count("/") == 1 and not spec.startswith((".", "/", "~")):
         from huggingface_hub import snapshot_download
@@ -89,6 +93,9 @@ def detect_format(path: str | Path) -> str:
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
+        from deepseek_v41.codecs import FORMAT
+        if mfmt == FORMAT:
+            return FORMAT
         if mfmt.startswith("inkling-stacked"):
             return "inkling-stacked-mac-v1"
         if mfmt.startswith("inkling2-packed"):
@@ -258,8 +265,8 @@ def load(
 
         pair = fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
     elif fmt == "inkling-stacked-mac-v1":
-        from .inkling_codec import resolve_codec
         from .inkling.stacked import load_inkling_stacked
+        from .inkling_codec import resolve_codec
 
         if adapter is not None or adapter_q8:
             raise ValueError("--adapter is unavailable for stacked Inkling")
@@ -542,11 +549,17 @@ class Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
-        from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+        from runtime_cuda.qwen4.codec import (
+            QWEN4_MTP_REPO,
+            load_qwen4_companion,
+            qwen4_drafter_source,
+        )
 
-        stacked = dict(memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
-                       cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute, head_topk=head_topk,
-                       prefetch=prefetch)
+        stacked = {
+            "memory_preset": memory_preset, "cache_mb": cache_mb, "hot_fraction": hot_fraction,
+            "cpu_cache_mb": cpu_cache_mb, "cpu_cold_compute": cpu_cold_compute, "head_topk": head_topk,
+            "prefetch": prefetch,
+        }
         if fmt == "inkling-stacked-mac-v1" and drafter not in (None, False, "none"):
             raise ValueError("--drafter is unavailable for stacked Inkling")
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
@@ -850,7 +863,7 @@ class Runtime:
         adaptive=True, max_thinking_tokens=None, visual=None,
     ) -> Iterator[list[int]]:
         """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
-        common = dict(max_tokens=max_tokens, temp=temp, top_p=top_p, eos_ids=eos_ids, stats_out=stats_out)
+        common = {"max_tokens": max_tokens, "temp": temp, "top_p": top_p, "eos_ids": eos_ids, "stats_out": stats_out}
         drafter = self.drafter if use_drafter else None
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4

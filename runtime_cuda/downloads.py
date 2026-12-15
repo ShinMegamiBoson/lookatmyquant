@@ -1,8 +1,13 @@
 """Resolve local packs or download and verify Hugging Face snapshots."""
-from functools import lru_cache
-from hashlib import sha256
-from pathlib import Path
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from hashlib import sha1, sha256
+from pathlib import Path
+
+from deepseek_v41.bundle import CATALOG, resolve_deepseek_bundle
+
+__all__ = ["resolve_deepseek_bundle", "resolve_path", "resolve_with_hub_cache"]
 
 HF_PREFIX = "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-"
 MODEL_REVISIONS = {
@@ -69,7 +74,7 @@ def resolve_with_hub_cache(source, resolve, *, revision=None, allow_patterns=Non
                                       local_files_only=True, **selection))
 
 
-def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, local_dir=None):
+def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, local_dir=None, token=None):
     """Resolve a local pack, the published size name, or a Hugging Face repo ID.
 
     Downloaded LFS data is verified against the metadata for the resolved commit.
@@ -80,7 +85,7 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
         if revision is not None:
             raise ValueError("A revision applies only to a Hugging Face repository")
         return path
-    repo = str(path_or_repo)
+    repo = CATALOG.get(str(path_or_repo), str(path_or_repo))
     if repo in MODEL_REVISIONS and not drafter:
         repo = HF_PREFIX + repo
     elif repo in ("auto", "drafter") and drafter:
@@ -89,22 +94,45 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
         raise FileNotFoundError(f"model path does not exist: {path_or_repo}")
 
     from fnmatch import fnmatch
+
     from huggingface_hub import HfApi, snapshot_download
 
     requested = revision or REVISIONS.get(repo)
-    info = HfApi().model_info(repo, revision=requested, files_metadata=True)
+    hub = {} if token is None else {"token": token}
+    info = HfApi().model_info(repo, revision=requested, files_metadata=True, **hub)
     if not info.sha:
         raise ValueError(f"Hugging Face returned no commit for {repo}")
     weight_name = None
     if drafter and repo.lower() == DRAFTER_REPO.lower() and info.sha == REVISIONS[DRAFTER_REPO]:
         size = str(target).rstrip("/").split("/")[-1].rsplit("-", 1)[-1]
         weight_name = DRAFTER_WEIGHTS.get(size, "mtp_4bit.safetensors")
+    deepseek = repo in CATALOG.values()
     patterns = ("*.json", weight_name or "*.safetensors") if drafter else MODEL_FILES
+    if deepseek:
+        patterns = ("*",)
     files = [f for f in info.siblings if any(fnmatch(f.rfilename, pattern) for pattern in patterns)]
     if weight_name and not any(f.rfilename == weight_name for f in files):
         raise ValueError(f"{repo} at {info.sha} has no {weight_name}")
-    path = Path(snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, local_dir=local_dir))
-    for file in files:
+    path = Path(snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, local_dir=local_dir, **hub))
+
+    def verify(file):
+        local = path / file.rfilename
         if file.lfs is not None:
-            _verify(path / file.rfilename, file.lfs)
+            _verify(local, file.lfs)
+        elif deepseek:
+            # Ordinary Git blobs (manifest, tokenizer settings, card) have a
+            # different digest from the large files stored by the Hub.
+            digest = sha1(f"blob {file.size}\0".encode(), usedforsecurity=False)
+            with local.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != file.blob_id:
+                raise ValueError(f"Git blob verification failed for {file.rfilename}")
+
+    if deepseek:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(verify, files))
+    else:
+        for file in files:
+            verify(file)
     return path / weight_name if weight_name else path

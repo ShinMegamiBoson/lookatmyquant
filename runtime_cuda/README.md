@@ -1,5 +1,40 @@
 # LookAtMyQuant on CUDA
 
+## DeepSeek-V4.1-Flash-1214
+
+[The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/deepseek-v41-flash-1214-lookatmyquant-6b20be2de33cc9d1f2403d3e) has six model sizes and four shared downloads. Choose a model by available memory. The smallest tier streams experts from disk or host memory, so it still needs 177 GB of storage before embeddings and Engram tables.
+
+| Model alias | CUDA preset | Peak GPU memory (GB) | Peak host memory (GB) | Next token agreement |
+|---|---|---:|---:|---:|
+| `deepseek-v41-297gb` | `all` | 297.92 | 107.13 | 98.02% |
+| `deepseek-v41-215gb` | `all` | 215.83 | 18.65 | 95.32% |
+| `deepseek-v41-181gb` | `all` | 181.55 | 18.46 | 94.31% |
+| `deepseek-v41-99gb` | 128gb | 99.19 | 183.48 | 91.74% |
+| `deepseek-v41-69gb` | `80gb_h100` | 68.82 | 182.80 | 90.20% |
+| `deepseek-v41-27gb` | `32gb_5090` | 26.55 | 242.86 | 93.78% |
+
+The model cards report these NVIDIA measurements. Agreement counts how often the model and the original reference run chose the same next token across 10,518 reasoning tokens. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
+
+Install with `python -m pip install -e '.[cuda]'`. These commands use the 69 GB tier with the compressed DSpark drafter. Omit `--drafter` for ordinary decoding.
+
+```sh
+lamq download deepseek-v41-69gb --directory model --engram fp4 --drafter rtr2
+lamq run model --device cuda --engram fp4 --drafter rtr2 -p "What is 17 times 23?"
+python -m runtime_cuda bench model --engram fp4 --drafter rtr2
+lamq serve model --device cuda --engram fp4 --drafter rtr2 --port 8080
+```
+
+```python
+from runtime_cuda.deepseek_v41 import CUDARuntime
+
+with CUDARuntime("model", preset="80gb_h100", host_ram_cache=True,
+                 engram_format="fp4", dspark_variant="rtr2") as model:
+    for text in model.stream_generate("What is 17 times 23?"):
+        print(text, end="", flush=True)
+```
+
+Streaming tiers cache experts in host memory by default. Use `--no-host-ram-cache` to read cold experts directly from disk. For an existing download, keep the Engram directory beside the model under its repository name, or pass `engram_dir` to the constructor.
+
 ## Inkling-2-Mini and Sovereign
 
 Install with `python -m pip install -e '.[cuda]'` (or `pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`) and use the same `lamq` command as on Apple Silicon.

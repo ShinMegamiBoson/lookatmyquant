@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext
 import json
-from pathlib import Path
 import sys
 import time
+from contextlib import closing, nullcontext
+from pathlib import Path
 
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
-from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
 from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
-
+from .qwen4.codec import QWEN4_FULL_TABLE_REPO, PLETableResolutionError
 
 PREFILL_CHUNK_HELP = (
     "prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512). "
@@ -311,8 +310,8 @@ def benchmark(args):
         if args.device == "mlx":
             raise ValueError("--check-telemetry requires an NVIDIA CUDA device")
         from . import _ordinal
-        from .inkling_cuda.telemetry import TelemetryWatch, report
         from .inkling_cuda.driver import gpu_pci_bus_id
+        from .inkling_cuda.telemetry import TelemetryWatch, report
 
         with TelemetryWatch(gpu_pci_bus_id(_ordinal(args.device))) as monitor:
             if monitor.samples[0]["issues"]:
@@ -377,6 +376,10 @@ def add_benchmark_command(sub):
 
 
 def main(argv=None):
+    from deepseek_v41.cli import dispatch
+    result = dispatch(sys.argv[1:] if argv is None else argv, cuda=True)
+    if result is not None:
+        return result
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("generate", "chat", "serve"):
         from runtime_mlx.cli import main as lamq_main
@@ -386,6 +389,8 @@ def main(argv=None):
         return lamq_main(argv)
     parser = argparse.ArgumentParser(prog="python -m runtime_cuda")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("run", help="run DeepSeek-V4.1-Flash-1214")
+    sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
     for name, description in (("generate", "generate text"), ("chat", "interactive multi-turn chat"),
                               ("serve", "start an HTTP server")):
         sub.add_parser(name, help=description)
