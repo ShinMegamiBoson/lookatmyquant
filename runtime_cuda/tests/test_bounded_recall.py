@@ -1,6 +1,9 @@
 """Small, randomly initialized text decoders. No pretrained weights required."""
 
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -603,3 +606,346 @@ def test_bfloat16_cached_logits_are_exact(arch):
         key = "cache" if hasattr(reference, "cache") else "past_key_values"
         args = {key: getattr(reference, key)}
         assert torch.equal(cache.step(part, keep=len(part)), reference.logits)
+
+
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires an NVIDIA device")
+
+
+def test_qwen35_conv_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert br.patch_qwen35_causal_conv1d() is False
+
+
+def test_qwen35_conv_dispatch():
+    module = SimpleNamespace(causal_conv1d_fn=Mock(), causal_conv1d_update=Mock())
+    fwd, update = Mock(), Mock()
+    br._install_conv(module, fwd, update)
+    fn = module.causal_conv1d_fn
+    weight = torch.randn(8, 4)
+    x = torch.randn(1, 8, 5)
+    fn(x, weight, activation="silu")
+    fn._lamq_orig.assert_called_once_with(x, weight, None, activation="silu")
+    gpu_input = Mock(is_cuda=True, ndim=3, shape=x.shape)
+    gpu_input.transpose.return_value = x.transpose(1, 2)
+    gpu_input.dtype = x.dtype
+    fwd.return_value = (x.transpose(1, 2), None)
+    for key in (
+        "seq_idx",
+        "initial_state",
+        "return_final_states",
+        "final_states_out",
+        "cu_seqlens",
+    ):
+        fn(gpu_input, weight, **{key: False})
+        fn._lamq_orig.assert_called_with(gpu_input, weight, None, activation=None, **{key: False})
+    fwd.assert_not_called()
+    assert torch.equal(fn(gpu_input, weight, use_cache=False, seq_idx=None), x)
+    fwd.assert_called_once()
+    module.causal_conv1d_update(x, x, weight)
+    module.causal_conv1d_update._lamq_orig.assert_called_once()
+    update.assert_not_called()
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("activation", ["silu", None])
+@torch.no_grad()
+def test_qwen35_fla_convolution(dtype, activation):
+    pytest.importorskip("fla.modules.causal_conv1d")
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+    from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe
+
+    assert br.patch_qwen35_causal_conv1d()
+    fn, update = qwen.causal_conv1d_fn, qwen.causal_conv1d_update
+    assert br.patch_qwen35_causal_conv1d()
+    assert fn is qwen.causal_conv1d_fn and update is qwen.causal_conv1d_update
+    for module in (qwen, moe):
+        assert module.causal_conv1d_fn._lamq_fla_patched
+        assert module.causal_conv1d_update._lamq_fla_patched
+
+    torch.manual_seed(7)
+    options = {"device": "cuda", "dtype": dtype}
+    x = torch.randn(2, 71, 96, **options).transpose(1, 2)
+    weight = torch.randn(96, 4, **options) / 4
+    bias = torch.randn(96, **options) / 4 if activation else None
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 1e-3
+    expected = fn._lamq_orig(x, weight, bias, activation=activation)
+    actual = fn(x, weight, bias, activation, use_cache=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=tolerance)
+    assert torch.equal(fn(x, weight, bias, activation, return_final_states=False), expected)
+
+    state = torch.randn(2, 96, 4, **options)
+    reference = state.clone()
+    token = x[..., :1]
+    expected = update._lamq_orig(token, reference, weight, bias, activation=activation)
+    actual = update(token, state, weight, bias, activation)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=tolerance)
+    assert torch.equal(state, reference)
+
+
+def _query_session(arch, device, trained=512):
+    model = tiny(arch, device, trained=trained)
+    if arch == "qwen" and device == "cuda":
+        model.bfloat16()
+    session = BoundedRecallSessionTorch(model, Tokenizer(), replace(CFG, qk_bits=1, readout_window=204))
+    # The default taps coincide in a four-layer decoder. Exercise distinct outputs.
+    session.taps = (1, 2)
+    session.reset()
+    return session
+
+
+def _query_ids(length, start=0):
+    return [3 + (start + i) % 89 for i in range(length)]
+
+
+def _cache_snapshot(cache):
+    def snapshot(value):
+        if isinstance(value, torch.Tensor):
+            return value.contiguous().reshape(-1).view(torch.uint8).clone()
+        if isinstance(value, dict):
+            return {i: snapshot(x) for i, x in value.items()}
+        if isinstance(value, (tuple, list)):
+            return tuple(snapshot(x) for x in value)
+        return value
+
+    fields = {i: (f.length, f.first, f.n, f.window, f.decode_limit, f.state) for i, f in cache.fields.items()}
+    names = (
+        "keys",
+        "values",
+        "cumulative_length",
+        "conv_states",
+        "recurrent_states",
+        "has_previous_state",
+    )
+    native = [{k: getattr(layer, k) for k in names if hasattr(layer, k)} for layer in cache.cache.layers]
+    return snapshot((cache.position, fields, native))
+
+
+def _assert_query(actual, expected, *, cached=False):
+    if actual[0][0].dtype == torch.float32:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-3)
+    else:
+        br._check_replay(actual, expected, cached=cached)
+
+
+def test_bfloat16_cached_replay_checks_both_errors_per_output():
+    hidden = torch.full((64, 16), 256.0, dtype=torch.bfloat16)
+    head = torch.ones((1, 64, 8), dtype=torch.bfloat16)
+    reference = (hidden,), {3: head}
+    # Two bfloat16 steps at 256 are within the cached tolerance.
+    br._check_replay(((hidden + 4,), {3: head}), reference, cached=True)
+    with pytest.raises(ValueError, match="relative L2 error"):
+        br._check_replay(((hidden + 6,), {3: head}), reference, cached=True)
+
+    # A single outlier has little effect on the norm. Its limit must use
+    # the scale of this head, independent of the much larger hidden states.
+    outlier = head.clone()
+    outlier[0, 0, 0] += 0.078125
+    br._check_replay(((hidden,), {3: outlier}), reference, cached=True)
+    outlier[0, 0, 0] += 0.0078125
+    with pytest.raises(ValueError, match="maximum absolute error"):
+        br._check_replay(((hidden,), {3: outlier}), reference, cached=True)
+
+
+def test_bfloat16_stateless_replay_uses_tighter_scale_limit():
+    reference = torch.full((8,), 256.0, dtype=torch.bfloat16)
+    br._check_replay(((reference + 2,), None), ((reference,), None), cached=False)
+    with pytest.raises(ValueError, match="maximum absolute error"):
+        br._check_replay(((reference + 4,), None), ((reference,), None), cached=False)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_float32_replay_keeps_absolute_limit(cached):
+    reference = torch.full((8,), 256.0)
+    with pytest.raises(ValueError, match="maximum absolute error"):
+        br._check_replay(((reference + 0.002,), None), ((reference,), None), cached=cached)
+
+
+def _stateless_query(session, ids, *, eager=False):
+    observe = session._observe(queries=True, keys=False)
+    forward = session._eager_query_hidden if eager else session._query_hidden
+    return forward(ids, observe), observe.q
+
+
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@pytest.mark.parametrize("cached", [False, True])
+@torch.no_grad()
+def test_query_buffers_on_cpu(arch, cached):
+    session = _query_session(arch, "cpu")
+    runner = session._cached_runner if cached else session._stateless_runner
+    for n, length in ((3, 13), (29, 1), (73, 200)):
+        session.reset()
+        session.archive(_query_ids(n))
+        ids = _query_ids(length, start=n)
+        before = _cache_snapshot(session.cache)
+        observe = session._observe(queries=True, keys=False)
+        cache = session.cache if cached else None
+        if cached:
+            assert runner.eligible(cache, length)
+            expected = br.RecallSession._query_with_cache(session, ids)
+            skip = 0
+        else:
+            expected = _stateless_query(session, ids, eager=True)
+            ids, skip = br.query_input(session.tokenizer, ids, session.cache.base.config)
+        bucket = runner.bucket(session.cache.base, session.taps, len(ids), observe, cache)
+        bucket.ids.zero_()
+        bucket.ids[0, : len(ids)].copy_(torch.tensor(ids))
+        if cached:
+            runner._load(bucket, cache, length)
+        with runner._attached(bucket, cache) as forward:
+            forward()
+        _assert_query(bucket.result(observe, len(ids), skip), expected, cached=cached)
+        torch.testing.assert_close(_cache_snapshot(session.cache), before, rtol=0, atol=0)
+    assert session.query_graph_stats[runner.name + "_captures"] == 0
+
+
+@torch.no_grad()
+def test_cached_query_rejects_bad_head_and_releases_graph(monkeypatch):
+    session = _query_session("gemma", "cpu")
+    session.archive(_query_ids(19))
+    ids = _query_ids(13)
+    runner = session._cached_runner
+    observe = session._observe(queries=True, keys=False)
+    expected = br.RecallSession._query_with_cache(session, ids)
+    graph = Mock()
+
+    def capture(bucket, cache, observe, reference):
+        with runner._attached(bucket, cache) as forward:
+            forward()
+        bucket.graph = graph
+        graph.replay.side_effect = lambda: bucket.q_bufs[3].fill_(torch.nan)
+        return reference
+
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    runner.pool = object()
+    monkeypatch.setattr(runner, "_capture", capture)
+    actual = session._run_query_graph(runner, ids, observe, cache=session.cache)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    graph.reset.assert_called_once()
+    assert runner.disabled and not runner.buckets and not observe.q
+    assert session.query_graph_stats["cached_fallbacks"] == 1
+    assert "maximum absolute error" in session.query_graph_stats["last_error"]
+
+
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+def test_cached_query_guards(arch):
+    session = _query_session(arch, "cpu", trained=32)
+    eligible = session._cached_runner.eligible
+    assert not eligible(session.cache, 1)
+    session.archive(_query_ids(29))
+    assert eligible(session.cache, 3)
+    assert not eligible(session.cache, 4)
+    session.archive(_query_ids(4))
+    assert eligible(session.cache, 1) == (arch == "qwen")
+    assert not eligible(session.cache, 256)
+
+
+@torch.no_grad()
+def test_gemma_shared_sliding_layer_without_keys():
+    session = _query_session("gemma", "cpu")
+    session.archive(_query_ids(19))
+    cache = session.cache
+    layers = cache.cache.layers
+    assert cache.base.layers[2].self_attn.is_kv_shared_layer
+    # Some Transformers versions omit shared layers, others leave empty entries.
+    if len(layers) == 2:
+        layers.append(SimpleNamespace(keys=None, values=None))
+    assert layers[2].keys is None
+    assert session._cached_runner.eligible(cache, 13)
+    native = br._ReadOnlyNativeCache(cache, torch.arange(64)[None])
+    assert set(native.sliding) == {0}
+    native.load(cache)
+    layers[0].keys = None
+    assert not session._cached_runner.eligible(cache, 13)
+
+
+@requires_cuda
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@torch.no_grad()
+def test_stateless_query_graphs(arch):
+    session = _query_session(arch, "cuda", trained=2048)
+    stats = session.query_graph_stats
+    assert session.qk_index is not None
+    for length in (13, 64, 95, 200):
+        ids = _query_ids(length)
+        if length == 64:
+            ids[0] = Tokenizer.bos_token_id
+        expected = _stateless_query(session, ids, eager=True)
+        actual = _stateless_query(session, ids)
+        _assert_query(actual, expected)
+        assert actual[1]
+    assert stats["stateless_captures"] == 3 and stats["stateless_replays"] == 4, stats
+    session.reset()
+    # An external reader can supply the archive without a BoundedCacheTorch.
+    session.cache = object()
+    ids = _query_ids(18, start=5)
+    _assert_query(_stateless_query(session, ids), _stateless_query(session, ids, eager=True))
+    assert stats["stateless_captures"] == 3 and stats["stateless_replays"] == 5
+    _assert_query((session._query_hidden(ids), None), (session._eager_query_hidden(ids), None))
+    assert stats["stateless_captures"] == 4
+    assert stats["stateless_fallbacks"] == 0, stats
+    ids = _query_ids(1024)  # Adding the start token exceeds the largest bucket.
+    _assert_query(_stateless_query(session, ids), _stateless_query(session, ids, eager=True))
+    assert stats["stateless_fallbacks"] == 1 and stats["last_error"] is None
+    session.close_query_graphs()
+    assert not session._stateless_runner.buckets
+
+
+@requires_cuda
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@torch.no_grad()
+def test_cached_query_graphs(arch, monkeypatch):
+    session = _query_session(arch, "cuda")
+    stats = session.query_graph_stats
+    for n in (3, 29, 73):
+        session.reset()
+        session.archive(_query_ids(n))
+        before = _cache_snapshot(session.cache)
+        for length in (13, 1, 64, 95, 200):
+            ids = _query_ids(length, start=n)
+            expected = br.RecallSession._query_with_cache(session, ids)
+            with monkeypatch.context() as patch:
+                if n != 3:
+                    patch.setattr(
+                        session,
+                        "_fork",
+                        lambda: pytest.fail("A replay forked the archive"),
+                    )
+                actual = session._query_with_cache(ids)
+            _assert_query(actual, expected, cached=True)
+            assert actual[1]
+            torch.testing.assert_close(_cache_snapshot(session.cache), before, rtol=0, atol=0)
+    assert stats["cached_captures"] == 3 and stats["cached_replays"] == 15, stats
+    assert stats["cached_fallbacks"] == 0 and stats["last_error"] is None, stats
+    _stateless_query(session, _query_ids(13))
+    assert session._stateless_runner.pool is session._cached_runner.pool
+    session.taps = (0, 2)
+    session.reset()
+    assert not session._cached_runner.buckets and not session._stateless_runner.buckets
+
+
+@requires_cuda
+@pytest.mark.parametrize("cached", [False, True])
+@torch.no_grad()
+def test_query_capture_failure_is_transactional(monkeypatch, cached):
+    session = _query_session("gemma", "cuda")
+    session.archive(_query_ids(17))
+    ids = _query_ids(13)
+    before = _cache_snapshot(session.cache)
+    expected = (
+        br.RecallSession._query_with_cache(session, ids) if cached else _stateless_query(session, ids, eager=True)
+    )
+    modules = [session.cache.base.layers[i].self_attn for i in session.cache.owners]
+    original = [(m.forward, tuple(m.q_norm._forward_hooks)) for m in modules]
+    capture = Mock(side_effect=RuntimeError("forced capture failure"))
+    monkeypatch.setattr(torch.cuda, "graph", capture)
+    for _ in range(2):
+        actual = session._query_with_cache(ids) if cached else _stateless_query(session, ids)
+        _assert_query(actual, expected, cached=cached)
+        assert original == [(m.forward, tuple(m.q_norm._forward_hooks)) for m in modules]
+    capture.assert_called_once()
+    runner = session._cached_runner if cached else session._stateless_runner
+    assert runner.disabled and not runner.buckets
+    assert session.query_graph_stats[runner.name + "_fallbacks"] == 2
+    assert "forced capture failure" in session.query_graph_stats["last_error"]
+    torch.testing.assert_close(_cache_snapshot(session.cache), before, rtol=0, atol=0)

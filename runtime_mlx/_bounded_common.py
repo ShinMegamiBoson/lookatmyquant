@@ -1011,6 +1011,10 @@ class _SpanIndex:
             raise ValueError("Expected an integer multiple of the scan width")
         return maxima if width == target else self._pool(maxima, target // width)
 
+    @staticmethod
+    def _chunk_limit(tensor=None):
+        return _VOTE_ELEMENTS
+
     def _reduce_maxima(self, batches, width, requests):
         # Requests sharing an active set and resolution also share the median,
         # scale and softmax. Only the weight and excess differ for soft votes.
@@ -1020,10 +1024,11 @@ class _SpanIndex:
             if len(active) > 1:
                 groups.setdefault((target, id(active)), []).append(i)
         if groups:
-            step = max(1, _VOTE_ELEMENTS // max(len(active) for active, _, _ in requests))
+            max_active = max(len(active) for active, _, _ in requests)
             columns = {}
             for maxima in batches:
                 self._realize(maxima)
+                step = max(1, self._chunk_limit(maxima) // max_active)
                 for start in range(0, len(maxima), step):
                     rows = maxima[start : start + step]
                     for key, indices in groups.items():
@@ -1170,7 +1175,8 @@ class BinaryIndex(_SpanIndex):
         return block, self._numpy(scores), query
 
     def _maxima_batches(self, queries):
-        step = max(1, _VOTE_ELEMENTS // max(self.spans, min(len(self._ids), self.page_size), 1))
+        sample = self._pages[0][0] if self._pages else None
+        step = max(1, self._chunk_limit(sample) // max(self.spans, min(len(self._ids), self.page_size), 1))
         if sum(map(len, queries)) <= step:
             yield self._cat([self._maxima(q, i, self.sink_skip) for i, q in enumerate(queries)])
             return
@@ -1361,7 +1367,8 @@ class NoPEKeyIndex(_SpanIndex):
             # rows to 4 MiB, then reduce them in smaller float32 batches.
             columns = sum(math.ceil(page[0].shape[1] / self.span_size) for page in pages)
             heads = self.rotations[owner].shape[0]
-            step = max(1, 4 * _VOTE_ELEMENTS // (heads * max(columns, self.page_size)))
+            sample = pages[0][0] if pages else None
+            step = max(1, 4 * self._chunk_limit(sample) // (heads * max(columns, self.page_size)))
             for q in self._owner_queries(query_nope_heads, owner, step):
                 yield self._owner_maxima(owner, q)
 

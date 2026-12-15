@@ -6,15 +6,18 @@ import copy
 import inspect
 import math
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from functools import partial
+from importlib import import_module
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from runtime_mlx._bounded_common import (
+    _VOTE_ELEMENTS,
     BinaryIndex,
     BoundedField,
     Centroids,
@@ -40,6 +43,88 @@ from runtime_mlx.bounded_kv_config import (
     parse_bounded_kv_config,
     resolve_base_kind,
 )
+
+_QWEN_TEXT = ("qwen3_5_text", "qwen3_5_moe_text")
+_CONV_OPTIONS = ("seq_idx", "initial_state", "return_final_states", "final_states_out", "cu_seqlens")
+
+
+def _install_conv(module, fwd, update):
+    orig_fn, orig_update = module.causal_conv1d_fn, module.causal_conv1d_update
+
+    def causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.ndim != 3
+            or not hidden_states.shape[-1]
+            or activation not in (None, "silu", "swish")
+            or kwargs.get("dilation", 1) != 1
+            or any(kwargs.get(key) is not None for key in _CONV_OPTIONS)
+        ):
+            return orig_fn(hidden_states, weight, bias, activation=activation, **kwargs)
+        x = hidden_states.transpose(1, 2)
+        if x.dtype != weight.dtype:
+            x = x.to(weight.dtype)
+        out = fwd(
+            x=x,
+            weight=weight,
+            bias=bias,
+            residual=None,
+            initial_state=None,
+            output_final_state=False,
+            activation=activation,
+        )
+        y = out[0] if isinstance(out, tuple) else out
+        return y.transpose(1, 2).to(hidden_states.dtype)
+
+    def causal_conv1d_update(hidden_states, conv_state, weight, bias=None, activation=None):
+        if not (
+            hidden_states.is_cuda
+            and conv_state.is_cuda
+            and hidden_states.ndim == 3
+            and hidden_states.shape[-1] == 1
+            and conv_state.dtype == weight.dtype
+            and activation in (None, "silu", "swish")
+        ):
+            return orig_update(hidden_states, conv_state, weight, bias, activation=activation)
+        x = hidden_states.transpose(1, 2)
+        if x.dtype != weight.dtype:
+            x = x.to(weight.dtype)
+        # FLA shifts the cache in place using packed [batch, channel, width] strides.
+        cache = conv_state.contiguous()
+        out = update(x=x, cache=cache, residual=None, weight=weight, bias=bias, activation=activation)
+        if cache is not conv_state:
+            conv_state.copy_(cache)
+        y = out[0] if isinstance(out, tuple) else out
+        return y.transpose(1, 2).to(hidden_states.dtype)
+
+    causal_conv1d_fn._lamq_orig = orig_fn
+    causal_conv1d_update._lamq_orig = orig_update
+    causal_conv1d_fn._lamq_fla_patched = causal_conv1d_update._lamq_fla_patched = True
+    module.causal_conv1d_fn = causal_conv1d_fn
+    module.causal_conv1d_update = causal_conv1d_update
+
+
+def patch_qwen35_causal_conv1d() -> bool:
+    """Use the optional FLA convolution kernels for Qwen3.5 text decoders."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d_fwd, causal_conv1d_update
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        return False
+
+    available = False
+    for name in ("qwen3_5", "qwen3_5_moe"):
+        try:
+            module = import_module(f"transformers.models.{name}.modeling_{name}")
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            continue
+        if not hasattr(module, "causal_conv1d_fn") or not hasattr(module, "causal_conv1d_update"):
+            continue
+        if not getattr(module.causal_conv1d_fn, "_lamq_fla_patched", False):
+            _install_conv(module, causal_conv1d_fwd, causal_conv1d_update)
+        available = True
+    return available
 
 
 def nope_mask_for_rope_torch(rope, head_dim):
@@ -123,6 +208,10 @@ class _TorchOps(DeviceVotes):
     _span_scores = staticmethod(span_scores)
     _half = staticmethod(torch.Tensor.half)
     _float = staticmethod(torch.Tensor.float)
+
+    @staticmethod
+    def _chunk_limit(tensor=None):
+        return 1 << 23 if tensor is not None and tensor.is_cuda else _VOTE_ELEMENTS
 
     @staticmethod
     def _array(x, like):
@@ -349,15 +438,18 @@ class _GlobalField(BoundedField):
         spaced = torch.cummax(prime - offset, -1).values + offset
         return torch.empty_like(spaced).scatter_(-1, order, spaced)
 
-    def _rotate(self, x, pos):
-        if isinstance(pos, int):
-            pos = torch.arange(pos, pos + x.size(-2), device=x.device)
+    def _angles(self, pos, dtype):
         prefix = "full_attention_" if hasattr(self.rope, "full_attention_inv_freq") else ""
         inv = getattr(self.rope, prefix + "inv_freq")
         scale = getattr(self.rope, prefix + "attention_scaling", 1.0)
         phase = pos[..., None].float() * inv.float()
         phase = torch.cat((phase, phase), -1)
-        return _rotate(x, (phase.cos() * scale).to(x.dtype), (phase.sin() * scale).to(x.dtype))
+        return (phase.cos() * scale).to(dtype), (phase.sin() * scale).to(dtype)
+
+    def _rotate(self, x, pos):
+        if isinstance(pos, int):
+            pos = torch.arange(pos, pos + x.size(-2), device=x.device)
+        return _rotate(x, *self._angles(pos, x.dtype))
 
     def _bias(self, k, size):
         bias = k.new_zeros((*k.shape[:2], 1, size))
@@ -419,57 +511,72 @@ def _backbone(model):
 
 
 def _cache_key(module):
-    return "cache" if "cache" in inspect.signature(module.forward).parameters else "past_key_values"
+    fn = getattr(module, "forward", module)
+    return "cache" if "cache" in inspect.signature(fn).parameters else "past_key_values"
 
 
-@torch.no_grad()
-def extract_query_residuals_torch(model, query_ids, tokenizer=None, taps=None):
-    """Run the stateless prefix of the text decoder without a cache or output head."""
+def _query_metadata(base, h, pos):
     from transformers.masking_utils import (
         create_causal_mask,
         create_sliding_window_causal_mask,
     )
 
-    base = _backbone(model)
-    taps = taps or residual_layers(len(base.layers))
-    ids, skip = query_input(tokenizer, query_ids, base.config)
-    tokens = torch.as_tensor(ids, device=next(base.parameters()).device).view(1, -1).long()
-    h = base.embed_tokens(tokens)
-    pos = torch.arange(h.size(1), device=h.device)[None]
     args = {
         "config": base.config,
         "inputs_embeds": h,
         "attention_mask": None,
-        "past_key_values": None,
+        _cache_key(create_causal_mask): None,
         "position_ids": pos,
     }
     masks = {"full_attention": create_causal_mask(**args), "linear_attention": None}
-    gemma = hasattr(base, "unique_layer_types")
-    shared, tapped, pli = {}, {}, None
-    if gemma:
-        if base.hidden_size_per_layer_input:
-            pli = base.project_per_layer_inputs(h, base.get_per_layer_inputs(tokens, h))
+    if hasattr(base, "unique_layer_types"):
         if "sliding_attention" in base.unique_layer_types:
             masks["sliding_attention"] = create_sliding_window_causal_mask(**args)
         angles = {kind: base.rotary_emb(h, pos, kind) for kind in base.unique_layer_types}
     else:
-        angles = base.rotary_emb(h, pos[None].expand(3, -1, -1))
-    for i in range(max(taps) + 1):
+        rope = base.rotary_emb(h, pos[None].expand(3, -1, -1))
+        angles = {"linear_attention": rope, "full_attention": rope}
+    return masks, angles
+
+
+def _query_layers(base, tokens, h, pos, masks, angles, taps, last, **cache):
+    gemma = hasattr(base, "unique_layer_types")
+    shared, tapped, pli = {}, {}, None
+    if gemma and base.hidden_size_per_layer_input:
+        pli = base.project_per_layer_inputs(h, base.get_per_layer_inputs(tokens, h))
+    for i in range(last + 1):
         kind = base.config.layer_types[i]
-        kwargs = {}
+        kwargs = cache.copy()
         if gemma:
-            kwargs.update(shared_kv_states=shared, per_layer_input=pli[:, :, i, :] if pli is not None else None)
+            kwargs.update(
+                shared_kv_states=shared,
+                per_layer_input=pli[:, :, i, :] if pli is not None else None,
+            )
         h = base.layers[i](
             h,
-            position_embeddings=angles[kind] if gemma else angles,
+            position_embeddings=angles.get(kind),
             attention_mask=masks[kind],
             position_ids=pos,
-            use_cache=False,
+            use_cache=bool(cache),
             **kwargs,
         )
         if i in taps:
-            tapped[i] = h[0, skip:]
+            tapped[i] = h[0]
     return tuple(tapped[i] for i in taps)
+
+
+@torch.no_grad()
+def extract_query_residuals_torch(model, query_ids, tokenizer=None, taps=None):
+    """Run the stateless prefix of the text decoder without a cache or output head."""
+    base = _backbone(model)
+    taps = taps or residual_layers(len(base.layers))
+    ids, skip = query_input(tokenizer, query_ids, base.config)
+    tokens = torch.as_tensor(ids, device=next(base.parameters()).device, dtype=torch.long).view(1, -1)
+    h = base.embed_tokens(tokens)
+    pos = torch.arange(h.size(1), device=h.device)[None]
+    masks, angles = _query_metadata(base, h, pos)
+    hidden = _query_layers(base, tokens, h, pos, masks, angles, taps, max(taps))
+    return tuple(x[skip:] for x in hidden)
 
 
 class BoundedCacheTorch:
@@ -481,7 +588,7 @@ class BoundedCacheTorch:
         self.model = model
         self.base = base = _backbone(model)
         config = base.config
-        if getattr(config, "model_type", "") not in ("qwen3_5_text", "qwen3_5_moe_text", "gemma4_text"):
+        if getattr(config, "model_type", "") not in (*_QWEN_TEXT, "gemma4_text"):
             raise ValueError("Bounded attention requires a Qwen3.5 or Gemma 4 text decoder")
         config._attn_implementation = "sdpa"
         heads = getattr(config, "num_global_key_value_heads", None) or config.num_key_value_heads
@@ -489,6 +596,8 @@ class BoundedCacheTorch:
         self.cfg = replace(cfg, base=kind)
         self.trained = config.max_position_embeddings
         self.device = next(base.parameters()).device
+        if self.device.type == "cuda" and config.model_type in _QWEN_TEXT:
+            patch_qwen35_causal_conv1d()
         self.position = 0
         self.observer = None
         self.cache = DynamicCache(config=config)
@@ -605,6 +714,386 @@ class BoundedCacheTorch:
             return logits if cap is None else (logits / cap).tanh() * cap
 
 
+_CAPTURE_ERRORS = (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, LookupError)
+
+
+def _observed_layers(observe):
+    if observe is None:
+        return ()
+    return tuple(sorted(i for i, (slot, _, _) in observe.select.items() if slot is not None))
+
+
+class _QueryBucket:
+    """Inputs and outputs live outside the shared graph pool and outlast capture."""
+
+    def __init__(self, base, taps, length, observe, layers):
+        self.base, self.taps = base, taps
+        self.last = max((*taps, *layers))
+        self.select = {i: observe.select[i][2] for i in layers}
+        device = next(base.parameters()).device
+        self.ids = torch.zeros((1, length), dtype=torch.long, device=device)
+        self.pos = torch.arange(length, device=device)[None]
+        self.tap_bufs, self.q_bufs = {}, {}
+        self.graph = None
+
+    def record(self, i, q, k=None):
+        if i in self.select:
+            selected = self.select[i](q[0])
+            if i not in self.q_bufs:
+                self.q_bufs[i] = torch.empty_like(selected)
+            self.q_bufs[i].copy_(selected)
+
+    def forward(self, masks, angles=None, **cache):
+        h = self.base.embed_tokens(self.ids)
+        if angles is None:
+            # The read-only global fields supply their own rotary embeddings.
+            angles = {}
+            if "sliding_attention" in masks:
+                angles["sliding_attention"] = self.base.rotary_emb(h, self.pos, "sliding_attention")
+        hidden = _query_layers(self.base, self.ids, h, self.pos, masks, angles, self.taps, self.last, **cache)
+        for i, x in zip(self.taps, hidden, strict=True):
+            if i not in self.tap_bufs:
+                self.tap_bufs[i] = torch.empty_like(x)
+            self.tap_bufs[i].copy_(x)
+
+    def result(self, observe, length, skip):
+        hidden = tuple(self.tap_bufs[i][skip:length].clone() for i in self.taps)
+        heads = None
+        if observe is not None:
+            heads = {observe.select[i][0]: self.q_bufs[i][:, :length].clone() for i in self.select}
+        return hidden, heads
+
+
+def _check_replay(actual, reference, *, cached):
+    hidden, heads = actual
+    expected, queries = reference
+    if (heads or {}).keys() != (queries or {}).keys():
+        raise ValueError("Query graph returned different attention layers")
+    pairs = list(zip(hidden, expected, strict=True))
+    pairs.extend((q, queries[i]) for i, q in (heads or {}).items())
+    if any(x.shape != y.shape for x, y in pairs):
+        raise ValueError("Query graph output shape mismatch")
+    checks = []
+    for x, y in pairs:
+        if not x.numel():
+            continue
+        ref = y.float()
+        diff = x.float() - ref
+        if x.dtype == torch.float32:
+            limit = 1e-3
+        elif cached:
+            # Padding can change rounding. Bound both the overall deviation
+            # and individual outliers at the scale of each tap or query tensor.
+            relative = diff.norm() / ref.norm().clamp_min(1e-6)
+            checks.append(("relative L2 error", relative, 2e-2))
+            limit = 5e-2 + 3e-2 * ref.abs().amax()
+        else:
+            limit = 2e-2 + 1e-2 * ref.abs().amax()
+        checks.append(("maximum absolute error", diff.abs().amax(), limit))
+    if checks:
+        # Synchronize once for the whole bucket.
+        passed = torch.stack([value < limit for _, value, limit in checks]).tolist()
+        for ok, (metric, value, limit) in zip(passed, checks, strict=True):
+            if not ok:
+                raise ValueError(f"Query graph {metric} {value:g} exceeds tolerance {limit:g}")
+
+
+class _QueryRunner:
+    """Capture each shape once. Only private buffers and model weights are live on replay."""
+
+    def __init__(self, stats):
+        self.stats = stats
+        self.buckets = {}
+        self.disabled = False
+        self.pool = self.side = None
+
+    def close(self):
+        for bucket in self.buckets.values():
+            if bucket.graph is not None:
+                # An interrupted capture may already have invalidated its handle.
+                with suppress(RuntimeError):
+                    bucket.graph.reset()
+        self.buckets.clear()
+        self.pool = self.side = None
+
+    def _capture(self, bucket, cache, observe, reference):
+        current = torch.cuda.current_stream()
+        self.side.wait_stream(current)
+        try:
+            with torch.cuda.stream(self.side), self._attached(bucket, cache) as forward:
+                forward()
+                forward()
+                if reference is None:
+                    reference = bucket.result(observe, bucket.ids.size(1), 0)
+                bucket.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(bucket.graph, pool=self.pool, stream=self.side):
+                    forward()
+        finally:
+            current.wait_stream(self.side)
+        for buf in (*bucket.tap_bufs.values(), *bucket.q_bufs.values()):
+            buf.record_stream(current)
+            buf.zero_()
+        return reference
+
+    def bucket(self, base, taps, length, observe, cache):
+        size = next(n for n in self.sizes if n >= length)
+        layers = _observed_layers(observe)
+        key = (size, layers)
+        bucket = self.buckets.get(key)
+        if bucket is None:
+            bucket = _QueryBucket(base, taps, size, observe, layers)
+            self._allocate(bucket, cache)
+            self.buckets[key] = bucket
+        return bucket
+
+    def replay(self, bucket, ids, observe, skip, cache, reference):
+        length = len(ids)
+        tokens = torch.as_tensor(ids, dtype=torch.long, device=bucket.ids.device).view(1, -1)
+        bucket.ids[:, :length].copy_(tokens)
+        # Every mixer is causal. The padded suffix cannot affect real query tokens.
+        bucket.ids[:, length:].zero_()
+        if cache is not None:
+            self._load(bucket, cache, length)
+        if bucket.graph is None:
+            reference = self._capture(bucket, cache, observe, reference)
+        bucket.graph.replay()
+        result = bucket.result(observe, length, skip)
+        if reference is not None:
+            actual = result if cache is not None else bucket.result(observe, bucket.ids.size(1), 0)
+            _check_replay(actual, reference, cached=cache is not None)
+            self.stats[self.name + "_captures"] += 1
+        self.stats[self.name + "_replays"] += 1
+        return result
+
+
+class _StatelessQueryRunner(_QueryRunner):
+    name = "stateless"
+    sizes = (64, 128, 256, 384, 512, 768, 1024)
+
+    @staticmethod
+    def _allocate(bucket, cache):
+        h = bucket.base.embed_tokens(bucket.ids)
+        bucket.masks, bucket.angles = _query_metadata(bucket.base, h, bucket.pos)
+
+    @staticmethod
+    @contextmanager
+    def _attached(bucket, cache):
+        def record(i, module, args, output):
+            bucket.record(i, output.transpose(1, 2))
+
+        with ExitStack() as hooks:
+            for i in bucket.select:
+                norm = bucket.base.layers[i].self_attn.q_norm
+                hooks.enter_context(norm.register_forward_hook(partial(record, i)))
+            yield partial(bucket.forward, bucket.masks, bucket.angles)
+
+
+def _prefix_capacity(field):
+    return field.cfg.anchor + (field.cfg.gist if field.merge else 0) + field.capacity
+
+
+class _ReadOnlyGlobal:
+    """Fixed query slots follow a variable-length prefix and a masked gap."""
+
+    def __init__(self, field, pos, causal):
+        self.start = _prefix_capacity(field)
+        self.causal = causal
+        size = self.start + pos.size(1)
+        self.k, self.v = (field._alloc(x, size) for x in field.anchor)
+        heads = self.k.size(1) if field.merge else 1
+        self.bias = self.k.new_zeros((1, heads, 1, size))
+        self.cos, self.sin = field._angles(pos, self.k.dtype)
+
+    def load(self, field, length, positions):
+        # Mirror the readout fork's window and chronological tail without
+        # copying its storage. _prefix only reads these views.
+        view = copy.copy(field)
+        view.window = max(field.cfg.readout_window, field.n)
+        view.n = min(field.n, max(0, field.cfg.readout_window - length))
+        view.first = 0
+        view.tail = tuple(field._ordered(x)[..., field.n - view.n :, :] for x in field.tail)
+        keys, values, cursor = view._prefix(field.length + length > field.trained)
+        end = 0
+        for k, v in zip(keys, values, strict=True):
+            start, end = end, end + k.size(-2)
+            self.k[..., start:end, :].copy_(k)
+            self.v[..., start:end, :].copy_(v)
+        self.bias.zero_()
+        self.bias[..., end : self.start].fill_(-torch.inf)
+        if field.gist is not None:
+            a = field.cfg.anchor
+            self.bias[..., 0, a : a + field.gist.n].copy_(field.gist.mass.clamp_min(1).log())
+        cos, sin = field._angles(positions + cursor, self.k.dtype)
+        self.cos.copy_(cos)
+        self.sin.copy_(sin)
+
+    def update(self, k, v):
+        self.k[..., self.start :, :].copy_(_rotate(k, self.cos, self.sin))
+        self.v[..., self.start :, :].copy_(v)
+        return self.k, self.v, self.bias + self.causal, self.cos, self.sin
+
+    @staticmethod
+    def attend(q, read, scale):
+        k, v, bias, cos, sin = read
+        groups = q.size(1) // k.size(1)
+        if groups > 1 and bias.size(1) > 1:
+            bias = bias.repeat_interleave(groups, 1)
+        return F.scaled_dot_product_attention(
+            _rotate(q, cos, sin),
+            k,
+            v,
+            attn_mask=bias,
+            scale=scale,
+            enable_gqa=groups > 1,
+        )
+
+
+def _native_cache_layers(cache):
+    """Shared sliding layers consume their owner's keys and have no local state."""
+    for i, layer in enumerate(cache.cache.layers):
+        kind = cache.base.config.layer_types[i]
+        if kind == "sliding_attention" and getattr(cache.base.layers[i].self_attn, "is_kv_shared_layer", False):
+            continue
+        yield i, kind, layer
+
+
+class _ReadOnlyNativeCache:
+    """Give native layers private sliding buffers and immutable recurrent inputs."""
+
+    def __init__(self, cache, pos):
+        self.layers, self.sliding = {}, {}
+        self.masks = {"full_attention": None, "linear_attention": None}
+        config = cache.base.config
+        for i, kind, layer in _native_cache_layers(cache):
+            if kind == "linear_attention":
+                self.layers[i] = SimpleNamespace(
+                    conv_states={0: torch.empty_like(layer.conv_states[0])},
+                    recurrent_states={0: torch.empty_like(layer.recurrent_states[0])},
+                    record_past=False,
+                )
+            elif kind == "sliding_attention":
+                self.start = config.sliding_window - 1
+                size = self.start + pos.size(1)
+                self.sliding[i] = tuple(_GlobalField._alloc(x, size) for x in (layer.keys, layer.values))
+        if self.sliding:
+            self.rows = pos[0, :, None]
+            self.cols = torch.arange(self.start, device=pos.device)
+            mask = torch.empty(
+                (1, 1, pos.size(1), self.start + pos.size(1)),
+                dtype=torch.bool,
+                device=pos.device,
+            )
+            mask[..., self.start :] = (pos <= self.rows) & (self.rows - pos < config.sliding_window)
+            self.masks["sliding_attention"] = mask
+
+    def load(self, cache):
+        layers = cache.cache.layers
+        for i, buffers in self.layers.items():
+            buffers.conv_states[0].copy_(layers[i].conv_states[0])
+            buffers.recurrent_states[0].copy_(layers[i].recurrent_states[0])
+        if self.sliding:
+            prev = layers[next(iter(self.sliding))].keys.size(-2)
+            for i, (k, v) in self.sliding.items():
+                k[..., :prev, :].copy_(layers[i].keys)
+                v[..., :prev, :].copy_(layers[i].values)
+            valid = (self.cols < prev) & (self.cols > prev + self.rows - cache.base.config.sliding_window)
+            self.masks["sliding_attention"][..., : self.start].copy_(valid)
+
+    def update(self, k, v, layer_idx, *args, **kwargs):
+        keys, values = self.sliding[layer_idx]
+        keys[..., self.start :, :].copy_(k)
+        values[..., self.start :, :].copy_(v)
+        return keys, values
+
+    def has_previous_state(self, layer_idx, state_idx=0):
+        return True
+
+    def get_conv_state(self, layer_idx, state_idx=0):
+        return self.layers[layer_idx].conv_states[state_idx]
+
+    def get_recurrent_state(self, layer_idx, state_idx=0):
+        return self.layers[layer_idx].recurrent_states[state_idx]
+
+    def get_recurrent_states_to_keep(self, layer_idx):
+        return 0
+
+    def is_recording_past(self, layer_idx):
+        return False
+
+    def increase_count(self, layer_idx, state_idx=0):
+        pass
+
+    def update_conv_state(self, mixed_qkv, layer_idx, state_idx=0, **kwargs):
+        return torch.cat([self.layers[layer_idx].conv_states[state_idx], mixed_qkv], dim=-1)
+
+    def update_recurrent_state(self, val, layer_idx, **kwargs):
+        return val
+
+
+class _CachedQueryRunner(_QueryRunner):
+    name = "cached"
+    sizes = (64, 128, 256)
+
+    @staticmethod
+    def eligible(cache, length):
+        if cache.position <= 0 or not cache.fields:
+            return False
+        cfg = cache.cfg
+        for field in cache.fields.values():
+            # Eager readout splits a query at the training boundary and changes
+            # rotary frames. One set of prefix keys cannot represent both.
+            if field.length < field.trained < field.length + length:
+                return False
+            if not field.merge and field.length > field.trained:
+                return False
+            window = max(cfg.readout_window, field.n)
+            if not field.merge and length > window:
+                return False
+            if field.merge and field.n + length >= window + cfg.bridge:
+                return False
+            tail = min(field.n, max(0, cfg.readout_window - length))
+            prefix = min(field.length, cfg.anchor) + tail + (field.gist.n if field.gist else 0)
+            if prefix > _prefix_capacity(field):
+                return False
+        config = cache.base.config
+        for _, kind, layer in _native_cache_layers(cache):
+            if kind == "linear_attention" and not layer.has_previous_state.get(0, False):
+                return False
+            if kind == "sliding_attention" and (
+                getattr(layer, "keys", None) is None or layer.keys.size(-2) > config.sliding_window - 1
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _allocate(bucket, cache):
+        length = bucket.ids.size(1)
+        field = next(iter(cache.fields.values()))
+        capacity = _prefix_capacity(field)
+        causal = field.anchor[0].new_full((length, capacity + length), -torch.inf).triu_(capacity + 1)
+        bucket.fields = {i: _ReadOnlyGlobal(f, bucket.pos, causal[None, None]) for i, f in cache.fields.items()}
+        bucket.native = _ReadOnlyNativeCache(cache, bucket.pos)
+        bucket.steps, bucket.pos = bucket.pos, torch.empty_like(bucket.pos)
+
+    @staticmethod
+    def _load(bucket, cache, length):
+        torch.add(bucket.steps, cache.position, out=bucket.pos)
+        for i, buffers in bucket.fields.items():
+            buffers.load(cache.fields[i], length, bucket.steps)
+        bucket.native.load(cache)
+
+    @staticmethod
+    @contextmanager
+    def _attached(bucket, cache):
+        # Reuse the normal projections, gating and KV sharing. Neither the
+        # observer nor the attention wrappers survive capture on the model.
+        reader = copy.copy(cache)
+        reader.cache, reader.fields, reader.observer = bucket.native, bucket.fields, bucket.record
+
+        with reader.attached():
+            yield partial(bucket.forward, bucket.native.masks, **{reader.cache_arg: bucket.native})
+
+
 class BoundedRecallSessionTorch(RecallSession):
     _binary_class = ResidualBinaryIndexTorch
     _key_class = NoPEKeyIndexTorch
@@ -613,8 +1102,74 @@ class BoundedRecallSessionTorch(RecallSession):
     def __init__(self, model, tokenizer, cfg, projections=None):
         self.model, self.tokenizer, self.cfg = model, tokenizer, cfg
         self.projections = projections
-        self.taps = residual_layers(len(_backbone(model).layers))
+        base = _backbone(model)
+        self.taps = residual_layers(len(base.layers))
+        if next(base.parameters()).is_cuda and base.config.model_type in _QWEN_TEXT:
+            patch_qwen35_causal_conv1d()
+        self.query_graph_stats = {
+            "stateless_captures": 0,
+            "stateless_replays": 0,
+            "stateless_fallbacks": 0,
+            "cached_captures": 0,
+            "cached_replays": 0,
+            "cached_fallbacks": 0,
+            "last_error": None,
+        }
+        self._stateless_runner = _StatelessQueryRunner(self.query_graph_stats)
+        self._cached_runner = _CachedQueryRunner(self.query_graph_stats)
+        self._query_signature = None
         self.reset()
+
+    def reset(self, *, opening=(), query_prefix_skip=0):
+        super().reset(opening=opening, query_prefix_skip=query_prefix_skip)
+        base = _backbone(self.model)
+        param = next(base.parameters())
+        signature = (
+            self.model,
+            base,
+            param.device,
+            param.dtype,
+            param.data_ptr(),
+            tuple(self.taps),
+            (self.cfg.base, self.cfg.anchor, self.cfg.gist, self.cfg.window, self.cfg.bridge),
+            tuple(base.config.layer_types),
+            getattr(base.config, "sliding_window", None),
+        )
+        if self._query_signature is not None and signature != self._query_signature:
+            self.close_query_graphs()
+        self._query_signature = signature
+
+    def close_query_graphs(self):
+        """Release all captured graphs and allow the next query to capture afresh."""
+        for runner in (self._stateless_runner, self._cached_runner):
+            runner.close()
+            runner.disabled = False
+
+    @torch.inference_mode()
+    def _run_query_graph(self, runner, ids, observe, skip=0, cache=None):
+        reference = None
+        try:
+            if (
+                not runner.disabled
+                and 1 <= len(ids) <= runner.sizes[-1]
+                and (cache is None or runner.eligible(cache, len(ids)))
+            ):
+                base = _backbone(self.model)
+                with torch.cuda.device(next(base.parameters()).device):
+                    if runner.pool is None:
+                        pool, side = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
+                        for other in (self._stateless_runner, self._cached_runner):
+                            other.pool, other.side = pool, side
+                    bucket = runner.bucket(base, self.taps, len(ids), observe, cache)
+                    if cache is not None and bucket.graph is None:
+                        reference = super()._query_with_cache(ids)
+                    return runner.replay(bucket, ids, observe, skip, cache, reference)
+        except _CAPTURE_ERRORS as exc:
+            runner.disabled = True
+            runner.close()
+            self.query_graph_stats["last_error"] = f"{runner.name}: {type(exc).__name__}: {exc}"
+        self.query_graph_stats[runner.name + "_fallbacks"] += 1
+        return reference
 
     def _fresh_cache(self):
         cache = BoundedCacheTorch(self.model, self.cfg)
@@ -648,6 +1203,18 @@ class BoundedRecallSessionTorch(RecallSession):
             torch.cuda.synchronize(self.cache.device)
 
     def _query_hidden(self, ids, observe=None):
+        base = _backbone(self.model)
+        if not self.model.training and next(base.parameters()).is_cuda:
+            prepared, skip = query_input(self.tokenizer, ids, base.config)
+            result = self._run_query_graph(self._stateless_runner, prepared, observe, skip)
+            if result is not None:
+                hidden, heads = result
+                for slot, q in (heads or {}).items():
+                    observe._queries.setdefault(slot, []).append(q)
+                return hidden
+        return self._eager_query_hidden(ids, observe)
+
+    def _eager_query_hidden(self, ids, observe=None):
         if observe is None:
             return extract_query_residuals_torch(self.model, ids, self.tokenizer, self.taps)
 
@@ -657,11 +1224,21 @@ class BoundedRecallSessionTorch(RecallSession):
         # The stateless pass uses the native attention modules. Their normalized
         # queries are available immediately before the rotary embedding.
         with ExitStack() as hooks:
-            for i in observe.select:
-                norm = self.cache.base.layers[i].self_attn.q_norm
+            base = _backbone(self.model)
+            layers = _observed_layers(observe)
+            for i in layers:
+                norm = base.layers[i].self_attn.q_norm
                 hooks.enter_context(norm.register_forward_hook(partial(tap, i)))
-            taps = (*self.taps, max(observe.select))
-            return extract_query_residuals_torch(self.model, ids, self.tokenizer, taps)[:2]
+            taps = (*self.taps, layers[-1]) if layers else self.taps
+            return extract_query_residuals_torch(self.model, ids, self.tokenizer, taps)[: len(self.taps)]
+
+    def _query_with_cache(self, ids):
+        if isinstance(self.cache, BoundedCacheTorch) and self.cache.device.type == "cuda" and not self.model.training:
+            observe = self._observe(queries=self.qk_index is not None, keys=False)
+            result = self._run_query_graph(self._cached_runner, ids, observe, cache=self.cache)
+            if result is not None:
+                return result
+        return super()._query_with_cache(ids)
 
     @staticmethod
     def _memory(cache):
