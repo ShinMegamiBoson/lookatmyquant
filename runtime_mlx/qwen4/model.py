@@ -1520,6 +1520,7 @@ class PackedQwen4MoEMLX:
         ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
         positions, outputs, gates = [], [], []
+        pending = []
         for e in self._active_experts(ids):
             pos = np.flatnonzero(ids == e)
             tok = mx.array(pos // k, dtype=mx.int32)
@@ -1528,10 +1529,20 @@ class PackedQwen4MoEMLX:
             if self._training_mode:
                 gates.append(gu)
             if self.gu_slot[e] < 0:
-                # Break the lazy graph's references to cold weights before staging another expert.
-                mx.eval(y)
+                if self._training_mode:
+                    mx.eval(y)
+                elif N > 1 or routed_slots is not None:
+                    # A decode step can defer all experts until the next layer's
+                    # routing decision. During prefill bound live cold weights
+                    # to one token's fan-out, even across multiple chunks.
+                    pending.append(y)
+                    if len(pending) == k:
+                        mx.eval(*pending)
+                        pending.clear()
             positions.append(pos)
             outputs.append(y)
+        if pending:
+            mx.eval(*pending)
         order = mx.array(np.argsort(np.concatenate(positions)), dtype=mx.int32)
         routed = mx.concatenate(outputs)[order]
         if self._training_mode:
