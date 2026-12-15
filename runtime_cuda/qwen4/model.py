@@ -30,6 +30,7 @@ from safetensors.torch import load_file as st_load_pt
 
 from .. import open_model as open_model
 from ..format_metadata import CUSTOM_RTR_FORMATS
+from ..inkling.formats import FMT_PARAMS
 from ..inkling.formats import (
     decode_lm,
     decode_nvfp4,
@@ -672,6 +673,64 @@ class _RoutedExperts(torch.autograd.Function):
         return dx.to(x.dtype), None, dw, None
 
 
+# Prefill switches the CUDA MoE from the per-pair `MoESideGEMV` (each routed token re-decodes its expert's codes) to the
+# grouped tensor-core matmul (each expert decoded once per block of its tokens) from this many routed pairs per expert
+# on average. Qwen4-35B-A3B 14.7GB, 4096-token prefill on an RTX 3090, two runs (tok/s, per pair -> grouped):
+# 1024-token chunks (32 pairs per expert) 202-207 -> 206-209, 2048-token chunks (64) 224-226 -> 433-454.
+# The default 512-token chunk (16 pairs per expert) stays on the per-pair path.
+GROUPED_MOE_MIN_PAIRS_PER_EXPERT = 64
+GROUPED_MOE_MAX_TOKENS = 4096  # bounds the [tokens * top-k, 2 * intermediate] float32 workspace of one grouped call
+
+
+def _grouped_expert_side(mats, m: int, n: int, eids: torch.Tensor, x: torch.Tensor, x_div: int,
+                         x_nv: torch.Tensor | None = None) -> torch.Tensor:
+    """`y[p] = W[eids[p]] @ x[p // x_div]` for every routed pair, grouped by expert through `packed_matmul`.
+
+    `mats` holds one `(fmt, local_of [E] int64, n_local, codes, scales, table)` per expert format, `local_of` being -1
+    for experts stored in another format. Trellis experts read the rotated `x`; NVFP4 (`nvfp4r`) experts read `x_nv`,
+    one block-rotated row per pair, with `scales` the block scales and `table` the per-expert outer scales."""
+    from ..inkling.triton_kernels import SMALL_BLOCK_T, group_by_expert, packed_matmul, prefill_block_t
+
+    P = eids.numel()
+    y = torch.zeros(P, m, dtype=torch.float32, device=eids.device)
+    for fmt, local_of, n_local, codes, scales, table in mats:
+        loc = local_of[eids]
+        pairs = torch.nonzero(loc >= 0).squeeze(1)
+        if pairs.numel() == 0:
+            continue
+        kernel_fmt = "nvfp4" if fmt == "nvfp4r" else fmt
+        # As in Inkling: 64-token blocks only once this format's experts average more than 32 pairs.
+        bt = prefill_block_t(kernel_fmt, eids.device) if pairs.numel() > n_local * 32 else SMALL_BLOCK_T
+        block_expert, block_pairs = group_by_expert(loc[pairs], n_local, bt)
+        block_pairs = torch.where(block_pairs >= 0, pairs.to(torch.int32)[block_pairs.clamp(min=0).long()], block_pairs)
+        if fmt == "nvfp4r":
+            packed_matmul(x_nv, codes, scales, "nvfp4", m, n, levels=table, block_expert=block_expert,
+                          block_pairs=block_pairs, n_pairs=P, x_div=1, BLOCK_T=bt, out=y)
+        else:
+            packed_matmul(x, codes, scales, fmt, m, n, lut=table, block_expert=block_expert,
+                          block_pairs=block_pairs, n_pairs=P, x_div=x_div, BLOCK_T=bt, out=y)
+    return y
+
+
+def _grouped_expert_mats(slabs: dict, luts: dict, fmt_ids, slots, num_experts: int, device) -> list | None:
+    """Per-format inputs of `_grouped_expert_side`, or None when a format has no grouped kernel."""
+    mats = []
+    for fmt, d in slabs.items():
+        if fmt != "nvfp4r" and fmt not in FMT_PARAMS:
+            return None
+        local_of = torch.full((num_experts,), -1, dtype=torch.int64)
+        for e in range(num_experts):
+            if ID_TO_FMT[int(fmt_ids[e])] == fmt:
+                local_of[e] = int(slots[e])
+        codes = d["codes"]
+        if fmt == "nvfp4r":
+            mats.append((fmt, local_of.to(device), codes.shape[0], codes, d["block_scales"], d["outer"].float().reshape(-1)))
+        else:
+            codes = codes.view(torch.int32) if codes.dtype == torch.uint8 else codes
+            mats.append((fmt, local_of.to(device), codes.shape[0], codes, d["scales"], luts[fmt]))
+    return mats
+
+
 class PackedQwen4MoE:
     """256-expert MoE + gated shared expert with zero-sync fused `MoESideGEMV` on whole-RAM CUDA builds."""
 
@@ -763,6 +822,7 @@ class PackedQwen4MoE:
 
         # Build zero-sync single-launch MoESideGEMV for whole-RAM CUDA decode
         self._fast_moe = False
+        self._grouped_mats = None
         if device.type == "cuda" and not self.is_split:
             self._init_fast_cuda_moe(em, device)
 
@@ -835,6 +895,9 @@ class PackedQwen4MoE:
             self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_out_mask, self._dn_has_nv,
         ) = _build_side(self.dn_slabs, self.dn_luts, dn_non_nv, self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
         self._fast_moe = True
+        gu_mats = _grouped_expert_mats(self.gu_slabs, self.gu_luts, self.gu_fmt, self.gu_slot, self.E, device)
+        dn_mats = _grouped_expert_mats(self.dn_slabs, self.dn_luts, self.dn_fmt, self.dn_slot, self.E, device)
+        self._grouped_mats = None if gu_mats is None or dn_mats is None else {"gu": gu_mats, "dn": dn_mats}
 
     @staticmethod
     def _rotate_expert_output(y: torch.Tensor, eids: torch.Tensor, signs: torch.Tensor | None,
@@ -926,6 +989,23 @@ class PackedQwen4MoE:
             tok_pos, k_pos = np.where(idx_cpu == e)
             yield e, torch.from_numpy(tok_pos).to(indices.device), torch.from_numpy(k_pos).to(indices.device)
 
+    def _grouped_routed(self, x, xr, topk_idx, topk_w):
+        """Long-prefill MoE: the per-pair rotations of `_fast_moe_slice`, the matmuls grouped by expert."""
+        N, H = x.shape
+        K = topk_idx.shape[1]
+        eids = topk_idx.reshape(-1).long()
+        x_nv = None
+        if self._gu_has_nv:
+            x_nv = _block16_rht_in(x.repeat_interleave(K, dim=0), self._gu_s_blk_all.index_select(0, eids))
+        gu_y = _grouped_expert_side(self._grouped_mats["gu"], 2 * self.I, self.H, eids, xr, K, x_nv)
+        gu_out = self._rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).to(x.dtype)
+        mid = fused_swiglu_split(gu_out)
+        xr_dn = _fast_rht_in(mid.unsqueeze(1), self._dn_s_in_all.index_select(0, eids)).squeeze(1)
+        mid_nv = _block16_rht_in(mid, self._dn_s_blk_all.index_select(0, eids)) if self._dn_has_nv else None
+        dn_y = _grouped_expert_side(self._grouped_mats["dn"], self.H, self.I, eids, xr_dn, 1, mid_nv)
+        dn_out = self._rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask).to(x.dtype)
+        return (dn_out.view(N, K, H).float() * topk_w.float().unsqueeze(-1)).sum(dim=1).to(x.dtype)
+
     def _routed(self, x, topk_idx, topk_w):
         N, H = x.shape
         K = topk_idx.shape[1]
@@ -958,6 +1038,12 @@ class PackedQwen4MoE:
 
                 return (dn_out.view(n_s, K, H).float() * w_s.float().unsqueeze(-1)).sum(dim=1).to(x_s.dtype)
 
+            if self._grouped_mats is not None and N * K >= GROUPED_MOE_MIN_PAIRS_PER_EXPERT * self.E:
+                out = torch.empty_like(x)
+                for s0 in range(0, N, GROUPED_MOE_MAX_TOKENS):
+                    s1 = min(N, s0 + GROUPED_MOE_MAX_TOKENS)
+                    out[s0:s1] = self._grouped_routed(x[s0:s1], xr_all[s0:s1], topk_idx[s0:s1], topk_w[s0:s1])
+                return out
             if N <= 64:
                 out = _fast_moe_slice(x, xr_all, topk_idx, topk_w)
             else:
