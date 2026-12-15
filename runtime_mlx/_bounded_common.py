@@ -766,7 +766,7 @@ def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, c
         valid = exclude_seeds(mask, [c], 4)
         if not snippet or valid.sum() < 2:
             continue
-        state = session._project_query(snippet[: min(192, budget)] + ctx.query_ids)
+        state = session._project_followup(snippet[: min(192, budget)], ctx.query_ids)
         if i < 2:
             valid_fine = np.repeat(valid, parts)[: len(fine)] & fine_mask
             updated, detail = session._score_adaptive_hop(
@@ -858,6 +858,9 @@ class Projection:
     layer: int
     mean: object
     matrix: object
+
+    def whiten(self, x):
+        return (x - self.mean) @ self.matrix
 
 
 def _orthonormal(x):
@@ -1387,6 +1390,316 @@ class NoPEKeyIndex(_SpanIndex):
         return blocks, scores
 
 
+def pq_schedule(shape, m, k, steps):
+    """E-means mini-batches and cosine learning rates, followed by one hard epoch."""
+    if len(shape) < 2 or min(*shape, m, k, steps) < 1 or shape[-1] % m:
+        raise ValueError("Expected nonempty vectors, positive sizes and rank divisible by the subspace count")
+    n = shape[-2]
+    k = min(k, n)
+    batch = min(n, max(1, round(0.035 * k**0.13 * n**0.88 * steps**0.81)))
+    peak = min(1.0, 0.824 * k**-0.46 * batch**0.90 * n**-0.45 * steps**-0.11)
+    epochs = max(1, steps - 1)
+    updates = epochs * math.ceil(n / batch)
+    rates = [peak * (1 + math.cos(math.pi * i / max(1, updates - 1))) / 2 for i in range(updates)]
+    return k, batch, np.reshape(rates, (epochs, -1)).tolist()
+
+
+class CompactNoPEKeyIndex(NoPEKeyIndex):
+    """Search low-rank product codes using per-page bounds on the unquantized keys."""
+
+    def __init__(self, cfg, owners=(0,), *, document_start=0):
+        super().__init__(cfg, owners, document_start=document_start)
+        self.all_groups = self.groups
+        self.rank = cfg.qk_rank
+        self.pq_subspaces = cfg.qk_pq_subspaces
+        self.page_size = self.page_tokens = cfg.qk_page_tokens
+        self.storage_tier = cfg.qk_storage_tier
+        self._pending_queries = {}
+        self._slices, self.active_heads, self.head_scores = {}, {}, {}
+        self.n_tokens = self.total_kv_heads = self.active_kv_heads = 0
+        self._capacity = self._reserved = 0
+
+    @property
+    def n_pages(self):
+        return math.ceil(self.n_tokens / self.page_tokens)
+
+    def reserve(self, n_tokens):
+        """Defer allocation until calibration determines the retained head count."""
+        self._reserved = max(self._reserved, n_tokens)
+
+    def append(self, keys, queries=None):
+        length = _heads(keys, next(iter(self.groups))).shape[1]
+        start = 0
+        if not self.means:
+            start = min(length, self.cfg.calibration_tokens - self._buffered)
+            for owner, layers in self.groups.items():
+                self._pending[owner].append(self._sample(_heads(keys, owner)[:, :start]))
+                if queries is not None:
+                    for i in layers:
+                        self._pending_queries.setdefault(i, []).append(self._sample(_heads(queries, i)[:, :start]))
+            self._buffered += start
+            if self._buffered < self.cfg.calibration_tokens:
+                return
+            self.reserve(self._buffered + length - start)
+            self.finalize_calibration()
+        if start < length:
+            self._ensure_capacity(self.n_tokens + length - start)
+            for lo in range(start, length, self._chunk_size):
+                x = self._selected_keys(keys, slice(lo, lo + self._chunk_size))
+                self._store(self._rotate(x - self._mean, self._basis))
+
+    def _specificity(self, keys, layers):
+        """Mean KL from uniform attention over keys at least 32 tokens in the past."""
+        h, n, d = keys.shape
+        first = max(512 if n > 512 else n // 2, self.sink_skip + 32)
+        pos = self._array(np.arange(n, dtype=np.int32), keys)
+        eligible = pos[self.sink_skip : n - 32] <= pos[first:, None] - 32
+        count = self._float(eligible.sum(-1, True))
+        k = keys[:, self.sink_skip : n - 32].swapaxes(1, 2)
+        scores, rows = 0, 0
+        for i in layers:
+            query = self._cat(self._pending_queries[i], 1)[:, first:]
+            q = self._float(query).reshape(h, -1, n - first, d)
+            logits = (q.reshape(h, -1, d) @ k).reshape(*q.shape[:-1], -1)
+            logits = self._where(eligible, logits, 0)
+            centered = self._where(eligible, logits - logits.sum(-1, True) / count, 0)
+            sd = self._sqrt(centered.square().sum(-1, True) / count)
+            z = centered / self._clip(sd, 1e-12, math.inf)
+            lp = self._log_softmax(self._where(eligible, 2 * z, -math.inf))
+            kl = (lp.exp() * (self._where(eligible, lp, 0) + count.log())).sum(-1)
+            scores = scores + self._clip(kl, 0, math.inf).sum((1, 2))
+            rows += q.shape[1] * q.shape[2]
+            self._realize(scores)
+        return scores / rows
+
+    def _select_heads(self, keys):
+        self._head_counts = {o: len(x) for o, x in keys.items()}
+        pairs = [(o, i) for o, h in self._head_counts.items() for i in range(h)]
+        self.total_kv_heads = len(pairs)
+        n = self._buffered
+        if n >= max(64, self.sink_skip + 34) and all(
+            sum(q.shape[1] for q in self._pending_queries.get(i, ())) == n
+            for layers in self.groups.values()
+            for i in layers
+        ):
+            scores = self._cat([self._specificity(keys[o], layers) for o, layers in self.groups.items()])
+            self.head_scores = dict(zip(pairs, scores.tolist(), strict=True))
+            count = max(self.cfg.qk_min_active_heads, math.ceil(len(pairs) * self.cfg.qk_keep_head_fraction))
+            pairs = sorted(pairs, key=self.head_scores.__getitem__, reverse=True)[:count]
+        # Keep head slices in the same order as the owners used for routing.
+        for o in self.all_groups:
+            heads = tuple(sorted(i for owner, i in pairs if owner == o))
+            if heads:
+                self.active_heads[o] = heads
+                start = self.active_kv_heads
+                self.active_kv_heads += len(heads)
+                self._slices[o] = slice(start, self.active_kv_heads)
+        self.groups = {o: self.all_groups[o] for o in self.active_heads}
+
+    def _selected_keys(self, keys, part):
+        return self._float(
+            self._stack([_heads(keys, o)[i, part] for o, heads in self.active_heads.items() for i in heads])
+        )
+
+    def finalize_calibration(self):
+        if not self._buffered:
+            return
+        keys = {o: self._float(self._cat(parts, 1)) for o, parts in self._pending.items()}
+        self._select_heads(keys)
+        self._pending_queries.clear()
+        self._pending.clear()
+        x = self._selected_keys(keys, slice(None))
+        d = x.shape[-1]
+        m = min(self.pq_subspaces, d)
+        if self.rank is None:
+            self.rank = math.ceil(min(64, max(32, d // 4)) / m) * m
+        self.rank = min(d, self.rank)
+        self.pq_subspaces = max(i for i in range(1, min(m, self.rank) + 1) if self.rank % i == 0)
+        valid = x[:, self.sink_skip :] if self.sink_skip < self._buffered else x[:, :1] * 0
+        self._mean = valid.mean(1, True)
+        self._basis = self._svd_basis(valid - self._mean, self.rank)
+        for o, s in self._slices.items():
+            self.means[o], self.rotations[o] = self._mean[s], self._basis[s]
+        low = self._rotate(x - self._mean, self._basis)
+        training = low[:, self.sink_skip :] if self.sink_skip < self._buffered else low[:, :1] * 0
+        self.codebooks = self._fit_books(training, self.pq_subspaces, self.cfg.qk_pq_centroids)
+        # Limit the temporary matrix of distances to all centroids.
+        self._chunk_size = max(1, self._chunk_limit(x) * 4 // (len(x) * self.pq_subspaces * self.cfg.qk_pq_centroids))
+        self._ensure_capacity(self._buffered)
+        self._store(low)
+        self._buffered = 0
+
+    def _ensure_capacity(self, end):
+        if end > self._capacity:
+            size = max(end, self._reserved, 2 * self._capacity)
+            self._allocate(size, math.ceil(size / self.page_tokens))
+            self._capacity = size
+
+    def _store(self, low):
+        start, length = self.n_tokens, low.shape[1]
+        end = start + length
+        self._write_codes(low, start, end)
+        p = self.page_tokens
+        page, offset = divmod(start, p)
+        skip = min(length, max(0, self.sink_skip - start))
+        valid = low[:, skip:].swapaxes(1, 2)
+        for upper, target in ((False, self.k_min), (True, self.k_max)):
+            padded = self._pad(valid, offset + skip, -end % p, -math.inf if upper else math.inf)
+            values = (self._max if upper else self._min)(padded.reshape(len(low), self.rank, -1, p), -1)
+            values = self._outward(values.swapaxes(1, 2), upper)
+            if offset:
+                merge = self._maximum if upper else self._minimum
+                values[:, 0] = merge(values[:, 0], target[:, page])
+            target[:, page : page + values.shape[1]] = values
+        self.n_tokens = end
+        self._realize(self.codes, self.scales, self.k_min, self.k_max)
+
+    def memory_breakdown(self):
+        """Allocated payload bytes, with logical placement on unified memory or CPU."""
+        router = pq = books = parameters = 0
+        if self.means:
+            router = self.k_min.nbytes + self.k_max.nbytes
+            pq = self.codes.nbytes + self.scales.nbytes
+            books = self.codebooks.nbytes
+            parameters = self._basis.nbytes + self._mean.nbytes
+        host = pq if self.storage_tier == "host" else 0
+        hbm = router + pq - host
+        n = max(1, self.n_tokens)
+        return {
+            "hbm_router_bytes": router,
+            "host_pq_bytes": host,
+            "hbm_pq_bytes": pq - host,
+            "fixed_codebook_bytes": books,
+            "fixed_projection_bytes": parameters,
+            "fixed_bytes": books + parameters,
+            "hbm_bytes_per_tok": hbm / n,
+            "host_bytes_per_tok": host / n,
+            "total_bytes_per_tok": (hbm + host) / n,
+            "active_kv_heads": self.active_kv_heads,
+            "total_kv_heads": self.total_kv_heads,
+            "rank": self.rank,
+            "pq_subspaces": self.pq_subspaces,
+            "n_tokens": self.n_tokens,
+            "capacity_tokens": self._capacity,
+        }
+
+    def memory_bytes(self):
+        memory = self.memory_breakdown()
+        hbm = memory["hbm_router_bytes"] + memory["hbm_pq_bytes"]
+        host, fixed = memory["host_pq_bytes"], memory["fixed_bytes"]
+        return {
+            "qk_index_bytes": hbm + host + fixed,
+            "qk_hbm_bytes": hbm,
+            "qk_host_bytes": host,
+            "qk_fixed_bytes": fixed,
+        }
+
+    def _project_queries(self, heads):
+        projected = {}
+        for o, selected in self.active_heads.items():
+            h = self._head_counts[o]
+            parts = [_heads(heads, i).reshape(h, -1, self._basis.shape[1]) for i in self.all_groups[o]]
+            grouped = parts[0] if len(parts) == 1 else self._cat(parts, 1)
+            q = self._stack([grouped[i] for i in selected])
+            projected[o] = self._rotate(self._float(q), self.rotations[o])
+        return projected
+
+    def page_upper_bounds(self, q_low, owner=None):
+        """Maximize each query over the FP16 box enclosing each page's projected keys."""
+        s = slice(None) if owner is None else self._slices[owner]
+        first = self.n_pages if self.n_tokens <= self.sink_skip else self.sink_skip // self.page_tokens
+        upper = self._float(self.k_max[s, first : self.n_pages])
+        lower = self._float(self.k_min[s, first : self.n_pages])
+        q = self._float(q_low)
+        bounds = self._bound_product(self._clip(q, 0, math.inf), upper.swapaxes(1, 2))
+        bounds = bounds + self._bound_product(self._clip(q, -math.inf, 0), lower.swapaxes(1, 2))
+        return self._pad(bounds, first, 0, -math.inf) if first else bounds
+
+    def _route(self, projected):
+        n = self.n_pages
+        count = min(n, max(self.cfg.qk_min_pages, math.ceil(n * self.cfg.qk_top_page_fraction)))
+        first = self.sink_skip // self.page_tokens
+        if count == n or self.n_tokens <= self.sink_skip:
+            return self._arange(count)
+        if count >= n - first:
+            return self._arange(n - first) + first
+        votes = 0
+        batches = projected.items()
+        lengths = {q.shape[1] for q in projected.values()}
+        if len(lengths) == 1 and next(iter(lengths)) * self.active_kv_heads * n <= 1 << 22:
+            batches = [(None, self._cat(list(projected.values())))]
+        for owner, q in batches:
+            bounds = self.page_upper_bounds(q, owner)[..., first:]
+            centered = bounds - bounds.mean(-1, True)
+            sd = self._sqrt(centered.square().mean(-1, True))
+            logp = self._log_softmax(2 * centered / self._clip(sd, 1e-8, math.inf))
+            p = logp.exp()
+            kl = (p * (logp + math.log(n - first))).sum(-1, True)
+            votes = votes + (self._clip(kl, 0, math.inf) * p).sum((0, 1))
+            self._realize(votes)
+        return self._top_indices(votes, count) + first
+
+    def _score_pages(self, owner, q, pages, payload):
+        s = self._slices[owner]
+        codes, scales = (x[s] for x in payload)
+        p, w = self.page_tokens, self.span_size
+        spans = math.ceil(self.n_tokens / w)
+        if self.n_tokens <= self.sink_skip:
+            return self._array(np.zeros((len(q) * q.shape[1], spans), np.float32), q)
+        positions = (pages[:, None] * p + self._arange(p)).reshape(-1)
+        invalid = (positions < self.sink_skip) | (positions >= self.n_tokens)
+        selected = self._lut_maxima(q, self.codebooks[s], codes, scales, invalid, p, w)
+        if len(pages) == self.n_pages and self.sink_skip < w:
+            return selected[:, :spans]
+
+        # A flat background erases the median absolute deviation used by robust votes.
+        # Exclude empty sink pages before adding their infinite box endpoints.
+        first = self.sink_skip // p
+        mid = 0.5 * (
+            self._float(self.k_min[s, first : self.n_pages]) + self._float(self.k_max[s, first : self.n_pages])
+        )
+        coarse = (q @ mid.swapaxes(1, 2)).reshape(len(selected), -1)
+        per_page = p // w
+        cols = (pages[:, None] * per_page + self._arange(per_page)).reshape(-1)
+        result = self._repeat_pages(self._pad(coarse, first, 0, 0) if first else coarse, per_page)
+        if self.n_tokens % p or self.sink_skip >= w:
+            valid = (cols < spans) & ((cols + 1) * w > self.sink_skip)
+            floor = self._minimum(self._min(coarse, -1), self._min(self._where(valid, selected, math.inf), -1))
+            selected = self._where(valid, selected, floor[:, None])
+            if self.sink_skip >= w:
+                result[:, : self.sink_skip // w] = floor[:, None]
+        result[:, cols] = selected
+        return result[:, :spans]
+
+    def _pool_view(self, width):
+        self.finalize_calibration()
+        if width <= 0:
+            raise ValueError("Expected a positive scan width")
+        return super()._pool_view(width)
+
+    def _maxima_batches(self, heads, *, stream=True):
+        # Each scan routes once and shares the fetched payload across all owners.
+        self.finalize_calibration()
+        projected = self._project_queries(heads)
+        pages = self._route(projected)
+        payload = self._fetch(pages)
+        width = math.gcd(self.span_size, self.page_tokens)
+        view = self if width == self.span_size else self._pool_view(width)
+        for owner in self.groups:
+            q = projected[owner]
+            # Only vote reductions can consume row chunks out of head order.
+            step = q.shape[1]
+            if stream:
+                step = max(1, 4 * self._chunk_limit(q) // (len(q) * math.ceil(self.n_tokens / width)))
+            for start in range(0, q.shape[1], step):
+                maxima = view._score_pages(owner, q[:, start : start + step], pages, payload)
+                yield self.pool_maxima(maxima, width, self.span_size)
+
+    def _span_maxima(self, heads):
+        rows = list(self._maxima_batches(heads, stream=False))
+        return rows[0] if len(rows) == 1 else self._cat(rows)
+
+
 class ReverseAnchorIndex(_SpanIndex):
     """Reduce document queries against fixed opening keys during the original prefill."""
 
@@ -1504,7 +1817,8 @@ class RecallSession:
             self.layout = self._layout()
             owners = [owner for _, owner, _, _ in self.layout]
             if owners and self.cfg.qk_bits:
-                self.qk_index = self._key_class(self.cfg, owners, document_start=len(opening))
+                key_class = self._compact_key_class if self.cfg.qk_pq else self._key_class
+                self.qk_index = key_class(self.cfg, owners, document_start=len(opening))
             if owners and len(opening) > max(self.cfg.sink_skip, query_prefix_skip):
                 self.reverse_index = self._reverse_class(
                     self.cfg, owners, scales=[scale for _, _, _, scale in self.layout]
@@ -1533,7 +1847,9 @@ class RecallSession:
     def _observe(self, *, queries, keys):
         index = self.qk_index or self.reverse_index
         if index is not None and (queries or keys):
-            return _Observation(self.layout, index.groups, self.index._cat, queries=queries, keys=keys)
+            # Query graph slots must stay identical when a new document retains different heads.
+            groups = getattr(index, "all_groups", index.groups)
+            return _Observation(self.layout, groups, self.index._cat, queries=queries, keys=keys)
 
     def _query(self, ids):
         obs = self._observe(queries=self.qk_index is not None, keys=False)
@@ -1598,16 +1914,23 @@ class RecallSession:
         return self._chunks(ids, size, len(self.archived_ids), self._field(self.cache))
 
     def archive(self, token_ids, chunk_size=512):
+        compact = self.cfg.qk_pq and self.qk_index is not None
         if len(token_ids):
             self._ngram_index = self._turn_index = None
+            if compact:
+                self.qk_index.reserve(len(self.archived_ids) - len(self.opening) + len(token_ids))
         for part in self._archive_chunks(token_ids, chunk_size):
-            obs = self._observe(queries=self.reverse_index is not None, keys=self.qk_index is not None)
+            calibrating = compact and not self.qk_index.means
+            obs = self._observe(queries=calibrating or self.reverse_index is not None, keys=self.qk_index is not None)
             residuals = self._archive_step(part, obs)
             self.index.append(part, residuals)
-            if self.qk_index is not None:
+            queries = obs.q if calibrating or self.reverse_index is not None else None
+            if calibrating:
+                self.qk_index.append(obs.k, queries)
+            elif self.qk_index is not None:
                 self.qk_index.append(obs.k)
             if self.reverse_index is not None:
-                self.reverse_index.append(obs.q)
+                self.reverse_index.append(queries)
             self.archived_ids.extend(part)
 
     def _finalize(self):
@@ -1694,6 +2017,31 @@ class RecallSession:
         hidden, heads = self._query_with_cache(ids) if conditioned else self._query(ids)
         return self.index.project(hidden), heads
 
+    def _project_followup(self, snippet, question):
+        """Rank only the snippet by squared distance in the fitted whitening space."""
+        ids = snippet + question
+        budget = self.cfg.query_novelty_tokens
+        if not budget or len(snippet) <= budget or not question:
+            return self._project_query(ids)
+        hidden, heads = self._query(ids)
+        # The query pass may have already removed a leading start token.
+        split = len(hidden[0]) - len(question)
+        if split > budget:
+            self.index.finalize_calibration()
+            scores = sum(
+                p.whiten(self.index._float(x[:split])).square().sum(-1)
+                for p, x in zip(self.index.projections, hidden, strict=True)
+            )
+            keep = self.index._top_indices(scores, budget)
+
+            def select(x):
+                return self.index._cat([x[..., keep, :], x[..., split:, :]], -2)
+
+            hidden = tuple(map(select, hidden))
+            if heads is not None:
+                heads = {i: select(q) for i, q in heads.items()}
+        return self.index.project(hidden), heads
+
     def _score_adaptive_hop(self, dense, heads, width, *specs, include_reverse=False):
         """Score all requested masks, widths and vote modes in one pass over each archive."""
         columns = {}
@@ -1747,7 +2095,7 @@ class RecallSession:
 
         # Pooled spans must not cross a stored page boundary, even with custom page sizes.
         group = math.gcd(4, *(getattr(i, "page_size", 4 * micro) // micro for i in (self.index, self.qk_index)))
-        hops, tokens = [], query
+        hops, snippets = [], []
         for hop in range(3):
             broad = np.logical_or.reduceat(eligible, np.arange(0, len(eligible), group))
             narrow_spec = (eligible, micro, False)
@@ -1774,7 +2122,8 @@ class RecallSession:
                     *self._project_query(query, conditioned=True), micro, wide_spec, soft_spec
                 )
             else:
-                raw, wide = self._score_adaptive_hop(*self._project_query(tokens), micro, narrow_spec, wide_spec)
+                state = self._project_followup(snippets[:budget_tokens], query)
+                raw, wide = self._score_adaptive_hop(*state, micro, narrow_spec, wide_spec)
             scores = np.where(eligible, 0.75 * raw + 0.25 * np.repeat(wide, group)[: len(raw)], 0)
             if hop == 0:
                 high = _peaks(scores, eligible, 80, max(4.5, 0.25 * scores.max()))
@@ -1805,7 +2154,6 @@ class RecallSession:
                 if snippet:
                     snippets.extend(snippet)
                     snippets.extend(newline)
-            tokens = snippets[:budget_tokens] + query
 
         values = collect_peaks(hops, seeds)
         ranked = sorted(values, key=values.get, reverse=True)
@@ -1907,6 +2255,8 @@ class RecallSession:
             cold_token_bytes=0,
             prompt_cached_tokens=0,
         )
+        if cfg.qk_pq:
+            stats.update(qk_hbm_bytes=0, qk_host_bytes=0, qk_fixed_bytes=0)
         if cfg.adaptive_recall:
             stats.update(recall_intervals=[], recall_peaks=0, recall_hops=0)
         opening = []

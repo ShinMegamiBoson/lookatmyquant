@@ -20,8 +20,11 @@ from runtime_cuda.bounded_recall import (
 )
 from runtime_cuda.tests.bounded_recall_cases import (
     ADAPTIVE_MODES,
+    PQ_MODES,
+    ProductKeyCases,
     RecallCases,
     check_adaptive_session,
+    pq_recall_scores,
 )
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
@@ -108,6 +111,61 @@ def tiny(arch, device="cpu", trained=32):
     return model.eval().to(device)
 
 
+class TestProductKeys(ProductKeyCases):
+    keys = br.CompactNoPEKeyIndexTorch
+    fit = staticmethod(br.emeans_pq_fit)
+
+    @pytest.fixture(autouse=True, params=["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+    def device(self, request):
+        self.array = lambda x: torch.as_tensor(x, device=request.param)
+
+    @pytest.mark.parametrize("tier", ["host", "gpu"])
+    def test_pq_lookup_matches_decoded_keys(self, tier, monkeypatch):
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            qk_pq_centroids=32,
+            calibration_tokens=128,
+            qk_storage_tier=tier,
+            qk_rank=16,
+            qk_pq_subspaces=4,
+        )
+        index = self.keys(cfg, (0, 0, 1))
+        rng = np.random.default_rng(24)
+        keys = self.array(rng.standard_normal((2, 2, 947, 24)).astype(np.float32))
+        query = self.array(rng.standard_normal((3, 4, 5, 24)).astype(np.float32))
+        index.append(keys[:, :, :385])
+        index.append(keys[:, :, 385:])
+        assert index.codes.dtype == torch.uint8 and index.scales.dtype == torch.float16
+        assert index.codes.is_cuda == (keys.is_cuda and tier == "gpu")
+        assert index.codes.is_pinned() == (keys.is_cuda and tier == "host")
+        assert index.k_min.device == index.k_max.device == keys.device
+        pages = index._arange(index.n_pages)
+        codes, scales = index._fetch(pages)
+        assert index._ready is None
+        books = index.codebooks
+        ids = codes.long().transpose(1, 2).unsqueeze(-1).expand(-1, -1, -1, books.size(-1))
+        decoded = books.gather(2, ids).transpose(1, 2).flatten(2) * scales[..., None]
+        projected = index._project_queries(query)
+        rows = [(q @ decoded[index._slices[o]].transpose(1, 2)).flatten(0, 1) for o, q in projected.items()]
+        reference = torch.cat(rows)
+        reference[:, : cfg.sink_skip] = -torch.inf
+        reference[:, keys.size(2) :] = -torch.inf
+        fetch = Mock(wraps=index._fetch)
+        monkeypatch.setattr(index, "_fetch", fetch)
+        for width in (16, 32, 256):
+            actual = index._pool_view(width)._span_maxima(query)
+            fetch.assert_called_once()
+            fetch.reset_mock()
+            expected = reference.unflatten(-1, (-1, width)).amax(-1)
+            torch.testing.assert_close(actual, expected[:, : actual.size(1)], atol=1e-4, rtol=1e-6)
+            if keys.is_cuda and br.triton is not None:
+                with monkeypatch.context() as patch:
+                    patch.setattr(br, "triton", None)
+                    portable = index._pool_view(width)._span_maxima(query)
+                torch.testing.assert_close(actual, portable, atol=1e-5, rtol=1e-6)
+                fetch.reset_mock()
+
+
 class TestCompactRecall(RecallCases):
     cfg = CFG
     array = staticmethod(torch.tensor)
@@ -122,7 +180,7 @@ class TestCompactRecall(RecallCases):
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES + PQ_MODES)
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
 @torch.no_grad()
 def test_adaptive_session(arch, mode, device, monkeypatch):
@@ -161,6 +219,11 @@ def test_adaptive_cuda_matches_cpu():
         @staticmethod
         def session(arch, cfg, projections=None):
             return BoundedRecallSessionTorch(tiny(arch, "cuda"), Tokenizer(), cfg, projections)
+
+    expected = pq_recall_scores(br.CompactNoPEKeyIndexTorch, torch.tensor)
+    actual = pq_recall_scores(br.CompactNoPEKeyIndexTorch, CUDA.array)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=4e-3, atol=0.01)
 
     cpu, gpu = TestCompactRecall(), CUDA()
     for mode in ADAPTIVE_MODES:
@@ -808,8 +871,11 @@ def test_cached_query_rejects_bad_head_and_releases_graph(monkeypatch):
     observe = session._observe(queries=True, keys=False)
     expected = br.RecallSession._query_with_cache(session, ids)
     graph = Mock()
+    stateless = session._stateless_runner
+    captured = []
 
     def capture(bucket, cache, observe, reference):
+        captured.append((runner.pool, runner.side))
         with runner._attached(bucket, cache) as forward:
             forward()
         bucket.graph = graph
@@ -817,11 +883,20 @@ def test_cached_query_rejects_bad_head_and_releases_graph(monkeypatch):
         return reference
 
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
-    runner.pool = object()
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    monkeypatch.setattr(stateless, "replay", Mock(return_value=True))
+    assert session._run_query_graph(stateless, ids, observe)
+    pool, side, buckets = stateless.pool, stateless.side, stateless.buckets.copy()
+    assert pool and side and buckets
     monkeypatch.setattr(runner, "_capture", capture)
     actual = session._run_query_graph(runner, ids, observe, cache=session.cache)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     graph.reset.assert_called_once()
+    assert captured[0][0] is not pool and captured[0][1] is not side
+    assert runner.pool is runner.side is None
+    assert not stateless.disabled and stateless.pool is pool and stateless.side is side
+    assert stateless.buckets == buckets
     assert runner.disabled and not runner.buckets and not observe.q
     assert session.query_graph_stats["cached_fallbacks"] == 1
     assert "maximum absolute error" in session.query_graph_stats["last_error"]
@@ -917,8 +992,19 @@ def test_cached_query_graphs(arch, monkeypatch):
             torch.testing.assert_close(_cache_snapshot(session.cache), before, rtol=0, atol=0)
     assert stats["cached_captures"] == 3 and stats["cached_replays"] == 15, stats
     assert stats["cached_fallbacks"] == 0 and stats["last_error"] is None, stats
-    _stateless_query(session, _query_ids(13))
-    assert session._stateless_runner.pool is session._cached_runner.pool
+    ids = _query_ids(13)
+    expected = _stateless_query(session, ids)
+    stateless, cached = session._stateless_runner, session._cached_runner
+    assert stateless.pool != cached.pool and stateless.side != cached.side
+    assert stateless.buckets and cached.buckets
+    # A new cached bucket fails its first replay. The old stateless graph must still run.
+    cached.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(br, "_check_replay", Mock(side_effect=ValueError("forced mismatch")))
+        session._query_with_cache(ids)
+    assert cached.disabled and not cached.buckets and cached.pool is cached.side is None
+    _assert_query(_stateless_query(session, ids), expected)
+    assert stats["stateless_captures"] == 1 and stats["stateless_replays"] == 2
     session.taps = (0, 2)
     session.reset()
     assert not session._cached_runner.buckets and not session._stateless_runner.buckets

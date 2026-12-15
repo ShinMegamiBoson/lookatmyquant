@@ -44,6 +44,7 @@ from runtime_mlx.bounded_kv_config import (
 )
 
 ADAPTIVE_MODES = ("recall_qk", "recall_qk2", "recall_qk_8k", "recall_qk2_8k")
+PQ_MODES = ("bounded_recall_pq", "bounded_recall_pq_8k")
 
 
 def check_adaptive_session(session, monkeypatch, *, opening):
@@ -97,11 +98,18 @@ def check_adaptive_session(session, monkeypatch, *, opening):
     assert binary.cold_ids.tolist() == doc
     assert binary.memory_bytes()["binary_index_bytes"] == 32 * n
     assert stats["cold_token_bytes"] == 4 * n
-    # One packed vector and a half-precision scale per head and distinct key owner.
-    per_token = sum(g * ((d * cfg.qk_bits + 7) // 8 + 2) for g, d, _ in (r.shape for r in keys.rotations.values()))
-    assert stats["qk_index_bytes"] == n * per_token
+    if cfg.qk_pq:
+        assert keys.head_scores and not keys._pending_queries
+        assert keys.memory_breakdown()["capacity_tokens"] == keys.n_tokens == n
+        assert stats["qk_host_bytes"] == n * keys.active_kv_heads * (keys.pq_subspaces + 2)
+        assert stats["qk_index_bytes"] == stats["qk_host_bytes"] + stats["qk_hbm_bytes"] + stats["qk_fixed_bytes"]
+    else:
+        # One packed vector and a half-precision scale per head and distinct key owner.
+        per_token = sum(g * ((d * cfg.qk_bits + 7) // 8 + 2) for g, d, _ in (r.shape for r in keys.rotations.values()))
+        assert stats["qk_index_bytes"] == n * per_token
     assert (
-        stats["index_bytes"] == (32 + per_token) * n + stats["diverse_centroid_bytes"] + stats["reverse_anchor_bytes"]
+        stats["index_bytes"]
+        == 32 * n + stats["qk_index_bytes"] + stats["diverse_centroid_bytes"] + stats["reverse_anchor_bytes"]
     )
     if opening:
         reverse = session.reverse_index
@@ -118,7 +126,237 @@ def check_adaptive_session(session, monkeypatch, *, opening):
     assert stats["recall_hops"] == stats["recall_peaks"] == stats["recall_tokens"] == 0
 
 
+def pq_recall_scores(cls, array):
+    """Independent fits on a common fixture for comparing CPU, CUDA and Metal."""
+    cfg = replace(
+        parse_bounded_kv_config("recall_pq"),
+        calibration_tokens=128,
+        sink_skip=0,
+        qk_pq_subspaces=2,
+        qk_pq_centroids=16,
+        qk_min_pages=1,
+        qk_top_page_fraction=0.1,
+    )
+    rng = np.random.default_rng(432)
+    keys = rng.normal(size=(2, 2, 1579, 8)).astype(np.float32)
+    # Sixteen distinct calibration directions let both fits recover the same
+    # codebook up to permutation, independently of the device random generator.
+    keys[:, :, :128] = np.tile(keys[:, :, :16], (1, 1, 8, 1))
+    queries = rng.normal(size=(3, 2, 2, 8)).astype(np.float32)
+    queries[1] = queries[0]
+    queries[:, :, 1] = queries[:, :, 0]
+    peak = 1339
+    keys[:, :, peak] = 20 * queries[[0, 2], :, 0]
+    index = cls(cfg, (0, 0, 1))
+    index.append(array(keys))
+    q = array(queries)
+    pages = index._route(index._project_queries(q))
+    assert pages.tolist() == [peak // cfg.qk_page_tokens]
+    scores = []
+    for width in (16, 32, 256):
+        maxima = index._numpy(index._pool_view(width)._span_maxima(q))
+        assert maxima.shape == (12, (keys.shape[2] + width - 1) // width)
+        assert np.all(maxima.argmax(1) == peak // width)
+        scores.append(maxima)
+    return scores
+
+
+class ProductKeyCases:
+    """Use the same calibrated inputs on every device, including CPU-only runs."""
+
+    def test_pq_emeans(self):
+        rng = np.random.default_rng(37)
+        x = rng.standard_normal((2, 347, 8)).astype(np.float32)
+        x /= np.linalg.norm(x, axis=-1, keepdims=True)
+        x = self.array(x)
+        books = self.fit(x, 4, 32)
+        assert books.shape == (2, 4, 32, 2)
+        assert (books == self.fit(x, 4, 32)).all().item()
+        assert (books != self.fit(x, 4, 32, seed=7)).any().item()
+        # More codes than samples, coincident points and one entirely dead subspace.
+        identical = self.array(np.tile([5, 0, 0, 0], (7, 1)).astype(np.float32))
+        fitted = self.keys._numpy(self.fit(identical, 2))
+        assert fitted.shape == (2, 256, 2) and np.isfinite(fitted).all()
+        np.testing.assert_array_equal(fitted[0, :, 0], 5)
+        np.testing.assert_array_equal(fitted[1], 0)
+        with pytest.raises(ValueError):
+            self.fit(x, 3)
+
+    @pytest.mark.parametrize("heads,kept", [(8, 8), (32, 13)])
+    def test_pq_head_floor(self, heads, kept):
+        cfg = replace(parse_bounded_kv_config("recall_pq"), calibration_tokens=128, qk_pq_centroids=8)
+        x = np.random.default_rng(12).standard_normal((heads // 4, 4, 128, 8)).astype(np.float32)
+        index = self.keys(cfg, range(heads // 4))
+        index.append(self.array(x), self.array(np.roll(x, 40, axis=2)))
+        assert len(index.head_scores) == index.total_kv_heads == heads
+        assert index.active_kv_heads == kept
+        assert index.rank == 8 and index.pq_subspaces == 8
+
+    def test_pq_causal_shared_heads(self):
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            qk_min_active_heads=1,
+            qk_keep_head_fraction=0.1,
+            qk_pq_centroids=8,
+            calibration_tokens=128,
+        )
+        index = self.keys(cfg, (0, 0, 1))
+        keys = np.zeros((2, 2, 195, 8), np.float32)
+        queries = np.zeros((3, 4, 195, 8), np.float32)
+        keys[0, 1, 10, 0] = 1
+        queries[1, 2:, 64:128, 0] = 1  # Only the shared consumer sees the distant key.
+        keys[0, 0, :4, 1] = 50
+        queries[0, :2, :, 1] = 1
+        keys[1, 0, 96, 2] = 50  # Too recent or in the future for every calibration row.
+        queries[2, :2, :, 2] = 1
+        keys[:, :, 128:] = 10
+        for part in (slice(0, 71), slice(71, None)):
+            index.append(self.array(keys[:, :, part]), self.array(queries[:, :, part]))
+        assert index.active_heads == {0: (1,)}
+        assert index.groups == {0: [0, 1]} and index.all_groups == {0: [0, 1], 1: [2]}
+        assert index.head_scores[0, 1] > 1 and index.head_scores[1, 0] < 1e-5
+        assert index.head_scores[0, 0] < 1e-5 and not index._pending_queries
+        assert index.means[0][0, 0, 0].item() == pytest.approx(1 / 124)
+        assert index._span_maxima(self.array(queries[:, :, :3])).shape == (12, 1)
+
+    @pytest.mark.parametrize("tier", ["host", "gpu"])
+    def test_pq_envelopes_and_midpoints(self, tier):
+        p, skip, peak = 256, 325, 5 * 256 + 11
+        h, n, d = 2, 10 * p + 43, 16
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            qk_storage_tier=tier,
+            calibration_tokens=512,
+            sink_skip=skip,
+            qk_min_pages=1,
+            qk_top_page_fraction=0.05,
+            qk_pq_centroids=32,
+        )
+        rng = np.random.default_rng(31)
+        keys = rng.standard_normal((h, n, d)).astype(np.float32)
+        query = rng.standard_normal((h, 1, d)).astype(np.float32)
+        keys[:, :skip] = 1000
+        keys[:, peak] = 20 * query[:, 0]
+        index = self.keys(cfg)
+        index.reserve(n)
+        for part in (slice(0, 480), slice(480, 701), slice(701, 1551), slice(1551, None)):
+            index.append(self.array(keys[:, part]))
+        read = index._numpy
+        report, sizes = index.memory_breakdown(), index.memory_bytes()
+        assert report["capacity_tokens"] == report["n_tokens"] == n
+        assert report["hbm_router_bytes"] == h * index.n_pages * d * 4
+        assert report["host_pq_bytes"] == (h * n * 10 if tier == "host" else 0)
+        assert report["hbm_pq_bytes"] + report["host_pq_bytes"] == h * n * 10
+        assert report["fixed_bytes"] == h * d * (1 + d + cfg.qk_pq_centroids) * 4
+        assert all(type(x) is int for x in sizes.values())
+        assert sizes["qk_index_bytes"] == sizes["qk_host_bytes"] + sizes["qk_hbm_bytes"] + sizes["qk_fixed_bytes"]
+        assert sizes["qk_host_bytes"] == report["host_pq_bytes"]
+        low = (keys - read(index.means[0])) @ read(index.rotations[0])
+        lower, upper = read(index.k_min), read(index.k_max)
+        assert lower.dtype == upper.dtype == np.float16
+        axes = np.vstack((np.eye(d), -np.eye(d))).astype(np.float32)
+        probes = np.concatenate([np.tile(axes, (h, 1, 1)), rng.standard_normal((h, 43, d))], axis=1).astype(np.float32)
+        bounds = read(index.page_upper_bounds(self.array(probes)))
+        assert bounds.shape == (h, len(probes[0]), index.n_pages)
+        for page in range(skip // p, index.n_pages):
+            part = low[:, max(page * p, skip) : (page + 1) * p]
+            assert np.all(lower[:, page] <= part.min(1)) and np.all(upper[:, page] >= part.max(1))
+            assert np.all(bounds[:, :, page] >= (probes @ part.swapaxes(1, 2)).max(-1))
+
+        view = index._pool_view(32)
+        projected = view._project_queries(self.array(query))
+        q = projected[0]
+        chosen = view._route(projected)
+        assert chosen.tolist() == [peak // p]
+        pages = view._arange(index.n_pages)
+        full = read(view._score_pages(0, q, pages, view._fetch(pages)))
+        columns = np.arange(full.shape[1])
+        valid = (columns + 1) * 32 > skip
+        mids = (index._float(index.k_min[:, 1:]) + index._float(index.k_max[:, 1:])) / 2
+        coarse = read(q @ mids.swapaxes(1, 2))[:, 0]
+        for routed in (chosen, self.array(np.array([0, 1, peak // p, index.n_pages - 1], np.int32))):
+            scores = read(view._score_pages(0, q, routed, view._fetch(routed)))
+            selected = np.isin(columns * 32 // p, routed.tolist())
+            background = valid & ~selected
+            assert np.isfinite(scores).all() and np.all(scores.argmax(1) == peak // 32)
+            assert np.all(scores[:, ~valid] == scores.min(1, keepdims=True))
+            values = scores[:, background]
+            assert np.all(np.median(np.abs(values - np.median(values, axis=1, keepdims=True)), axis=1) > 0)
+            np.testing.assert_allclose(values, coarse[:, columns[background] * 32 // p - 1])
+            np.testing.assert_allclose(scores[:, selected & valid], full[:, selected & valid])
+
+    def test_pq_single_token_page_bounds(self):
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            qk_page_tokens=64,
+            calibration_tokens=151,
+            qk_rank=16,
+            qk_pq_centroids=32,
+        )
+        rng = np.random.default_rng(32)
+        keys = self.array(rng.standard_normal((3, 641, 24)).astype(np.float32))
+        index = self.keys(cfg)
+        index.append(keys[:, :-1])
+        index.append(keys[:, -1:])
+        q = rng.standard_normal((3, 53, 16)).astype(np.float32)
+        shifted = 100 * rng.standard_normal((3, 45, 16)).astype(np.float32) - 500
+        probes = np.concatenate([q, shifted], axis=1)
+        bounds = index._numpy(index.page_upper_bounds(self.array(probes)))
+        # The last page contains just one key. Check even the nearly tight mixed-sign bounds.
+        low = (index._numpy(keys) - index._numpy(index.means[0])) @ index._numpy(index.rotations[0])
+        assert np.all(bounds[:, :, -1] >= (probes @ low[:, -1:].swapaxes(1, 2))[..., 0])
+
+    def test_pq_short_calibration(self):
+        index = self.keys(parse_bounded_kv_config("recall_pq"))
+        x = self.array(np.ones((2, 3, 7), np.float32))
+        index.append(x, x)
+        assert index._pool_view(16)._span_maxima(x).tolist() == [[0.0]] * 6
+        assert index.rank == 7 and index.rank % index.pq_subspaces == 0
+        index.append(x)
+        assert np.isfinite(index._numpy(index._span_maxima(x))).all()
+
+
 class RecallCases:
+    def test_pq_observation_slots_survive_pruning(self):
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            calibration_tokens=128,
+            qk_pq_centroids=4,
+            qk_keep_head_fraction=0.1,
+            qk_min_active_heads=1,
+        )
+        session = self.session("qwen", cfg)
+        for owner in (0, 1):
+            session.reset()
+            x = np.zeros((2, 2, 128, 4), np.float32)
+            q = np.zeros((2, 4, 128, 4), np.float32)
+            x[owner, 0, 8, 0] = 1
+            q[owner, :2, 64:, 0] = 1
+            session.qk_index.append(self.array(x), self.array(q))
+            assert session.qk_index.active_heads == {owner: (0,)}
+            _, heads = session._query([10, 11, 12])
+            assert set(heads) == {0, 1}
+
+    def test_pq_novelty_preserves_question(self, monkeypatch):
+        cfg = replace(parse_bounded_kv_config("recall_pq"), query_novelty_tokens=2)
+        # The largest raw deviation lies in a high-variance direction.
+        matrix = self.array(np.diag([0.01, 1]).astype(np.float32))
+        p = self.backend.Projection(0, self.array(np.array([2, 3], np.float32)), matrix)
+        session = self.session("qwen", cfg, (p, p))
+        x = self.array(np.array([[102, 3], [2, 7], [12, 4], [2, -3], [3, 4], [7, 7], [9, 5]], np.float32))
+        heads = self.array(np.arange(14, dtype=np.float32).reshape(1, 7, 2))
+        monkeypatch.setattr(session, "_query", lambda ids: ((x, x), {0: heads}))
+        ids = list(range(10, 17))
+        full, original = session._project_query(ids)
+        assert len(full[0]) == len(ids) and original[0].shape[1] == len(ids)
+        dense, filtered = session._project_followup(ids[:4], ids[4:])
+        take = [1, 3, 4, 5, 6]
+        np.testing.assert_array_equal(np.asarray(filtered[0]), np.asarray(heads)[:, take])
+        for a, b in zip(dense, full, strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b)[take], atol=1e-5)
+        session.cfg = replace(cfg, query_novelty_tokens=0)
+        assert len(session._project_followup(ids[:4], ids[4:])[0][0]) == len(ids)
+
     def test_import_isolation(self):
         source = f"import sys, {self.backend.__name__}; assert '{self.other_framework}' not in sys.modules"
         subprocess.run([sys.executable, "-c", source], check=True, cwd=Path(__file__).resolve().parents[2])

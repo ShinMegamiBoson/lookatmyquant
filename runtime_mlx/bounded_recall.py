@@ -15,6 +15,7 @@ from ._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    CompactNoPEKeyIndex,
     DeviceVotes,
     NoPEKeyIndex,
     RecallSession,
@@ -22,6 +23,7 @@ from ._bounded_common import (
     bos_token,
     dimension_selector,
     fork_native_layer,
+    pq_schedule,
     query_input,
     residual_layers,
 )
@@ -63,7 +65,7 @@ def _normalize(x):
 
 class Projection(BaseProjection):
     def __call__(self, h):
-        return _normalize((h.astype(mx.float32) - self.mean) @ self.matrix)
+        return _normalize(self.whiten(h.astype(mx.float32)))
 
 
 def fit_projection(x, *, layer=0, bits=128, ridge=0.01, seed=42):
@@ -147,6 +149,10 @@ class _MLXOps(DeviceVotes):
         return x.astype(mx.float32)
 
     @staticmethod
+    def _top_indices(scores, count):
+        return mx.sort(mx.argpartition(-scores, count - 1)[:count]).astype(mx.int32)
+
+    @staticmethod
     def _center_votes(maxima, active):
         x = mx.take(maxima, active, axis=1).astype(mx.float32)
         mid = (len(active) - 1) // 2
@@ -167,8 +173,6 @@ class _MLXOps(DeviceVotes):
         mx.eval(out)
         return out
 
-
-class NoPEKeyIndexMLX(_MLXOps, NoPEKeyIndex):
     @staticmethod
     def _rotate(x, matrix):
         # Preserve quantization decisions on devices with reduced-precision products.
@@ -179,6 +183,8 @@ class NoPEKeyIndexMLX(_MLXOps, NoPEKeyIndex):
             return out
         return mx.addmm(out, x.astype(mx.float32) - main, matrix)
 
+
+class NoPEKeyIndexMLX(_MLXOps, NoPEKeyIndex):
     def _quantize(self, x, bits):
         rms = mx.sqrt(mx.square(x).mean(-1, keepdims=True))
         if bits == 1:
@@ -199,6 +205,158 @@ class NoPEKeyIndexMLX(_MLXOps, NoPEKeyIndex):
         symbols = fields.reshape(*codes.shape[:-1], -1)[..., :d]
         values = mx.array(LEVELS_2BIT, mx.float16)[symbols] if bits == 2 else symbols.astype(mx.float16) * 2 - 1
         return values * scales
+
+
+def _pq_nearest(points, centers):
+    # The point norm is constant across a codebook.
+    scores = centers.square().sum(-1)[:, None, :] - 2 * (points @ centers.swapaxes(1, 2))
+    return mx.argmin(scores, axis=-1)
+
+
+def emeans_pq_fit_mlx(x, num_subspaces, num_centroids=256, *, steps=8, seed=42):
+    """Fit Euclidean e-means independently in each subspace of a normalized key."""
+    m = num_subspaces
+    k, batch, rates = pq_schedule(x.shape, m, num_centroids, steps)
+    n, d = x.shape[-2], x.shape[-1] // m
+    batch_shape = x.shape[:-2]
+    x = x.astype(mx.float32).reshape(-1, n, m, d).swapaxes(1, 2).reshape(-1, n, d)
+    rng = np.random.default_rng(seed)
+    draws = mx.array(rng.random((len(x), k), dtype=np.float32))
+    centers = _gather(x, _sample_seeds(x, draws, unit=False))
+    mass = mx.full((len(x), k, 1), 1e-10)
+    sums = centers * mass
+
+    def assign(points):
+        labels = _pq_nearest(points, centers)
+        members = (labels[:, None] == mx.arange(k)[:, None]).astype(mx.float32)
+        return members.sum(2, True), members @ points
+
+    def revive(centers, dead):
+        error = (x - _gather(centers, _pq_nearest(x, centers))).square().sum(-1)
+        worst = mx.argsort(-error, axis=1)
+        rank = mx.maximum(dead[..., 0].astype(mx.int32).cumsum(1) - 1, 0)
+        ids = mx.take_along_axis(worst, rank, axis=1)
+        return mx.where(dead, _gather(x, ids), centers)
+
+    for epoch in rates:
+        hits = mx.zeros_like(mass)
+        order = mx.array(rng.permutation(n).astype(np.int32))
+        for step, eta in enumerate(epoch):
+            ids = order[step * batch : (step + 1) * batch]
+            counts, vectors = assign(x[:, ids])
+            hits = hits + counts
+            mass = mass + eta * (counts - mass)
+            sums = sums + eta * (vectors - sums)
+            centers = sums / mx.maximum(mass, 1e-30)
+        dead = hits == 0
+        centers = revive(centers, dead)
+        mass = mx.where(dead, 1, mass)
+        sums = mx.where(dead, centers, sums)
+        mx.eval(centers, mass, sums)
+
+    # The last epoch replaces moving averages with full-data assignments.
+    counts, vectors = assign(x)
+    centers = mx.where(counts > 0, vectors / mx.maximum(counts, 1), centers)
+    centers = revive(centers, counts == 0)
+    if k < num_centroids:
+        centers = centers[:, mx.arange(num_centroids) % k]
+    return centers.reshape(*batch_shape, m, num_centroids, d)
+
+
+class CompactNoPEKeyIndexMLX(_MLXOps, CompactNoPEKeyIndex):
+    _min = staticmethod(mx.min)
+    _minimum = staticmethod(mx.minimum)
+    _arange = staticmethod(mx.arange)
+
+    @staticmethod
+    def _sample(x):
+        x = mx.contiguous(x)
+        mx.eval(x)
+        return x
+
+    @staticmethod
+    def _log_softmax(x):
+        return x - mx.logsumexp(x, axis=-1, keepdims=True)
+
+    @staticmethod
+    def _repeat_pages(scores, count):
+        return mx.repeat(scores, count, axis=1)
+
+    @staticmethod
+    def _bound_product(q, endpoints):
+        # Some GPUs round float32 operands internally. Keep the query's low bits
+        # so the dot product stays admissible even on a single-token page.
+        hi = q.astype(mx.float16).astype(mx.float32)
+        return mx.addmm(hi @ endpoints, q - hi, endpoints)
+
+    @staticmethod
+    def _svd_basis(centered, rank):
+        _, _, vt = np.linalg.svd(np.asarray(centered), full_matrices=centered.shape[1] < rank)
+        return mx.array(vt[:, :rank].swapaxes(1, 2).copy())
+
+    @staticmethod
+    def _fit_books(training, m, k):
+        return emeans_pq_fit_mlx(_normalize(training), m, k)
+
+    @staticmethod
+    def _outward(x, upper):
+        # Step one FP16 value toward the exterior, including signed zero.
+        half = x.astype(mx.float16)
+        inward = half < x if upper else half > x
+        bits = half.view(mx.uint16)
+        increase = x > 0 if upper else x < 0
+        adjacent = mx.where(increase, bits + 1, bits - 1).view(mx.float16)
+        return mx.where(inward, adjacent, half)
+
+    def _allocate(self, size, pages):
+        # Both storage tiers use the same unified memory on Apple Silicon.
+        shape = (size, self.active_kv_heads)
+        codes = mx.empty((*shape, self.pq_subspaces), mx.uint8)
+        scales = mx.empty(shape, mx.float16)
+        bounds = (self.active_kv_heads, pages, self.rank)
+        lower, upper = mx.empty(bounds, mx.float16), mx.empty(bounds, mx.float16)
+        if self.n_tokens:
+            codes[: self.n_tokens] = self.codes[: self.n_tokens]
+            scales[: self.n_tokens] = self.scales[: self.n_tokens]
+            lower[:, : self.n_pages] = self.k_min[:, : self.n_pages]
+            upper[:, : self.n_pages] = self.k_max[:, : self.n_pages]
+        self.codes, self.scales = codes, scales
+        self.k_min, self.k_max = lower, upper
+
+    def _write_codes(self, low, start, end):
+        h, m, k, d = self.codebooks.shape
+        norm = mx.linalg.norm(low, axis=-1, keepdims=True)
+        unit = low / mx.maximum(norm, 1e-12)
+        points = unit.reshape(h, -1, m, d).swapaxes(1, 2).reshape(h * m, -1, d)
+        labels = _pq_nearest(points, self.codebooks.reshape(h * m, k, d))
+        self.codes[start:end] = labels.reshape(h, m, -1).transpose(2, 0, 1).astype(mx.uint8)
+        self.scales[start:end] = norm[..., 0].T.astype(mx.float16)
+
+    def _fetch(self, pages):
+        p = self.page_tokens
+        ids = mx.minimum((pages[:, None] * p + mx.arange(p)).reshape(-1), self.n_tokens - 1)
+        codes, scales = self.codes[ids].swapaxes(0, 1), self.scales[ids].T
+        mx.eval(codes, scales)
+        return codes, scales
+
+    @staticmethod
+    def _lut_maxima(q, books, codes, scales, invalid, page, width):
+        h, m, _, d = books.shape
+        rows = q.shape[1]
+        lut = q.reshape(h, rows, m, d).swapaxes(1, 2) @ books.swapaxes(-1, -2)
+        lut = lut.swapaxes(1, 2)
+        block = max(1, (1 << 21) // (h * rows * m * page)) * page
+        maxima = []
+        for start in range(0, len(invalid), block):
+            part = slice(start, start + block)
+            ids = codes[:, None, part].swapaxes(-1, -2)
+            values = mx.take_along_axis(lut, ids, axis=-1)
+            scores = values.sum(2) * scales[:, None, part]
+            scores = mx.where(invalid[part], -mx.inf, scores)
+            pooled = scores.reshape(h * rows, -1, width).max(-1)
+            mx.eval(pooled)
+            maxima.append(pooled)
+        return mx.concatenate(maxima, axis=-1)
 
 
 class ReverseAnchorIndexMLX(_MLXOps, ReverseAnchorIndex):
@@ -234,7 +392,7 @@ class ResidualBinaryIndexMLX(_MLXOps, BinaryIndex):
 
     @staticmethod
     def _pack(proj, x):
-        return pack_signs((x.astype(mx.float32) - proj.mean) @ proj.matrix)
+        return pack_signs(proj.whiten(x.astype(mx.float32)))
 
     def _maxima(self, query, i, sink_skip=0):
         binary = query.dtype == mx.uint8
@@ -270,10 +428,14 @@ def _gather(x, idx):
 def _plusplus(keys, cap):
     unit = _normalize(keys.astype(mx.float32))
     draws = mx.random.uniform(shape=(*keys.shape[:-2], cap), key=mx.random.key(42))
-    free = mx.ones(keys.shape[:-1], dtype=mx.bool_)
+    return _sample_seeds(unit, draws, unit=True)
+
+
+def _sample_seeds(points, draws, *, unit):
+    free = mx.ones(points.shape[:-1], dtype=mx.bool_)
     dist = mx.full(free.shape, 4.0, dtype=mx.float32)
     seeds = []
-    for step in range(cap):
+    for step in range(draws.shape[-1]):
         weights = mx.where(dist.max(-1, keepdims=True) > 0, dist, free.astype(mx.float32))
         cdf = mx.cumsum(weights, axis=-1)
         top = cdf[..., -1:]
@@ -281,8 +443,8 @@ def _plusplus(keys, cap):
         idx = (cdf <= threshold).sum(-1, keepdims=True)
         seeds.append(idx)
         free = mx.put_along_axis(free, idx, mx.array(False), -1)
-        error = mx.square(unit - _gather(unit, idx)).sum(-1)
-        dist = mx.where(free, mx.minimum(dist, error), 0)
+        error = mx.square(points - _gather(points, idx)).sum(-1)
+        dist = mx.where(free, mx.minimum(dist, error) if unit or step else error, 0)
         if step % 32 == 31:
             mx.eval(dist, free, seeds[-32:])
     return mx.concatenate(seeds, -1)
@@ -672,6 +834,7 @@ def _states(cache):
 class BoundedRecallSessionMLX(RecallSession):
     _binary_class = ResidualBinaryIndexMLX
     _key_class = NoPEKeyIndexMLX
+    _compact_key_class = CompactNoPEKeyIndexMLX
     _reverse_class = ReverseAnchorIndexMLX
 
     def __init__(self, model, tokenizer, cfg, projections=None):

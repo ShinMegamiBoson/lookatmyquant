@@ -53,6 +53,17 @@ class BoundedKVConfig:
     adaptive_recall: bool = False
     micro_span: int = 32
     replay_budget: int = 3072
+    qk_pq: bool = False
+    qk_keep_head_fraction: float = 0.40
+    qk_min_active_heads: int = 8
+    qk_rank: int | None = None
+    qk_pq_subspaces: int = 8
+    qk_pq_centroids: int = 256
+    qk_page_tokens: int = 256
+    qk_top_page_fraction: float = 0.20
+    qk_min_pages: int = 32
+    qk_storage_tier: str = "host"
+    query_novelty_tokens: int = 0
 
     def __post_init__(self):
         if self.base not in ("auto", "stream", "emeans"):
@@ -112,6 +123,28 @@ class BoundedKVConfig:
             )
         ):
             raise ValueError("replay_budget must be a positive integer no larger than readout_window")
+        if type(self.qk_pq) is not bool or (self.qk_pq and not self.qk_bits):
+            raise ValueError("qk_pq must be a boolean and requires positive qk_bits when enabled")
+        for name in ("qk_keep_head_fraction", "qk_top_page_fraction"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 < value <= 1:
+                raise ValueError(f"{name} must be in (0, 1]")
+        for name in ("qk_min_active_heads", "qk_rank", "qk_pq_subspaces", "qk_pq_centroids", "qk_page_tokens"):
+            value = getattr(self, name)
+            if name == "qk_rank" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.qk_pq_centroids > 256:
+            raise ValueError("qk_pq_centroids must fit in a byte (at most 256 centroids)")
+        if self.adaptive_recall and self.qk_page_tokens % self.micro_span:
+            raise ValueError("qk_page_tokens must be a multiple of micro_span for adaptive recall")
+        for name in ("qk_min_pages", "query_novelty_tokens"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.qk_storage_tier not in ("host", "gpu"):
+            raise ValueError("qk_storage_tier must be 'host' or 'gpu'")
 
     @property
     def recent_window(self) -> int:
@@ -155,11 +188,32 @@ _MODES = {
             replay_budget=LARGE_REPLAY,
         ),
         BoundedKVConfig("bounded_recall_diverse", enable_recall=True, diverse_blocks=True),
+        BoundedKVConfig(
+            "bounded_recall_pq",
+            enable_recall=True,
+            qk_bits=2,
+            qk_pq=True,
+            diverse_blocks=True,
+            adaptive_recall=True,
+            query_novelty_tokens=96,
+        ),
+        BoundedKVConfig(
+            "bounded_recall_pq_8k",
+            enable_recall=True,
+            qk_bits=2,
+            qk_pq=True,
+            diverse_blocks=True,
+            adaptive_recall=True,
+            readout_window=LARGE_READOUT,
+            replay_budget=LARGE_REPLAY,
+            query_novelty_tokens=96,
+        ),
     )
 }
 BOUNDED_HELP = (
     "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
-    "The two _8k modes double the adaptive readout window to 8,192 tokens. "
+    "The _pq and _pq_8k modes use a compact product-quantized archive. "
+    "All _8k modes double the adaptive readout window to 8,192 tokens. "
 )
 
 

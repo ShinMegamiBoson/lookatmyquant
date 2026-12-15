@@ -8,8 +8,11 @@ import pytest
 
 from runtime_cuda.tests.bounded_recall_cases import (
     ADAPTIVE_MODES,
+    PQ_MODES,
+    ProductKeyCases,
     RecallCases,
     check_adaptive_session,
+    pq_recall_scores,
 )
 from runtime_mlx._bounded_common import (
     allocate_windows,
@@ -18,6 +21,7 @@ from runtime_mlx._bounded_common import (
     trimmed_z_np,
 )
 from runtime_mlx.bounded_kv_config import (
+    BOUNDED_HELP,
     BoundedKVConfig,
     double_hadamard_basis_np,
     format_replay_intervals,
@@ -117,6 +121,57 @@ def tiny(arch, *, trained=32, k_eq_v=True):
     return model
 
 
+class TestProductKeys(ProductKeyCases):
+    keys = br.CompactNoPEKeyIndexMLX
+    fit = staticmethod(br.emeans_pq_fit_mlx)
+    array = staticmethod(mx.array)
+
+
+def test_pq_presets_and_validation():
+    cfg = parse_bounded_kv_config("recall-pq")
+    for mode, window, budget in zip(PQ_MODES, (4096, 8192), (3072, 6144), strict=True):
+        preset = parse_bounded_kv_config(mode)
+        assert preset.mode == mode and mode in BOUNDED_HELP
+        assert preset == replace(cfg, mode=mode, readout_window=window, replay_budget=budget)
+        assert preset.qk_pq and preset.qk_bits == 2 and preset.query_novelty_tokens == 96
+        assert preset.enable_recall and preset.diverse_blocks and preset.adaptive_recall
+    for mode in ADAPTIVE_MODES:
+        legacy = parse_bounded_kv_config(mode)
+        assert not legacy.qk_pq and legacy.query_novelty_tokens == 0
+    for field, value in (
+        ("qk_pq", 1),
+        ("qk_bits", 0),
+        ("qk_keep_head_fraction", 0),
+        ("qk_keep_head_fraction", 1.1),
+        ("qk_min_active_heads", 0),
+        ("qk_rank", 0),
+        ("qk_rank", True),
+        ("qk_pq_subspaces", 0),
+        ("qk_pq_centroids", 0),
+        ("qk_pq_centroids", 257),
+        ("qk_page_tokens", 0),
+        ("qk_page_tokens", 65),
+        ("qk_top_page_fraction", float("nan")),
+        ("qk_top_page_fraction", 1.5),
+        ("qk_min_pages", -1),
+        ("qk_storage_tier", "disk"),
+        ("query_novelty_tokens", -1),
+        ("query_novelty_tokens", 0.5),
+    ):
+        with pytest.raises(ValueError, match=field):
+            replace(cfg, **{field: value})
+
+
+def test_pq_cross_backend():
+    torch = pytest.importorskip("torch")
+    from runtime_cuda.bounded_recall import CompactNoPEKeyIndexTorch
+
+    expected = pq_recall_scores(CompactNoPEKeyIndexTorch, torch.tensor)
+    actual = pq_recall_scores(br.CompactNoPEKeyIndexMLX, mx.array)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=4e-3, atol=0.01)
+
+
 class TestCompactRecall(RecallCases):
     cfg = CFG
     array = staticmethod(mx.array)
@@ -130,7 +185,7 @@ class TestCompactRecall(RecallCases):
         return BoundedRecallSessionMLX(tiny(arch), Tokenizer(), cfg, projections)
 
 
-@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES + PQ_MODES)
 @pytest.mark.parametrize("arch", ["gemma", "qwen"])
 def test_adaptive_session(arch, mode, monkeypatch):
     session = BoundedRecallSessionMLX(tiny(arch), Tokenizer(), parse_bounded_kv_config(mode))

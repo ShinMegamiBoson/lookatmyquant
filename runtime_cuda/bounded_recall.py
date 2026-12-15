@@ -21,6 +21,7 @@ from runtime_mlx._bounded_common import (
     BinaryIndex,
     BoundedField,
     Centroids,
+    CompactNoPEKeyIndex,
     DeviceVotes,
     NoPEKeyIndex,
     RecallSession,
@@ -28,6 +29,7 @@ from runtime_mlx._bounded_common import (
     bos_token,
     dimension_selector,
     fork_native_layer,
+    pq_schedule,
     query_input,
     residual_layers,
 )
@@ -43,6 +45,13 @@ from runtime_mlx.bounded_kv_config import (
     parse_bounded_kv_config,
     resolve_base_kind,
 )
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
 
 _QWEN_TEXT = ("qwen3_5_text", "qwen3_5_moe_text")
 _CONV_OPTIONS = ("seq_idx", "initial_state", "return_final_states", "final_states_out", "cu_seqlens")
@@ -143,7 +152,7 @@ def nope_mask_for_rope_torch(rope, head_dim):
 
 class Projection(BaseProjection):
     def __call__(self, h):
-        return F.normalize((h.float() - self.mean) @ self.matrix, dim=-1)
+        return F.normalize(self.whiten(h.float()), dim=-1)
 
 
 def fit_projection(x, *, layer=0, bits=128, ridge=0.01, seed=42):
@@ -222,6 +231,10 @@ class _TorchOps(DeviceVotes):
         return x.detach().cpu().numpy()
 
     @staticmethod
+    def _top_indices(scores, count):
+        return scores.topk(count).indices.sort().values
+
+    @staticmethod
     def _center_votes(maxima, active):
         x = maxima.index_select(1, active).float()
         d = x - x.median(dim=-1, keepdim=True).values
@@ -242,12 +255,12 @@ class _TorchOps(DeviceVotes):
 
     _schedule = _realize
 
-
-class NoPEKeyIndexTorch(_TorchOps, NoPEKeyIndex):
     @staticmethod
     def _rotate(x, matrix):
         return x.float() @ matrix
 
+
+class NoPEKeyIndexTorch(_TorchOps, NoPEKeyIndex):
     @staticmethod
     def _quantize(x, bits):
         rms = x.square().mean(-1, keepdim=True).sqrt()
@@ -273,6 +286,269 @@ class NoPEKeyIndexTorch(_TorchOps, NoPEKeyIndex):
         else:
             values = symbols.half().mul_(2).sub_(1)
         return values * scales
+
+
+def _pq_plusplus(x, k, generator):
+    """Batched D² sampling without replacement, including coincident points."""
+    b, n, d = x.shape
+    available = torch.ones(b, n, device=x.device, dtype=torch.bool)
+    nearest = x.new_full((b, n), torch.inf)
+    draws = torch.rand(k, b, 1, device=x.device, generator=generator)
+    ids = (draws[0] * n).long()
+    centers = x.new_empty(b, k, d)
+    for i in range(k):
+        center = _gather(x, ids)
+        centers[:, i : i + 1] = center
+        if i + 1 == k:
+            break
+        available.scatter_(1, ids, False)
+        nearest = torch.minimum(nearest, (x - center).square().sum(-1))
+        weights = torch.where(nearest.amax(1, keepdim=True) > 0, nearest, available.float())
+        cdf = weights.cumsum(1)
+        threshold = draws[i + 1] * cdf[:, -1:]
+        threshold = torch.minimum(threshold, torch.nextafter(cdf[:, -1:], torch.zeros_like(threshold)))
+        ids = torch.searchsorted(cdf, threshold, right=True)
+    return centers
+
+
+def _nearest(x, centers):
+    # ||x||² is constant over the codebook. Avoid a [batch, N, K, d] temporary.
+    scores = torch.baddbmm(centers.square().sum(-1).unsqueeze(1), x, centers.transpose(1, 2), alpha=-2)
+    return scores.argmin(-1)
+
+
+def _revive(x, centers, dead):
+    """Assign distinct high-error examples to unused codes, independently per book."""
+    error = (x - _gather(centers, _nearest(x, centers))).square().sum(-1)
+    worst = error.argsort(1, descending=True)
+    rank = dead.long().cumsum(1).sub_(1).clamp_min_(0)
+    return torch.where(dead.unsqueeze(-1), _gather(x, worst.gather(1, rank)), centers)
+
+
+@torch.no_grad()
+def emeans_pq_fit(x, num_subspaces, num_centroids=256, *, steps=8, seed=42):
+    """Fit Euclidean e-means on [..., tokens, rank] and return [..., M, K, rank/M].
+
+    Normalize whole keys before calling this function. Subspace norms carry
+    information, so the individual codebooks are not spherical.
+    """
+    m = num_subspaces
+    k, batch, rates = pq_schedule(x.shape, m, num_centroids, steps)
+    n, d = x.shape[-2], x.shape[-1] // m
+    batch_shape = x.shape[:-2]
+    x = x.float().reshape(-1, n, m, d).transpose(1, 2).reshape(-1, n, d).contiguous()
+    rng = torch.Generator(device=x.device).manual_seed(seed)
+    centers = _pq_plusplus(x, k, rng)
+    mass = x.new_full((len(x), k, 1), 1e-10)
+    sums = centers * mass
+
+    def assign(points):
+        labels = _nearest(points, centers)
+        # A small dense assignment avoids nondeterministic CUDA scatter-add.
+        members = x.new_zeros(len(x), k, points.size(1)).scatter_(1, labels[:, None], 1)
+        return members.sum(2, keepdim=True), members @ points
+
+    for epoch in rates:
+        hits = torch.zeros_like(mass)
+        batches = torch.randperm(n, device=x.device, generator=rng).split(batch)
+        for eta, ids in zip(epoch, batches, strict=True):
+            counts, vectors = assign(x.index_select(1, ids))
+            hits.add_(counts)
+            mass.lerp_(counts, eta)
+            sums.lerp_(vectors, eta)
+            centers = sums / mass.clamp_min(1e-30)
+        dead = hits == 0
+        centers = _revive(x, centers, dead.squeeze(-1))
+        mass.masked_fill_(dead, 1)
+        sums = torch.where(dead, centers, sums)
+
+    # Harden on the final full epoch with exact assignments and no EMA lag.
+    counts, vectors = assign(x)
+    centers = torch.where(counts > 0, vectors / counts.clamp_min(1), centers)
+    centers = _revive(x, centers, counts.squeeze(-1) == 0)
+    if k < num_centroids:
+        centers = centers.index_select(1, torch.arange(num_centroids, device=x.device) % k)
+    return centers.reshape(*batch_shape, m, num_centroids, d)
+
+
+def _encode_pq(low, books):
+    """Return [heads, tokens, M] bytes and one FP16 length per projected key."""
+    h, n, _ = low.shape
+    m, k, d = books.shape[-3:]
+    norm = low.norm(dim=-1, keepdim=True)
+    points = (low / norm.clamp_min(1e-12)).view(h, n, m, d).transpose(1, 2)
+    labels = _nearest(points.reshape(h * m, n, d), books.view(h * m, k, d))
+    return labels.view(h, m, n).transpose(1, 2).byte(), norm.squeeze(-1).half()
+
+
+def _lookup_table(q, books):
+    return torch.einsum("hqmd,hmkd->hqmk", q.unflatten(-1, (books.size(1), -1)), books)
+
+
+def _lut_scores(lut, codes, scales):
+    """Score [head, row, subspace, code] tables without expanding any key vectors."""
+    ids = codes.transpose(1, 2).long()
+    values = lut.gather(-1, ids[:, None].expand(-1, lut.size(1), -1, -1))
+    return values.sum(2) * scales[:, None, :]
+
+
+if triton is not None:
+
+    @triton.jit
+    def _lut_pool_kernel(
+        tables,
+        codes,
+        scales,
+        invalid,
+        output,
+        n,
+        M: tl.constexpr,
+        K: tl.constexpr,
+        PAGE: tl.constexpr,
+        WIDTH: tl.constexpr,
+    ):
+        """One page of one query row. Only span maxima leave the kernel."""
+        page, row, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+        query = head * tl.num_programs(1) + row
+        pos = page * PAGE + tl.arange(0, PAGE)
+        scores = tl.full((PAGE,), 0.0, tl.float32)
+        for m in tl.static_range(M):
+            code = tl.load(codes + (head * M + m) * n + pos).to(tl.int32)
+            scores += tl.load(tables + (query * M + m) * K + code)
+        scores *= tl.load(scales + head * n + pos).to(tl.float32)
+        scores = tl.where(tl.load(invalid + pos), -float("inf"), scores)
+        maxima = tl.max(tl.reshape(scores, (PAGE // WIDTH, WIDTH)), axis=1)
+        col = page * (PAGE // WIDTH) + tl.arange(0, PAGE // WIDTH)
+        tl.store(output + query * (n // WIDTH) + col, maxima)
+
+
+def _lut_maxima(lut, codes, scales, invalid, page, width):
+    h, rows, m, k = lut.shape
+    n = len(invalid)
+    if lut.is_cuda and triton is not None and page == 256:
+        out = lut.new_empty(h * rows, n // width)
+        with torch.cuda.device(lut.device):
+            _lut_pool_kernel[(n // page, rows, h)](
+                lut.contiguous(),
+                codes.transpose(1, 2).contiguous(),
+                scales.contiguous(),
+                invalid,
+                out,
+                n,
+                m,
+                k,
+                page,
+                width,
+            )
+        return out
+    # Bound temporary storage on the portable path independently of N.
+    elements = (1 << 24) if lut.is_cuda else (1 << 21)
+    block = max(1, elements // (h * rows * m * page)) * page
+    maxima = []
+    for lo in range(0, n, block):
+        part = slice(lo, lo + block)
+        x = _lut_scores(lut, codes[:, part], scales[:, part])
+        x.masked_fill_(invalid[part], -torch.inf)
+        maxima.append(x.unflatten(-1, (-1, width)).amax(-1))
+    return torch.cat(maxima, -1).flatten(0, 1)
+
+
+class CompactNoPEKeyIndexTorch(_TorchOps, CompactNoPEKeyIndex):
+    _min = staticmethod(torch.amin)
+    _minimum = staticmethod(torch.minimum)
+    _bound_product = staticmethod(torch.bmm)
+    _log_softmax = staticmethod(partial(F.log_softmax, dim=-1))
+    _ready = None
+
+    @staticmethod
+    def _sample(x):
+        return x.detach().clone()
+
+    def _arange(self, n):
+        return torch.arange(n, device=self.codebooks.device)
+
+    @staticmethod
+    def _repeat_pages(scores, count):
+        return scores.repeat_interleave(count, dim=1)
+
+    @staticmethod
+    def _svd_basis(centered, rank):
+        # A short calibration may need null-space columns to complete the basis.
+        _, _, vt = torch.linalg.svd(centered, full_matrices=centered.size(1) < rank)
+        return vt[:, :rank].transpose(1, 2).clone(memory_format=torch.contiguous_format)
+
+    @staticmethod
+    def _fit_books(training, m, k):
+        return emeans_pq_fit(F.normalize(training, dim=-1), m, k)
+
+    @staticmethod
+    def _lut_maxima(q, books, codes, scales, invalid, page, width):
+        return _lut_maxima(_lookup_table(q, books), codes, scales, invalid, page, width)
+
+    @staticmethod
+    def _outward(x, upper):
+        half = x.half()
+        inward = half < x if upper else half > x
+        direction = torch.full_like(half, torch.inf if upper else -torch.inf)
+        return torch.where(inward, torch.nextafter(half, direction), half)
+
+    def _allocate(self, size, pages):
+        device = self.codebooks.device
+        self._pinned = self.storage_tier == "host" and device.type == "cuda"
+        storage = {
+            "device": "cpu" if self._pinned else device,
+            "pin_memory": self._pinned,
+        }
+        shape = (size, self.active_kv_heads)
+        codes = torch.empty(*shape, self.pq_subspaces, dtype=torch.uint8, **storage)
+        scales = torch.empty(*shape, dtype=torch.float16, **storage)
+        bounds = (self.active_kv_heads, pages, self.rank)
+        lower = torch.empty(bounds, device=device, dtype=torch.float16)
+        upper = torch.empty_like(lower)
+        if self.n_tokens:
+            self._wait_for_host()
+            codes[: self.n_tokens].copy_(self.codes[: self.n_tokens])
+            scales[: self.n_tokens].copy_(self.scales[: self.n_tokens])
+            lower[:, : self.n_pages].copy_(self.k_min[:, : self.n_pages])
+            upper[:, : self.n_pages].copy_(self.k_max[:, : self.n_pages])
+        self.codes, self.scales = codes, scales
+        self.k_min, self.k_max = lower, upper
+
+    def _wait_for_host(self):
+        if self._ready is not None:
+            self._ready.synchronize()
+            self._ready = None
+
+    def _write_codes(self, low, start, end):
+        codes, scales = _encode_pq(low, self.codebooks)
+        self.codes[start:end].copy_(codes.transpose(0, 1), non_blocking=self._pinned)
+        self.scales[start:end].copy_(scales.T, non_blocking=self._pinned)
+        if self._pinned:
+            self._ready = torch.cuda.current_stream(low.device).record_event()
+
+    def _fetch(self, pages):
+        """Do the gather on the storage device. Only selected bytes cross PCIe."""
+        storage = self.codes.device
+        p = self.page_tokens
+        ids = pages.to(storage)
+        aligned = self.n_tokens % p == 0
+        if not aligned:
+            ids = (ids[:, None] * p + torch.arange(p, device=storage)).flatten().clamp_max_(self.n_tokens - 1)
+        self._wait_for_host()
+
+        def take(src):
+            if aligned:
+                src = src[: self.n_tokens].unflatten(0, (-1, p))
+            if self._pinned:
+                # index_select otherwise allocates pageable CPU output.
+                out = torch.empty(len(ids), *src.shape[1:], dtype=src.dtype, pin_memory=True)
+                torch.index_select(src, 0, ids, out=out)
+                out = out.to(pages.device, non_blocking=True)
+            else:
+                out = src.index_select(0, ids)
+            return out.flatten(0, 1) if aligned else out
+
+        return take(self.codes).transpose(0, 1), take(self.scales).T
 
 
 class ReverseAnchorIndexTorch(_TorchOps, ReverseAnchorIndex):
@@ -308,7 +584,7 @@ class ResidualBinaryIndexTorch(_TorchOps, BinaryIndex):
 
     @staticmethod
     def _pack(proj, x):
-        return pack_signs((x.float() - proj.mean) @ proj.matrix)
+        return pack_signs(proj.whiten(x.float()))
 
     def _maxima(self, query, i, sink_skip=0):
         binary = query.dtype == torch.uint8
@@ -724,7 +1000,7 @@ def _observed_layers(observe):
 
 
 class _QueryBucket:
-    """Inputs and outputs live outside the shared graph pool and outlast capture."""
+    """Inputs and outputs live outside the runner's graph pool and outlast capture."""
 
     def __init__(self, base, taps, length, observe, layers):
         self.base, self.taps = base, taps
@@ -1097,6 +1373,7 @@ class _CachedQueryRunner(_QueryRunner):
 class BoundedRecallSessionTorch(RecallSession):
     _binary_class = ResidualBinaryIndexTorch
     _key_class = NoPEKeyIndexTorch
+    _compact_key_class = CompactNoPEKeyIndexTorch
     _reverse_class = ReverseAnchorIndexTorch
 
     def __init__(self, model, tokenizer, cfg, projections=None):
@@ -1157,9 +1434,9 @@ class BoundedRecallSessionTorch(RecallSession):
                 base = _backbone(self.model)
                 with torch.cuda.device(next(base.parameters()).device):
                     if runner.pool is None:
-                        pool, side = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
-                        for other in (self._stateless_runner, self._cached_runner):
-                            other.pool, other.side = pool, side
+                        # Resetting a failed capture can unmap its stream's cuBLAS workspace.
+                        runner.pool = torch.cuda.graph_pool_handle()
+                        runner.side = torch.cuda.Stream()
                     bucket = runner.bucket(base, self.taps, len(ids), observe, cache)
                     if cache is not None and bucket.graph is None:
                         reference = super()._query_with_cache(ids)
