@@ -8,6 +8,8 @@ import time
 from contextlib import closing, nullcontext
 from pathlib import Path
 
+from runtime_mlx.bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode
+
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
 from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
 from .qwen4.codec import QWEN4_FULL_TABLE_REPO, PLETableResolutionError
@@ -16,6 +18,13 @@ PREFILL_CHUNK_HELP = (
     "prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512). "
     "Stacked Inkling uses -1 for automatic sizing and 0 for one pass up to 2048 tokens."
 )
+
+
+def add_anchor_query_arg(parser):
+    parser.add_argument(
+        "--anchor-query-tokens", type=int, metavar="N",
+        help="in recall modes, use the first N user tokens as the question before the document",
+    )
 
 
 def add_lora_args(parser):
@@ -246,7 +255,7 @@ def _mlx_benchmark_result(args):
             text = cfg.get("text_config", cfg)
             context = text.get("max_position_embeddings") or text.get("model_max_length") or 32768
             vocab_size = text["vocab_size"]
-        if not inputs or len(inputs) + args.max_tokens - 1 > context:
+        if not inputs or (not is_bounded_kv_mode(args.global_kv) and len(inputs) + args.max_tokens - 1 > context):
             raise ValueError("prompt is empty or prompt and generation exceed the model context")
         if any(t < 0 or t >= vocab_size for t in inputs):
             raise ValueError("Token ID outside the model vocabulary")
@@ -363,7 +372,7 @@ def add_benchmark_command(sub):
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument(
         "--global-kv", default=None,
-        help="Qwen4 supports auto, bf16, q8_0, q4_0 and host_q8. Inkling on CUDA defaults to auto "
+        help=BOUNDED_HELP + "Qwen4 supports auto, bf16, q8_0, q4_0 and host_q8. Inkling on CUDA defaults to auto "
              "(fp16 or k2v1 by available GPU memory) and also accepts q8_0, q4_0 and lm formats. "
              "Stacked Inkling on MLX supports auto, fp16, k2v1 and k2v1_disk.",
     )

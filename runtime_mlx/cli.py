@@ -20,6 +20,7 @@ from functools import partial
 
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
+    add_anchor_query_arg,
     add_benchmark_command,
     add_drafter_args,
     add_lora_args,
@@ -35,7 +36,16 @@ from runtime_cuda.cli import (
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
-from .runtime import Chunk, Runtime, encode_messages, encode_prompt, inspect_model
+from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
+from .runtime import (
+    Chunk,
+    Runtime,
+    chat_query_start,
+    encode_messages,
+    encode_prompt,
+    inspect_model,
+    prompt_query_options,
+)
 
 
 def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: int) -> None:
@@ -79,7 +89,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         "--global-kv",
         default=None,
         help=(
-            "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. "
+            BOUNDED_HELP + "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. "
             "Inkling defaults to fp16 on MLX and auto on CUDA Triton (fp16 or k2v1 by available VRAM). "
             "Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
             "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
@@ -166,6 +176,12 @@ def _format_stats(last) -> str:
     stats = last.stats or {}
     if stats.get("global_kv_mode") not in (None, "fp16"):
         parts.append(f"kv={stats['global_kv_mode']}")
+    if stats.get("recall_triggered"):
+        parts.append(f"recall={len(stats['recall_spans'])} spans, search={stats['search_ms']:.1f}ms, "
+                     f"replay={stats['replay_ms']:.1f}ms, kv={stats['kv_bytes'] / 1e6:.1f}MB, "
+                     f"idx={stats['index_bytes'] / 1e6:.2f}MB")
+    elif stats.get("bounded_base"):
+        parts.append(f"kv={stats['kv_bytes'] / 1e6:.1f}MB")
     if "memory_preset" in stats:
         parts.append(f"preset={stats['memory_preset']}")
         peak = stats.get("mlx_peak_gb", stats.get("peak_gb"))
@@ -224,6 +240,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         adaptive=not args.no_adaptive,
         prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
+        **({"explicit_query_end": args.anchor_query_tokens} if getattr(args, "anchor_query_tokens", None) else {}),
         **({"images": args.image} if args.image else {}),
     )) as chunks:
         return _write_generation(args, chunks)
@@ -238,7 +255,11 @@ def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
             ids = tokenizer.encode(prompt, add_special_tokens=False)
         else:
             ids = encode_prompt(tokenizer, prompt, system=args.system, thinking=args.thinking)
-        yield from stream(ids)
+        options = prompt_query_options(
+            tokenizer, ids, prompt, getattr(args, "anchor_query_tokens", None),
+            chat=not args.raw, system=args.system, thinking=args.thinking,
+        )
+        yield from stream(ids, **options)
 
 
 @contextmanager
@@ -257,7 +278,9 @@ def _cuda_session(args: argparse.Namespace):
         drafter = getattr(model, "drafter", None)
         stop_ids = eos_ids(model, tokenizer)
 
-        def stream(ids):
+        bounded = is_bounded_kv_mode(getattr(model, "global_kv", None) or args.global_kv)
+
+        def stream(ids, messages=None, **query_options):
             nonlocal drafter
             visual = {}
             if getattr(args, "image", None):
@@ -267,7 +290,9 @@ def _cuda_session(args: argparse.Namespace):
                 ids = prepared.ids
                 visual["prepared_vision"] = prepared
             context = len(ids) + args.max_tokens - 1
-            if not ids or context > model.context_limit:
+            if bounded and messages:
+                visual["explicit_query_start"] = chat_query_start(tokenizer, messages, ids, args.thinking)
+            if not ids or (not bounded and context > model.context_limit):
                 raise ValueError("prompt is empty or prompt and generation exceed the model context")
             if engine == "native":
                 model.warn_native_kv_pressure(context)
@@ -282,7 +307,7 @@ def _cuda_session(args: argparse.Namespace):
                 model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
                 drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temp,
                 seed=args.seed, top_p=args.top_p, top_k=args.top_k, stats_out=stats, prefill_chunk=args.prefill_chunk,
-                **visual,
+                **visual, **query_options,
             )) as tokens:
                 for tid in tokens:
                     if tid in stop_ids:
@@ -303,6 +328,7 @@ def _cuda_session(args: argparse.Namespace):
                 stats=stats,
             )
 
+        stream.reset_bounded_session = getattr(model, "reset_bounded_session", None)
         yield tokenizer, stream
 
 
@@ -338,7 +364,10 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
 def _cmd_chat(args: argparse.Namespace) -> int:
     if args.device != "mlx":
         with _cuda_session(args) as (tokenizer, stream):
-            return _chat_loop(args, lambda messages: stream(encode_messages(tokenizer, messages, thinking=args.thinking)))
+            def chat(messages):
+                return stream(encode_messages(tokenizer, messages, thinking=args.thinking), messages)
+
+            return _chat_loop(args, chat, stream.reset_bounded_session)
     with _mlx_session(args) as rt:
         stream_chat = partial(
             rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
@@ -348,10 +377,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
             max_thinking_tokens=args.max_thinking_tokens,
         )
-        return _chat_loop(args, stream_chat)
+        return _chat_loop(args, stream_chat, getattr(rt, "reset_bounded_session", None))
 
 
-def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
+def _chat_loop(args: argparse.Namespace, stream_chat: Callable, reset=None) -> int:
     base_messages: list[dict[str, str]] = []
     if args.system:
         base_messages.append({"role": "system", "content": args.system})
@@ -368,6 +397,8 @@ def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
         if user in ("/exit", "/quit"):
             break
         if user == "/reset":
+            if reset is not None:
+                reset()
             messages = list(base_messages)
             print("Conversation cleared.", file=sys.stderr)
             continue
@@ -553,6 +584,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
+    add_anchor_query_arg(p_gen)
     add_vision_args(p_gen)
     p_gen.add_argument("--image", action="append", metavar="SOURCE",
                        help="image path, URL, or base64 image data URI (repeat for multiple images)")
@@ -620,6 +652,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if getattr(args, "anchor_query_tokens", None) is not None:
+        if args.anchor_query_tokens <= 0:
+            parser.error("--anchor-query-tokens must be positive")
+        if args.global_kv and not getattr(parse_bounded_kv_config(args.global_kv), "enable_recall", False):
+            parser.error("--anchor-query-tokens requires a recall mode")
     try:
         validate_draft_args(args)
         validate_lora_args(args)

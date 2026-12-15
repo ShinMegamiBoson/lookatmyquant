@@ -1,22 +1,24 @@
 """Text inference and LoRA training for LookAtMyQuant models on NVIDIA CUDA."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 import json
 import re
 import sys
 import time
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+from runtime_mlx.bounded_kv_config import is_bounded_kv_mode, parse_bounded_kv_config
 
 from .downloads import resolve_path, resolve_with_hub_cache
 
 THINKING_TOKEN = "<|content_thinking|>"
 _MODEL_DRAFTER = object()
 _LORA_EXPORTS = ("attach_adapter", "detach_adapters", "attach_lora_modules", "train_lora_torch")
-__all__ = [
-    *_LORA_EXPORTS, "load_lamq_torch", "LoadedModel", "THINKING_TOKEN", "eos_ids", "load_drafter",
-    "open_model", "prepare_multimodal_inputs", "resolve_path", "resolve_with_hub_cache", "stream_tokens",
+__all__ = list(_LORA_EXPORTS) + [
+    "load_lamq_torch", "LoadedModel", "THINKING_TOKEN", "eos_ids", "load_drafter",
+    "open_model", "prepare_multimodal_inputs", "resolve_path", "resolve_with_hub_cache", "stream_tokens", "generate_stream",
 ]
 
 
@@ -42,6 +44,13 @@ class LoadedModel:
     vision: object = None
     drafter: object = None
     drafter_source: str | None = None
+    global_kv: str | None = None
+    bounded_cfg: object = None
+    bounded_session: object = None
+    tokenizer: object = None
+
+    def reset_bounded_session(self):
+        self.bounded_session = None
 
     @property
     def vision_stats(self):
@@ -109,13 +118,22 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
     manifest_path = path / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
-    from .inkling.stacked.presets import resolve_stacked_preset, validate_stacked_options
+    from .inkling.stacked.presets import (
+        resolve_stacked_preset,
+        validate_stacked_options,
+    )
     from .qwen4.codec import QWEN4_MTP_REPO
 
     is_stacked = str(manifest.get("format", "")).startswith("inkling-stacked")
-    stacked = dict(memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
-                   cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute, head_topk=head_topk,
-                   prefetch=prefetch)
+    lamq_torch = (path / "lamq.json").is_file() or (path / "artifact.json").is_file()
+    bounded = parse_bounded_kv_config(selected_kv)
+    if bounded and (is_stacked or not lamq_torch):
+        raise ValueError("bounded and bounded_recall require a lamq_torch Qwen3.5 or Gemma 4 model")
+    stacked = {
+        "memory_preset": memory_preset, "cache_mb": cache_mb, "hot_fraction": hot_fraction,
+        "cpu_cache_mb": cpu_cache_mb, "cpu_cold_compute": cpu_cold_compute, "head_topk": head_topk,
+        "prefetch": prefetch,
+    }
     validate_stacked_options(is_stacked, **stacked)
     if is_stacked and drafter not in (None, False, "none"):
         raise ValueError("--drafter is unavailable for stacked Inkling")
@@ -165,18 +183,23 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             loaded.target = None
             eng.close()
         return
-    if (path / "lamq.json").is_file() or (path / "artifact.json").is_file():
+    if lamq_torch:
+        if selected_kv and not bounded:
+            raise ValueError(f"Unsupported --global-kv {selected_kv!r} for lamq_torch. Use a bounded mode or omit it.")
         import torch
+
         from .lamq_torch import load_lamq_torch
 
         if drafter not in (None, False, "none"):
             raise ValueError("--drafter is unavailable for LAMQ and opgraph models on CUDA")
         dev = f"cuda:{ordinal}" if device != "cpu" and torch.cuda.is_available() else "cpu"
         target, tokenizer = load_lamq_torch(path, device=dev, adapter=adapter)
-        loaded = LoadedModel(target, path, path_or_repo, "lamq_torch", ordinal)
+        loaded = LoadedModel(target, path, path_or_repo, "lamq_torch", ordinal, global_kv=selected_kv,
+                             bounded_cfg=bounded, tokenizer=tokenizer)
         try:
             yield loaded, tokenizer
         finally:
+            loaded.reset_bounded_session()
             loaded.target = None
         return
 
@@ -478,7 +501,8 @@ def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
                   temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
-                  images=None, prepared_vision=None):
+                  images=None, prepared_vision=None, explicit_query_start=None, explicit_query_end: int | None = None,
+                  query_prefix_skip=0):
     """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
     if model.target is None:
         raise RuntimeError("The CUDA model is closed")
@@ -500,7 +524,10 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         ids = prepared_vision.ids
     else:
         ids = list(ids)
-    if not ids or len(ids) + max_tokens - 1 > model.context_limit:
+    bounded = model.engine == "lamq_torch" and is_bounded_kv_mode(getattr(model, "global_kv", None))
+    if explicit_query_end is not None and not bounded:
+        raise ValueError("An opening question requires a recall mode")
+    if not ids or (not bounded and len(ids) + max_tokens - 1 > model.context_limit):
         raise ValueError("Prompt and generation exceed the context limit or are empty")
     if model.engine == "inkling_stacked":
         size = model.target.embed.rows
@@ -535,8 +562,18 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     if model.engine == "lamq_torch":
         if prefill_chunk is not None and (type(prefill_chunk) is not int or prefill_chunk < -1):
             raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
-        tokens = _lamq_tokens(model.target, ids, max_tokens, eos, blocked_token, temperature, top_p, top_k,
-                              seed, prefill_chunk)
+        if bounded:
+            from .bounded_recall import stream_tokens_bounded
+
+            tokens = stream_tokens_bounded(
+                model, ids, max_tokens=max_tokens, eos_ids=eos, blocked_token=blocked_token,
+                temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
+                prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
+                explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip,
+            )
+        else:
+            tokens = _lamq_tokens(model.target, ids, max_tokens, eos, blocked_token, temperature, top_p, top_k,
+                                  seed, prefill_chunk)
     elif model.engine == "inkling_stacked":
         from .inkling.stacked import stream_stacked_cuda
 
@@ -600,3 +637,6 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         stats.update(engine=model.engine, prompt_tokens=len(ids), generated_tokens=count,
                      time_to_first_token_seconds=ttft,
                      decode_tokens_per_second=(count - 1) / elapsed if count > 1 and elapsed else None)
+
+
+generate_stream = stream_tokens

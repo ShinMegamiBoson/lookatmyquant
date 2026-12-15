@@ -139,4 +139,25 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cud
 python -m runtime_cuda info shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB
 ```
 
+## Bounded memory and residual recall (`lamq_torch`)
+
+For packed Qwen3.5 and Gemma 4 models, `--global-kv bounded` keeps the global attention cache at a fixed size. Use `bounded_emeans` or `bounded_stream` to choose the cache strategy. With `bounded_recall` (alias `recall`), a 36-byte archive per document token lets the model replay up to ten relevant spans in a separate 4,096-token window. Use `bounded_recall_multihop` to follow related evidence across three searches.
+
+To combine residual and attention matches, use `bounded_recall_qk` for one-bit keys or `bounded_recall_qk2` for two-bit keys. The keys and block centroids add 151 or 295 bytes per token on Gemma 4 E2B and 833 or 1,601 on Qwen3.5 4B, respectively. To favor distinct passages across 4,096-token blocks without storing attention keys, use `bounded_recall_diverse` for one extra byte per token.
+
+Use `bounded_recall_qk_8k` for one-bit keys or `bounded_recall_qk2_8k` for two-bit keys to double the readout window from 4,096 to 8,192 tokens. The larger window takes more device memory during readout. The packed archive stays the same size.
+
+For a smaller archive, use `bounded_recall_pq` (4,096-token readout) or `bounded_recall_pq_8k` (8,192 tokens). Both use product quantization to store compact attention keys in host memory. The GPU uses page summaries to fetch only the most promising pages.
+
+Both modes achieve **131×–185× compression** per token compared with a full BF16 key and value cache. The figures exclude the fixed cost of the projection matrices and codebooks.
+
+| Model | Archive bytes per token | Full BF16 bytes per token |
+| --- | ---: | ---: |
+| Gemma 4 E4B | 125 | 16,384 |
+| Qwen 3.5 9B | 177 | 32,768 |
+
+All six attention recall modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+
+When the question precedes the document, pass `--anchor-query-tokens N` to `lamq generate --device cuda` in any recall mode. Count N tokens from the start of the user message or raw prompt. The model stores the opening keys and two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the six key modes and 256 in other recall modes.
+
 `runtime_cuda/turbo4/` loads `weights.safetensors`, `embed_tokens.safetensors`, and the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`), verifying LFS SHA-256 hashes on download. On Hopper GPUs (H100/H200, SM 90), it runs CUDA-graphed Machete/Marlin 4-bit GEMMs with fused read-only GatedDeltaNet + Full Attention tree kernels, dynamic 32-node beam trees, and exact 4-gram suffix verification (100% bit-exact against dense 4-bit greedy decode); non-zero `--temp` falls back automatically to dense 4-bit decode.

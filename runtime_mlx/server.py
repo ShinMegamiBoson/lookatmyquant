@@ -33,6 +33,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -41,21 +42,34 @@ import socket
 import sys
 import threading
 import time
-import traceback
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 from runtime_cuda.cli import (
     PREFILL_CHUNK_HELP,
-    add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args, qwen4_load_kwargs,
-    stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
+    add_drafter_args,
+    add_lora_args,
+    add_qwen4_args,
+    add_stacked_args,
+    add_vision_args,
+    qwen4_load_kwargs,
+    stacked_load_kwargs,
+    validate_draft_args,
+    validate_lora_args,
+    validate_stacked_args,
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
+
+from .bounded_kv_config import BOUNDED_HELP
+from .runtime import chat_query_start, opening_query_options
+
+logger = logging.getLogger(__name__)
 
 MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
@@ -88,6 +102,18 @@ def _number(req, name, default, *, low, high=math.inf, integer=False):
     if not valid_type or not low <= val <= high or val == math.inf:
         raise RequestError(400, f"invalid {name}")
     return val
+
+
+def _recall_options(req, tokenizer, ids, encode_probe, cfg):
+    count = _number(req, "anchor_query_tokens", None, low=1, integer=True)
+    if count is None:
+        return {"explicit_query_start": chat_query_start(tokenizer, req["messages"], ids, encode_probe=encode_probe)}
+    if not getattr(cfg, "enable_recall", False):
+        raise RequestError(400, "anchor_query_tokens requires a recall mode")
+    try:
+        return opening_query_options(tokenizer, ids, count, messages=req["messages"], encode_probe=encode_probe)
+    except ValueError as exc:
+        raise RequestError(400, str(exc)) from exc
 
 
 EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -1037,10 +1063,8 @@ class Engine:
             sched.stop()
         sf = getattr(self, "_sched_future", None)
         if sf is not None:
-            try:
+            with suppress(Exception):
                 sf.result(timeout=5.0)
-            except Exception:
-                pass
             self._sched_future = None
         # Let the last request release its cache before closing mapped weights.
         ex = getattr(self, "_executor", None)
@@ -1050,10 +1074,8 @@ class Engine:
         if not hasattr(m, "close"):
             m = getattr(self, "m", None)
         if hasattr(m, "close"):
-            try:
+            with suppress(Exception):
                 m.close()
-            except Exception:
-                pass
 
     def _load(self, args: argparse.Namespace) -> None:
         import mlx.core as mx
@@ -1212,7 +1234,7 @@ class Engine:
         add_prompt = req.get("add_generation_prompt", True)
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
-        kw: dict[str, Any] = dict(tokenize=tokenize, add_generation_prompt=add_prompt, reasoning_effort=effort)
+        kw: dict[str, Any] = {"tokenize": tokenize, "add_generation_prompt": add_prompt, "reasoning_effort": effort}
         if getattr(self, "fmt", None) in ("lamq", "opgraph-packed-1", "turbo4-packed-1"):
             kw["enable_thinking"] = effort != "none"
         if tools:
@@ -1242,6 +1264,15 @@ class Engine:
         if isinstance(enc, dict) or hasattr(enc, "input_ids"):
             enc = enc["input_ids"]
         ids = [int(x) for x in enc]
+        query_options = {}
+        if render_text and getattr(self.rt, "_bounded_cfg", None):
+            def encode_probe(messages):
+                probe = dict(req, messages=messages, add_generation_prompt=True)
+                return self.tokenize(self._apply_template(probe, tokenize=False, guard=True)[0])
+
+            query_options = _recall_options(req, self.tok, ids, encode_probe, self.rt._bounded_cfg)
+        elif req.get("anchor_query_tokens") is not None:
+            raise RequestError(400, "anchor_query_tokens requires a recall mode")
         ctx = self.args.context
         vision = None
         if images:
@@ -1267,6 +1298,7 @@ class Engine:
             raise RequestError(400, "top_k and seed are unavailable for this MLX model")
         return {
             "ids": ids,
+            **query_options,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, ctx - len(ids)),
@@ -1397,17 +1429,24 @@ class Engine:
         elif getattr(self, "fmt", "inkling2-packed") == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
-            common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
-                          top_k=job["top_k"], stats_out=stats, prefill_chunk=self.args.prefill_chunk,
-                          prompt_cache=self.prompt_cache if job["use_cache"] else None)
+            common = {
+                "max_tokens": job["max_tokens"], "eos_ids": {self.ids["eos"]}, "temp": job["temp"], "top_p": job["top_p"],
+                "top_k": job["top_k"], "stats_out": stats, "prefill_chunk": self.args.prefill_chunk,
+                "prompt_cache": self.prompt_cache if job["use_cache"] else None,
+            }
             if self.drafter is not None:
                 gen = stream_dspark(self.m, self.drafter, ids, **common)
             else:
                 gen = stream_serial(self.m, ids, **common)
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
         else:
-            gen = self.rt._token_batches(ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"],
-                                         eos_ids=self.eos_ids, stats_out=stats, prefill_chunk=self.args.prefill_chunk)
+            if not job.get("use_cache", True) and getattr(self.rt, "_bounded_cfg", None):
+                self.rt.reset_bounded_session()
+            gen = self.rt._token_batches(
+                ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
+                stats_out=stats, prefill_chunk=self.args.prefill_chunk, explicit_query_start=job.get("explicit_query_start"),
+                explicit_query_end=job.get("explicit_query_end"), query_prefix_skip=job.get("query_prefix_skip", 0),
+            )
             parser = Qwen4OutputParser(self.hf, self.eos_ids, job["tool_names"], starts_in_think=job["starts_in_think"])
         n_gen, finish, last_check = 0, None, time.perf_counter()
         try:
@@ -1664,8 +1703,8 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     raise ValueError("incomplete request body")
                 req = json.loads(raw)
                 if not isinstance(req, dict):
-                    raise ValueError("request body must be a JSON object")
-            except (ValueError, RecursionError):
+                    raise TypeError("request body must be a JSON object")
+            except (TypeError, ValueError, RecursionError):
                 self._error(400, "invalid JSON request body")
                 return
             except OSError:
@@ -1698,7 +1737,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except RequestError as e:
                 self._error(e.status, e.message, e.etype)
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not process request")
                 self._error(500, "server error", "server_error")
             else:
                 self._json(200, result)
@@ -1721,7 +1760,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 self._error(e.status, e.message, e.etype)
                 return
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not prepare generation")
                 self._error(500, "server error", "server_error")
                 return
             streaming = bool(req.get("stream"))
@@ -1744,7 +1783,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 return
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not generate chat completion")
                 self._error(500, "server error", "server_error")
                 return
             msg: dict[str, Any] = {"role": "assistant", "content": "".join(text["content"]) or (None if calls else "")}
@@ -1768,7 +1807,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 return
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not generate message")
                 self._error(500, "server error", "server_error")
                 return
             blocks: list[dict[str, Any]] = []
@@ -1813,7 +1852,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 return
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not generate response")
                 self._error(500, "server error", "server_error")
                 return
             rid = "resp_" + uuid.uuid4().hex[:24]
@@ -1923,7 +1962,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not stream chat completion")
                 try:
                     write(b"data: " + json.dumps({"error": {"message": "server error", "type": "server_error",
                                                             "code": 500}}).encode() + b"\n\n")
@@ -2015,7 +2054,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not stream message")
                 try:
                     send_ev("error", {"type": "error", "error": {"type": "api_error", "message": "server error"}})
                     write(b"")
@@ -2140,7 +2179,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
             except Exception:
-                traceback.print_exc()
+                logger.exception("Could not stream response")
                 try:
                     send_ev("error", {"message": "server error", "code": 500})
                     write(b"")
@@ -2188,7 +2227,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
+        help=BOUNDED_HELP + "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
     )
     p.add_argument("--max-batch", type=int, default=32,
                    help="max concurrent batched Inkling MLX requests (default 32; 1 = legacy single-stream)")
