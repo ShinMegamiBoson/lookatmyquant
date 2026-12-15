@@ -38,9 +38,11 @@ from runtime_cuda.cli import (
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
+from .adaptive import COMPACT_MODE, generate_adaptive
 from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
 from .runtime import (
     Chunk,
+    GenerationResult,
     Runtime,
     chat_query_start,
     encode_messages,
@@ -177,6 +179,13 @@ def _format_stats(last) -> str:
                      f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
                      f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
     stats = last.stats or {}
+    if retry := stats.get("retry_full_context"):
+        for attempt in retry["attempts"]:
+            parts.append(f"{attempt['mode']}={attempt['generated_tokens']} tokens in "
+                         f"{attempt['seconds']:.3f}s ({attempt['finish_reason']})")
+        parts.append(f"fallback={retry['fallback']} ({retry['reason']})")
+        if "detail" in retry:
+            parts.append(retry["detail"])
     if stats.get("automaton"):
         parts.append(f"automaton={stats['automaton']['profile']}")
     if stats.get("global_kv_mode") not in (None, "fp16"):
@@ -221,6 +230,20 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             print("error: pass -p/--prompt or pipe input on stdin", file=sys.stderr)
             return 2
         prompt = sys.stdin.read()
+
+    if getattr(args, "retry_full_context", False):
+        result = generate_adaptive(
+            args.model, prompt, device=args.device, max_tokens=args.max_tokens,
+            chat=not args.raw, system=args.system, thinking=args.thinking, temp=args.temp,
+            top_p=args.top_p, top_k=args.top_k, seed=args.seed, prefill_chunk=args.prefill_chunk,
+            anchor_query_tokens=args.anchor_query_tokens, revision=args.revision, verify=not args.no_verify,
+            adapter=args.adapter, adapter_q8=args.adapter_q8,
+        )
+        retry = result.stats["retry_full_context"]
+        if "detail" in retry and not (args.stats or args.json):
+            print(f"Full-context retry {retry['fallback']} ({retry['detail']}). Returning the first answer.",
+                  file=sys.stderr)
+        return _write_generation(args, iter([result]))
 
     if args.device != "mlx":
         try:
@@ -338,7 +361,7 @@ def _cuda_session(args: argparse.Namespace):
         yield tokenizer, stream
 
 
-def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
+def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk | GenerationResult]) -> int:
     parts = []
     last = None
     for chunk in chunks:
@@ -360,6 +383,8 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
             "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
             **({"automaton": result.stats["automaton"]} if result.stats and "automaton" in result.stats else {}),
             **({"vision_stats": result.stats["vision_stats"]} if result.stats and "vision_stats" in result.stats else {}),
+            **({"retry_full_context": result.stats["retry_full_context"]}
+               if result.stats and "retry_full_context" in result.stats else {}),
         }, ensure_ascii=False))
     else:
         print(flush=True)
@@ -591,6 +616,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
+    p_gen.add_argument(
+        "--retry-full-context", action="store_true",
+        help=f"buffer {COMPACT_MODE} on Qwen3.5 or Gemma 4 and retry once with full attention "
+             "if generation reaches --max-tokens without a stop token",
+    )
     add_anchor_query_arg(p_gen)
     add_vision_args(p_gen)
     p_gen.add_argument("--image", action="append", metavar="SOURCE",
@@ -658,7 +688,27 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _validate_retry(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.global_kv is not None and getattr(parse_bounded_kv_config(args.global_kv), "mode", None) != COMPACT_MODE:
+        parser.error(f"--retry-full-context requires --global-kv {COMPACT_MODE} or no --global-kv")
+    if args.drafter not in (None, False, "none") or args.draft_block_size is not None:
+        parser.error("--retry-full-context is incompatible with --drafter, --mtp and --draft-steps")
+    if args.engine not in (None, "auto") or args.codec != "full":
+        parser.error("--retry-full-context requires --engine auto and --codec full")
+    if qwen4_load_kwargs(args) or stacked_load_kwargs(args):
+        parser.error("--retry-full-context is incompatible with Qwen4 and stacked Inkling options")
+    for name in ("mode", "block_size", "max_thinking_tokens"):
+        if getattr(args, name) is not None:
+            parser.error(f"--retry-full-context is incompatible with --{name.replace('_', '-')}")
+    for name in ("full_vocab", "dense_drafter", "no_adaptive", "image"):
+        if getattr(args, name):
+            parser.error(f"--retry-full-context is incompatible with --{name.replace('_', '-')}")
+    args.global_kv = COMPACT_MODE
+
+
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if getattr(args, "retry_full_context", False):
+        _validate_retry(args, parser)
     if getattr(args, "anchor_query_tokens", None) is not None:
         if args.anchor_query_tokens <= 0:
             parser.error("--anchor-query-tokens must be positive")
