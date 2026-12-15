@@ -23,8 +23,10 @@ from runtime_mlx._bounded_common import (
     ReverseAnchorIndex,
     bos_token,
     dimension_selector,
+    fork_native_layer,
     query_input,
     residual_layers,
+    robust_votes_np,
 )
 from runtime_mlx._bounded_common import (
     Projection as BaseProjection,
@@ -124,6 +126,15 @@ class _TorchOps:
     @staticmethod
     def _numpy(x):
         return x.detach().cpu().numpy()
+
+    def _robust_votes(self, maxima, active, *, soft=False):
+        if len(active) <= 1:
+            return np.zeros(len(active), np.float32)
+        # Excluded columns must not influence the background or the row weights.
+        x = maxima.index_select(1, torch.as_tensor(active, device=maxima.device)).float()
+        centered = x - x.median(dim=-1, keepdim=True).values
+        mad = centered.abs().median(dim=-1, keepdim=True).values
+        return robust_votes_np(self._numpy(centered), self._numpy(mad), soft=soft)
 
     @staticmethod
     def _pad(x, left, right, value):
@@ -496,13 +507,7 @@ class BoundedCacheTorch:
     def fork_for_readout(self, readout_window=4096):
         branch = copy.copy(self)
         branch.cache = copy.copy(self.cache)
-        branch.cache.layers = []
-        for layer in self.cache.layers:
-            clone = copy.copy(layer)
-            for key, value in vars(layer).items():
-                if torch.is_tensor(value):
-                    setattr(clone, key, value.clone())
-            branch.cache.layers.append(clone)
+        branch.cache.layers = [fork_native_layer(layer, torch.Tensor, torch.clone) for layer in self.cache.layers]
         branch.fields = {
             i: field._copy_into(_GlobalField(self.cfg, self.trained, field.rope), readout_window)
             for i, field in self.fields.items()
@@ -565,7 +570,7 @@ class BoundedCacheTorch:
             prev = min(self.position, window - 1)
             j = torch.arange(prev + t, device=ids.device)
             i = j[-t:, None]
-            masks["sliding_attention"] = ((j <= i) & (j > i - window)) if t > 1 else None
+            masks["sliding_attention"] = ((j <= i) & (j > i - window))[None, None] if t > 1 else None
         pos = torch.arange(self.position, self.position + t, device=self.device)[None]
         result = self.base(
             input_ids=ids, use_cache=True, position_ids=pos, attention_mask=masks, **{self.cache_arg: self.cache}
@@ -671,7 +676,7 @@ class BoundedRecallSessionTorch(RecallSession):
         return self._chunks(ids, size, self.cache.position)
 
     @torch.no_grad()
-    def _archive_step(self, part, observe):
+    def _capture_chunk(self, cache, part, observe):
         collected = {i: [] for i in self.taps}
 
         def tap(i, module, args, output):
@@ -680,11 +685,11 @@ class BoundedRecallSessionTorch(RecallSession):
 
         with ExitStack() as hooks:
             for i in collected:
-                hooks.enter_context(self.cache.base.layers[i].register_forward_hook(partial(tap, i)))
+                hooks.enter_context(cache.base.layers[i].register_forward_hook(partial(tap, i)))
             if observe is not None:
-                self.cache.observer = observe
-                hooks.callback(setattr, self.cache, "observer", None)
-            self.cache.step(part)
+                cache.observer = observe
+                hooks.callback(setattr, cache, "observer", None)
+            cache.step(part)
         return tuple(torch.cat(collected[i]) if len(collected[i]) > 1 else collected[i][0] for i in self.taps)
 
     def stream_answer(

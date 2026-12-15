@@ -50,6 +50,9 @@ class BoundedKVConfig:
     block_size: int = _DEFAULT_BLOCK_SIZE
     block_centroids: int = 8
     sink_skip: int = 4
+    adaptive_recall: bool = False
+    micro_span: int = 32
+    replay_budget: int = 3072
 
     def __post_init__(self):
         if self.base not in ("auto", "stream", "emeans"):
@@ -88,6 +91,27 @@ class BoundedKVConfig:
             raise ValueError("block_centroids must be a positive integer")
         if type(self.sink_skip) is not int or self.sink_skip < 0:
             raise ValueError("sink_skip must be a nonnegative integer")
+        if type(self.adaptive_recall) is not bool:
+            raise ValueError("adaptive_recall must be a boolean")
+        # Inactive defaults must not constrain legacy custom spans or readout windows.
+        if (
+            type(self.micro_span) is not int
+            or self.micro_span <= 0
+            or (
+                (self.adaptive_recall or self.micro_span != BoundedKVConfig.micro_span)
+                and self.span_size % self.micro_span
+            )
+        ):
+            raise ValueError("micro_span must be a positive integer dividing span_size")
+        if (
+            type(self.replay_budget) is not int
+            or self.replay_budget <= 0
+            or (
+                (self.adaptive_recall or self.replay_budget != BoundedKVConfig.replay_budget)
+                and self.replay_budget > self.readout_window
+            )
+        ):
+            raise ValueError("replay_budget must be a positive integer no larger than readout_window")
 
     @property
     def recent_window(self) -> int:
@@ -106,12 +130,15 @@ _MODES = {
         BoundedKVConfig("bounded_stream", "stream"),
         BoundedKVConfig("bounded_recall", enable_recall=True),
         BoundedKVConfig("bounded_recall_multihop", enable_recall=True, hops=(6, 2, 2)),
-        BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1, diverse_blocks=True),
-        BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2, diverse_blocks=True),
+        BoundedKVConfig("bounded_recall_qk", enable_recall=True, qk_bits=1, diverse_blocks=True, adaptive_recall=True),
+        BoundedKVConfig("bounded_recall_qk2", enable_recall=True, qk_bits=2, diverse_blocks=True, adaptive_recall=True),
         BoundedKVConfig("bounded_recall_diverse", enable_recall=True, diverse_blocks=True),
     )
 }
-BOUNDED_HELP = "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
+BOUNDED_HELP = (
+    "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
+    "bounded_recall_qk and bounded_recall_qk2 adapt the replay length to each match. "
+)
 
 
 def parse_bounded_kv_config(spec: str | None) -> BoundedKVConfig | None:
@@ -236,6 +263,113 @@ def split_prompt_for_recall(
                 cut = i
                 break
     return prompt_ids[:cut], prompt_ids[cut:end], prompt_ids[end:]
+
+
+def merge_intervals(intervals, gap=0):
+    merged = []
+    for lo, hi in sorted(intervals):
+        if lo >= hi:
+            continue
+        if merged and lo <= merged[-1][1] + gap:
+            start, end = merged[-1]
+            merged[-1] = start, max(end, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def control_ids(tokenizer):
+    """Include registered controls even when a wrapper omits them from all_special_ids."""
+    ids = set()
+    for tok in (tokenizer, getattr(tokenizer, "_tokenizer", None)):
+        ids.update(getattr(tok, "all_special_ids", ()) or ())
+        added = getattr(tok, "added_tokens_decoder", {}) or {}
+        ids.update(i for i, token in added.items() if getattr(token, "special", False))
+    return ids
+
+
+def derive_role_replacements(tokenizer):
+    """Probe a completed turn to distinguish shared delimiters from dedicated role IDs."""
+    try:
+        inner = getattr(tokenizer, "_tokenizer", None)
+        tok = inner if callable(getattr(inner, "apply_chat_template", None)) else tokenizer
+        if not callable(getattr(tok, "apply_chat_template", None)):
+            return {}
+        messages = [{"role": "user", "content": "A"}, {"role": "assistant", "content": "B"}]
+        out = tok.apply_chat_template(
+            messages, enable_thinking=True, add_generation_prompt=False, tokenize=True, return_dict=False
+        )
+        result = out["input_ids"] if isinstance(out, dict) else getattr(out, "input_ids", out)
+        ids = np.asarray(result).reshape(-1).tolist()
+
+        def encode(text):
+            return list(tok.encode(text, add_special_tokens=False))
+
+        def locate(probe, start):
+            if not probe:
+                raise ValueError("Empty role probe")
+            return next(i for i in range(start, len(ids)) if ids[i : i + len(probe)] == probe)
+
+        a, b = encode("A"), encode("B")
+        i = locate(a, 0)
+        j = locate(b, i + len(a))
+        first, middle, last = ids[:i], ids[i + len(a) : j], ids[j + len(b) :]
+        template = set(first + middle + last)
+        special = control_ids(tokenizer)
+        # Some templates include added tokens for an empty thinking channel.
+        special.update(template.intersection(getattr(tok, "added_tokens_decoder", {}) or {}))
+        newline = encode("\n")
+        replacements = {s: newline for s in template & special}
+        opening = [s for s in first if s in special and s != getattr(tok, "bos_token_id", None)]
+        reply = [s for s in middle if s in special and s not in last]
+        if opening and reply and opening[-1] not in middle:
+            for token, role in zip((opening[-1], reply[-1]), ("user", "assistant"), strict=True):
+                replacements[token] = encode(f"\n[{role}]\n")
+        if any(s in special for tokens in replacements.values() for s in tokens):
+            return {}
+        return replacements
+    except Exception:  # noqa: BLE001 - third-party templates can raise tokenizer-specific errors.
+        return {}
+
+
+def format_replay_intervals(cold_ids, intervals, separator_ids, *, special_ids=(), role_replacements=None) -> list[int]:
+    """Join chronological fragments, optionally spelling out the original speaker."""
+    sep = list(separator_ids)
+    special = set(special_ids)
+    replay = []
+    if role_replacements is not None:
+        special.update(role_replacements)
+        for lo, hi in merge_intervals(intervals):
+            if replay:
+                replay.extend(sep)
+            for token in map(int, cold_ids[lo:hi]):
+                if token in special:
+                    replay.extend(role_replacements.get(token, sep))
+                else:
+                    replay.append(token)
+        return replay
+
+    def append(piece):
+        if special and sep:
+            while piece[: len(sep)] == sep:
+                del piece[: len(sep)]
+            while piece[-len(sep) :] == sep:
+                del piece[-len(sep) :]
+        if piece:
+            if replay:
+                replay.extend(sep)
+            replay.extend(piece)
+
+    for lo, hi in merge_intervals(intervals):
+        piece = []
+        for token in map(int, cold_ids[lo:hi]):
+            if token in special:
+                append(piece)
+                piece = []
+            else:
+                piece.append(token)
+        append(piece)
+    return replay
 
 
 def format_replay_tokens(

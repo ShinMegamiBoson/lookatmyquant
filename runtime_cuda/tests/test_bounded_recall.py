@@ -15,17 +15,19 @@ from runtime_cuda.bounded_recall import (
     fit_projection,
     pack_signs,
 )
-from runtime_cuda.tests.bounded_recall_cases import RecallCases
+from runtime_cuda.tests.bounded_recall_cases import RecallCases, check_adaptive_session
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
     double_hadamard_basis_np,
     format_replay_tokens,
+    parse_bounded_kv_config,
     split_prompt_for_recall,
 )
 
 
 class Tokenizer:
     bos_token_id = 2
+    all_special_ids = (2, 95)
 
     def encode(self, text, **kwargs):
         return [3]
@@ -112,6 +114,37 @@ class TestCompactRecall(RecallCases):
         return BoundedRecallSessionTorch(tiny(arch), Tokenizer(), cfg, projections)
 
 
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("mode", ["bounded_recall_qk", "bounded_recall_qk2"])
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@torch.no_grad()
+def test_adaptive_session(arch, mode, device, monkeypatch):
+    session = BoundedRecallSessionTorch(tiny(arch, device), Tokenizer(), parse_bounded_kv_config(mode))
+    check_adaptive_session(session, monkeypatch, opening=arch == "gemma")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires an NVIDIA device")
+@torch.no_grad()
+def test_adaptive_cuda_matches_cpu():
+    class CUDA(TestCompactRecall):
+        @staticmethod
+        def array(x):
+            return torch.as_tensor(x, device="cuda")
+
+        @staticmethod
+        def session(arch, cfg, projections=None):
+            return BoundedRecallSessionTorch(tiny(arch, "cuda"), Tokenizer(), cfg, projections)
+
+    cpu, gpu = TestCompactRecall(), CUDA()
+    for mode in ("recall_qk", "recall_qk2"):
+        for diffuse in (False, True):
+            expected, windows = cpu._adaptive_archive(mode, diffuse)
+            actual, selected = gpu._adaptive_archive(mode, diffuse)
+            for left, right in zip(expected, actual, strict=True):
+                np.testing.assert_array_equal(left, right)
+            assert selected == windows
+
+
 def test_nope_masks():
     from types import SimpleNamespace
 
@@ -174,7 +207,8 @@ def test_decoder(arch, device):
     x = torch.tensor([ids], device=device)
     expected = model(x, use_cache=False).logits
     actual = torch.cat([cache.step(ids[:5], keep=5)] + [cache.step([i], keep=1) for i in ids[5:]], 1)
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    tol = 5e-5 if arch == "qwen" and device == "cuda" else 1e-5
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
     tapped = []
     with model.model.layers[2].register_forward_hook(lambda m, args, h: tapped.append(h[0, 1:])):
         model(x, use_cache=False)

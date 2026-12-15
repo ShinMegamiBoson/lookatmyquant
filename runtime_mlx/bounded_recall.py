@@ -20,8 +20,10 @@ from ._bounded_common import (
     ReverseAnchorIndex,
     bos_token,
     dimension_selector,
+    fork_native_layer,
     query_input,
     residual_layers,
+    robust_votes_np,
 )
 from ._bounded_common import (
     Projection as BaseProjection,
@@ -139,6 +141,17 @@ class _MLXOps:
     def _float(x):
         return x.astype(mx.float32)
 
+    def _robust_votes(self, maxima, active, *, soft=False):
+        if len(active) <= 1:
+            return np.zeros(len(active), np.float32)
+        x = mx.take(maxima, self._array(active, maxima), axis=1).astype(mx.float32)
+        # Choose the lower middle value for even populations on both backends.
+        mid = (len(active) - 1) // 2
+        centered = x - mx.sort(x, axis=-1)[:, mid : mid + 1]
+        mad = mx.sort(mx.abs(centered), axis=-1)[:, mid : mid + 1]
+        mx.eval(centered, mad)
+        return robust_votes_np(self._numpy(centered), self._numpy(mad), soft=soft)
+
     @staticmethod
     def _pad(x, left, right, value):
         return mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(left, right)], constant_values=value)
@@ -232,7 +245,7 @@ class ResidualBinaryIndexMLX(_MLXOps, BinaryIndex):
                 hi = q.astype(mx.bfloat16).astype(mx.float32)
                 sim = hi @ signs + (q - hi) @ signs
             maxima = self._pool(sim / divisor, self.span_size, skip=max(0, sink_skip - j * self.page_size))
-            mx.async_eval(maxima)
+            self._schedule(maxima)
             reduced.append(maxima)
         return mx.concatenate(reduced, -1)
 
@@ -643,13 +656,7 @@ def _fork_cache(cache, readout_window):
         if isinstance(layer, BoundedAttnCacheMLX):
             out.append(layer.fork(readout_window))
             continue
-        clone = copy.copy(layer)
-        for key, value in vars(layer).items():
-            if isinstance(value, mx.array):
-                setattr(clone, key, mx.array(value))
-            elif isinstance(value, list):
-                setattr(clone, key, [mx.array(x) if isinstance(x, mx.array) else x for x in value])
-        out.append(clone)
+        out.append(fork_native_layer(layer, mx.array, mx.array))
     return out
 
 
@@ -750,9 +757,9 @@ class BoundedRecallSessionMLX(RecallSession):
                 logits = mx.tanh(logits / cap) * cap
         return logits
 
-    def _archive_step(self, part, observe):
-        residuals = self._capture(part, self.cache, observe)
-        mx.eval(residuals, _states(self.cache))
+    def _capture_chunk(self, cache, part, observe):
+        residuals = self._capture(part, cache, observe)
+        mx.eval(residuals, _states(cache))
         return residuals
 
     def stream_answer(

@@ -6,10 +6,17 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from runtime_cuda.tests.bounded_recall_cases import RecallCases
+from runtime_cuda.tests.bounded_recall_cases import RecallCases, check_adaptive_session
+from runtime_mlx._bounded_common import (
+    allocate_windows,
+    collect_peaks,
+    first_seeds,
+    trimmed_z_np,
+)
 from runtime_mlx.bounded_kv_config import (
     BoundedKVConfig,
     double_hadamard_basis_np,
+    format_replay_intervals,
     format_replay_tokens,
     is_bounded_kv_mode,
     parse_bounded_kv_config,
@@ -119,6 +126,13 @@ class TestCompactRecall(RecallCases):
         return BoundedRecallSessionMLX(tiny(arch), Tokenizer(), cfg, projections)
 
 
+@pytest.mark.parametrize("mode", ["bounded_recall_qk", "bounded_recall_qk2"])
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+def test_adaptive_session(arch, mode, monkeypatch):
+    session = BoundedRecallSessionMLX(tiny(arch), Tokenizer(), parse_bounded_kv_config(mode))
+    check_adaptive_session(session, monkeypatch, opening=arch == "gemma")
+
+
 def test_nope_masks():
     from types import SimpleNamespace
 
@@ -132,11 +146,55 @@ def test_nope_masks():
     assert br.nope_mask_for_rope(rope, 512)[128:].all()
 
 
-@pytest.mark.parametrize("bits", [1, 2])
-def test_attention_index_cross_backend(bits):
+@pytest.fixture
+def index_backends():
     torch = pytest.importorskip("torch")
     from runtime_cuda.bounded_recall import NoPEKeyIndexTorch, ReverseAnchorIndexTorch
 
+    return (
+        (mx.array, br.NoPEKeyIndexMLX, br.ReverseAnchorIndexMLX),
+        (torch.tensor, NoPEKeyIndexTorch, ReverseAnchorIndexTorch),
+    )
+
+
+@pytest.mark.parametrize("n", [128, 129, 512, 513, 8192])
+@pytest.mark.parametrize("soft", [False, True])
+def test_adaptive_cross_backend(index_backends, n, soft):
+    x = np.random.default_rng(42).standard_normal((8, n + 4)).astype(np.float32)
+    x[0:2] = 0
+    x[1, 4 :: n // 20] = 8
+    x[2:, -1] = 9
+    x[:, :4] = 1e6
+    active = np.arange(4, n + 4)
+    eligible = np.ones(n, bool)
+    cold = np.arange(n * 32, dtype=np.int32)
+    votes, selections = [], []
+    for array, key_type, _ in index_backends:
+        index = key_type(parse_bounded_kv_config("recall_qk"))
+        votes.append(index._robust_votes(array(x), active, soft=soft))
+        scores = trimmed_z_np(votes[-1])
+        peaks = collect_peaks([(scores, eligible)], first_seeds(scores, eligible, 8))
+        intervals, count = allocate_windows(peaks, len(cold))
+        replay = format_replay_intervals(cold, intervals, [3], special_ids={2, 95})
+        selections.append((list(peaks), intervals, count, replay))
+    np.testing.assert_array_equal(votes[0], votes[1])
+    assert selections[0] == selections[1]
+
+
+@pytest.mark.parametrize("mode", ["recall_qk", "recall_qk2"])
+@pytest.mark.parametrize("diffuse", [False, True])
+def test_multiscale_replay_cross_backend(index_backends, mode, diffuse):
+    from runtime_cuda.tests.test_bounded_recall import TestCompactRecall as TorchRecall
+
+    mlx_votes, mlx_intervals = TestCompactRecall()._adaptive_archive(mode, diffuse)
+    torch_votes, torch_intervals = TorchRecall()._adaptive_archive(mode, diffuse)
+    for a, b in zip(mlx_votes, torch_votes, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert mlx_intervals == torch_intervals
+
+
+@pytest.mark.parametrize("bits", [1, 2])
+def test_attention_index_cross_backend(bits, index_backends):
     rng = np.random.default_rng(42)
     cfg = BoundedKVConfig(qk_bits=bits, span_size=32)
     keys = rng.standard_normal((1, 1103, 384)).astype(np.float16)
@@ -145,10 +203,7 @@ def test_attention_index_cross_backend(bits):
     eligible = np.ones(35, bool)
     eligible[1] = False
     results = []
-    for array, key_type, reverse_type in (
-        (mx.array, br.NoPEKeyIndexMLX, br.ReverseAnchorIndexMLX),
-        (torch.tensor, NoPEKeyIndexTorch, ReverseAnchorIndexTorch),
-    ):
+    for array, key_type, reverse_type in index_backends:
         index = key_type(cfg, [0, 0])
         reverse = reverse_type(cfg, [0, 0], scales=[0.125, 0.25])
         reverse.set_anchors(array(keys[:, :10]))
