@@ -9,9 +9,13 @@ import pytest
 from runtime_cuda.tests.bounded_recall_cases import (
     ADAPTIVE_MODES,
     PQ_MODES,
+    TINY_XL,
+    XL_MODE,
     ProductKeyCases,
     RecallCases,
     check_adaptive_session,
+    check_exact_turn,
+    check_overflow_turn,
     pq_recall_scores,
 )
 from runtime_mlx._bounded_common import (
@@ -119,6 +123,26 @@ def tiny(arch, *, trained=32, k_eq_v=True):
         )
     model.eval()
     return model
+
+
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+def test_xl_native_parity(arch):
+    stock, model = (tiny(arch, trained=48) for _ in range(2))
+    model.update(stock.parameters())
+    session = BoundedRecallSessionMLX(model, Tokenizer(), parse_bounded_kv_config("adaptive_bf16_16k"))
+    cache = stock.make_cache()
+
+    def step(ids):
+        return stock(mx.array([ids]), cache=cache)[0, -1]
+
+    check_exact_turn(session, step, lambda a, b: mx.array_equal(a, b).item())
+
+
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@pytest.mark.parametrize("trained", [48, 96, 192])
+def test_xl_overflow_and_reuse(arch, trained, monkeypatch):
+    session = BoundedRecallSessionMLX(tiny(arch, trained=trained), Tokenizer(), TINY_XL)
+    check_overflow_turn(session, lambda x: mx.isfinite(x).all().item(), monkeypatch)
 
 
 class TestProductKeys(ProductKeyCases):
@@ -241,7 +265,7 @@ def test_adaptive_cross_backend(index_backends, n, soft):
     assert selections[0] == selections[1]
 
 
-@pytest.mark.parametrize("mode", ADAPTIVE_MODES)
+@pytest.mark.parametrize("mode", ADAPTIVE_MODES + (XL_MODE,))
 @pytest.mark.parametrize("diffuse", [False, True])
 def test_multiscale_replay_cross_backend(index_backends, mode, diffuse):
     from runtime_cuda.tests.test_bounded_recall import TestCompactRecall as TorchRecall

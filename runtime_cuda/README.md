@@ -121,8 +121,10 @@ Both modes achieve **131×–185× compression** per token compared with a full 
 | Gemma 4 E4B | 125 | 16,384 |
 | Qwen 3.5 9B | 177 | 32,768 |
 
-All six attention recall modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+Use `--global-kv bounded_recall_pq_16k` (also `adaptive_bf16` or `adaptive_bf16_16k`) to keep the native key and value cache when the prompt and requested reply fit in 16,384 tokens. For longer turns, the model streams matches from a product-quantized archive in host memory into an unpruned 16,384-token window. Both paths respect the model's trained context length.
 
-When the question precedes the document, pass `--anchor-query-tokens N` to `lamq generate --device cuda` in any recall mode. Count N tokens from the start of the user message or raw prompt. The model stores the opening keys and two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the six key modes and 256 in other recall modes.
+The attention recall modes reuse scans across 16-, 32- and 128-token passages and favor evidence that becomes more relevant on a second search. They cache a graph of rare token sequences in host memory for follow-up questions. In a conversation, replay includes the speaker even when a passage starts midway through a turn.
+
+When the question precedes the document, pass `--anchor-query-tokens N` to `lamq generate --device cuda` in any recall mode. Count N tokens from the start of the user message or raw prompt. The model stores the opening keys and two bytes per retained question token, global query head and document span. Each span covers 32 tokens in the attention recall modes and 256 in other recall modes.
 
 `runtime_cuda/turbo4/` loads `weights.safetensors`, `embed_tokens.safetensors`, and the bundled 3-layer fused drafter (`mtp_eagle3_v5.safetensors`), verifying LFS SHA-256 hashes on download. On Hopper GPUs (H100/H200, SM 90), it runs CUDA-graphed Machete/Marlin 4-bit GEMMs with fused read-only GatedDeltaNet + Full Attention tree kernels, dynamic 32-node beam trees, and exact 4-gram suffix verification (100% bit-exact against dense 4-bit greedy decode); non-zero `--temp` falls back automatically to dense 4-bit decode.

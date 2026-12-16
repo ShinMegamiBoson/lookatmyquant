@@ -67,6 +67,9 @@ class BoundedKVConfig:
     qk_super_page_factor: int = 16
     qk_max_routed_pages: int = 512
     residual_storage_tier: str = "gpu"
+    exact_fit: bool = False
+    exact_readout: bool = False
+    structured_repair: bool = False
 
     def __post_init__(self):
         if self.base not in ("auto", "stream", "emeans"):
@@ -105,8 +108,9 @@ class BoundedKVConfig:
             raise ValueError("block_centroids must be a positive integer")
         if type(self.sink_skip) is not int or self.sink_skip < 0:
             raise ValueError("sink_skip must be a nonnegative integer")
-        if type(self.adaptive_recall) is not bool:
-            raise ValueError("adaptive_recall must be a boolean")
+        for name in ("adaptive_recall", "exact_fit", "exact_readout", "structured_repair"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
         # Inactive defaults must not constrain legacy custom spans or readout windows.
         if (
             type(self.micro_span) is not int
@@ -170,6 +174,8 @@ class BoundedKVConfig:
 
 LARGE_READOUT = 8192
 LARGE_REPLAY = 6144
+XL_READOUT = 16384
+XL_REPLAY = 12288
 
 
 _MODES = {
@@ -223,12 +229,30 @@ _MODES = {
             replay_budget=LARGE_REPLAY,
             query_novelty_tokens=96,
         ),
+        BoundedKVConfig(
+            "bounded_recall_pq_16k",
+            enable_recall=True,
+            qk_bits=2,
+            qk_pq=True,
+            residual_storage_tier="host",
+            diverse_blocks=True,
+            adaptive_recall=True,
+            readout_window=XL_READOUT,
+            replay_budget=XL_REPLAY,
+            query_novelty_tokens=96,
+            exact_fit=True,
+            exact_readout=True,
+            structured_repair=True,
+        ),
     )
 }
 BOUNDED_HELP = (
     "Qwen3.5 and Gemma 4 support " + ", ".join(_MODES) + ". "
     "The _pq and _pq_8k modes use a compact product-quantized archive. "
     "All _8k modes double the adaptive readout window to 8,192 tokens. "
+    "bounded_recall_pq_16k (adaptive_bf16 or adaptive_bf16_16k) uses the native cache when the prompt and "
+    "reply fit in 16,384 tokens. Longer turns stream matches from a product-quantized archive in host memory "
+    "into an unpruned 16,384-token key and value cache. "
 )
 
 
@@ -236,6 +260,8 @@ def parse_bounded_kv_config(spec: str | None) -> BoundedKVConfig | None:
     key = (spec or "").strip().lower().replace("-", "_")
     if key.startswith("recall"):
         key = "bounded_" + key
+    if key in ("adaptive_bf16", "adaptive_bf16_16k"):
+        key = "bounded_recall_pq_16k"
     return _MODES.get(key)
 
 

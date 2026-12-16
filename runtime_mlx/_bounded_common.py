@@ -17,6 +17,7 @@ import numpy as np
 from .bounded_kv_config import (
     LARGE_READOUT,
     LARGE_REPLAY,
+    XL_REPLAY,
     BoundedKVConfig,
     TurnHeaders,
     depth_layer_groups,
@@ -313,7 +314,7 @@ class TurnRoleIndex:
         return result if max_tokens is None else result[:max_tokens]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Replay:
     """Per-query inputs referencing the session's document indexes."""
 
@@ -321,6 +322,16 @@ class _Replay:
     query_ids: list[int]
     cfg: BoundedKVConfig
     ngrams: Callable[[], FastNgramIndex]
+    structure: Callable[[], StructureIndex] | None = None
+    suffix_length: int = 0
+    structure_ms: float = 0.0
+
+    @property
+    def scale(self):
+        window = self.cfg.readout_window
+        if not self.cfg.structured_repair or window == LARGE_READOUT:
+            return 1.0
+        return max(1.0, (window - len(self.query_ids) - max(32, self.suffix_length)) / 8000.0)
 
     def query_links(self, mask, initial):
         return self.ngrams().query_links(self.query_ids, mask, initial)
@@ -336,6 +347,7 @@ class _Replay:
             distributed=points is not None,
             points=points,
             readout_window=self.cfg.readout_window,
+            scale=self.scale if self.cfg.structured_repair else None,
         )
 
 
@@ -503,6 +515,265 @@ def _covered_bonus(links, covered):
     )
 
 
+def _fast_peaks(scores, eligible, limit, threshold=0, separation=3, *, avoid=(), distance=3):
+    """Frozen peak order, including ties. A sub-threshold neighbor cannot win."""
+    if limit <= 0:
+        return []
+    ids = np.flatnonzero(eligible & (scores >= threshold))
+    if not len(ids):
+        return []
+    values = scores[ids]
+    adjacent = np.diff(ids) == 1
+    local = np.ones(len(ids), dtype=bool)
+    local[1:] &= ~adjacent | (values[1:] >= values[:-1])
+    local[:-1] &= ~adjacent | (values[:-1] >= values[1:])
+    ids = ids[local]
+    out = []
+    for i in np.argsort(-scores[ids], kind="stable"):
+        c = int(ids[i])
+        if all(abs(c - p) >= separation for p in out) and all(abs(c - p) >= distance for p in avoid):
+            out.append(c)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _pairs(ids, shift=32):
+    pairs = np.left_shift(ids[:-1], shift, dtype=np.uint64)
+    pairs |= ids[1:]
+    return pairs
+
+
+def _groups(keys):
+    """Stable order keeps the positions of each key in document order."""
+    # Sorting contiguous integers avoids random key reads during argsort.
+    # Pack the position as the tie breaker only when this is lossless.
+    bits = max(0, len(keys) - 1).bit_length()
+    if int(keys.max(initial=0)).bit_length() + bits <= 64:
+        packed = np.left_shift(keys, bits, dtype=np.uint64)
+        packed |= np.arange(len(keys), dtype=np.uint32)
+        packed.sort()
+        order = (packed & ((1 << bits) - 1)).astype(np.int32)
+        packed >>= bits
+        ordered = packed.astype(keys.dtype, copy=False)
+    else:
+        order = keys.argsort(kind="stable").astype(np.int32)
+        ordered = keys[order]
+    starts = np.flatnonzero(ordered[1:] != ordered[:-1]).astype(np.int32) + 1
+    offsets = np.empty(len(starts) + 1 + bool(len(keys)), dtype=np.int32)
+    offsets[0] = 0
+    offsets[1:-1] = starts
+    offsets[-1] = len(keys)
+    return ordered[offsets[:-1]], offsets, order
+
+
+def _rare(groups, cap):
+    keys, offsets, pos = groups
+    counts = np.diff(offsets)
+    keep = counts <= cap
+    if keep.all():
+        return groups
+    rare = keys[keep]
+    indptr = np.empty(len(rare) + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(counts[keep], out=indptr[1:])
+    return rare, indptr, pos[np.repeat(keep, counts)]
+
+
+def _matches(keys, offsets, wanted):
+    """Return matching query indices, posting starts and frequencies, in query order."""
+    idx = keys.searchsorted(wanted)
+    valid = np.flatnonzero(idx < len(keys))
+    valid = valid[keys[idx[valid]] == wanted[valid]]
+    idx = idx[valid]
+    starts = offsets[idx]
+    return valid, starts, offsets[idx + 1] - starts
+
+
+class StructureIndex:
+    """Immutable document features and rare postings. The archive owns cold_ids."""
+
+    def __init__(self, cold_ids, micro_span=BoundedKVConfig.micro_span):
+        ids = np.asarray(cold_ids, dtype=np.int32)
+        # Keep no exported buffer on a growing archive, even if a caller retains this index.
+        self.cold_ids = cold_ids if isinstance(cold_ids, array) else ids
+        if ids.ndim != 1 or micro_span <= 0:
+            raise ValueError("Expected a token vector and a positive block size")
+        self.micro_span = micro_span
+        m = (len(ids) + micro_span - 1) // micro_span
+        tokens = ids.view(np.uint32)
+        self.uni_keys, self.uni_offsets, self.uni_pos = _rare(_groups(tokens), 48)
+        shift = max(1, int(tokens.max(initial=0)).bit_length())
+        pairs = _pairs(tokens, shift)
+        groups = _groups(pairs)
+        self.novelty, lags = self._repeats(pairs, groups, m)
+        self.bi_keys, self.bi_offsets, self.bi_pos = _rare(groups, 96)
+        del groups, pairs
+        # Export the canonical fixed-width pair keys for binary search.
+        if shift != 32:
+            high = self.bi_keys >> shift
+            self.bi_keys &= (1 << shift) - 1
+            high <<= 32
+            self.bi_keys |= high
+            del high
+        self.regular, self.period = self._periods(lags, m)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(
+            a.nbytes
+            for a in (
+                self.novelty,
+                self.regular,
+                self.period,
+                self.uni_keys,
+                self.uni_offsets,
+                self.uni_pos,
+                self.bi_keys,
+                self.bi_offsets,
+                self.bi_pos,
+            )
+        )
+
+    def _repeats(self, pairs, groups, m):
+        span = self.micro_span
+        repeat = np.zeros(m * span, dtype=np.float32)
+        lags = np.zeros(193, dtype=np.int64)
+        # A unique leading pair guarantees a unique four-gram. Refine only
+        # non-singleton groups, preserving occurrence order for equal suffixes.
+        _, offsets, order = groups
+        counts = np.diff(offsets)
+        keep = np.repeat(counts > 1, counts)
+        keep &= order < len(pairs) - 2
+        idx = order[keep]
+        if len(idx):
+            left, right = pairs[idx], pairs[idx + 2]
+            same = left[1:] == left[:-1]
+            if np.any(same & (right[1:] < right[:-1])):
+                perm = np.lexsort((right, left))
+                idx, left, right = idx[perm], left[perm], right[perm]
+                same = left[1:] == left[:-1]
+            same &= right[1:] == right[:-1]
+            lengths = np.diff(np.r_[0, np.flatnonzero(~same) + 1, len(idx)])
+            repeat[idx + 3] = np.repeat((1.0 - 1.0 / lengths).astype(np.float32), lengths)
+            dist = np.diff(idx)[same]
+            lags = np.bincount(dist[(dist >= 8) & (dist <= 192)], minlength=193)
+        return 1.0 - repeat.reshape(m, span).mean(1), lags
+
+    def _periods(self, lags, m):
+        ids, span = np.asarray(self.cold_ids), self.micro_span
+        n = len(ids)
+        regular = np.zeros(m, dtype=np.float32)
+        period = np.zeros(m, dtype=np.int32)
+        chunk = max(1, 262_144 // span) * span
+        for d in np.argsort(-lags, kind="stable")[:12]:
+            if lags[d] < 3:
+                break
+            # Use global offsets across chunk boundaries. Smooth only after
+            # reduction so the first/last block of each chunk has both neighbors.
+            p = np.zeros(m + 2, dtype=np.float32)
+            eq = np.empty(min(chunk, m * span), dtype=np.float32)
+            for start in range(0, n, chunk):
+                stop = min(n, start + chunk)
+                lo = max(start, d)
+                eq[: lo - start] = 0
+                eq[lo - start : stop - start] = ids[lo:stop] == ids[lo - d : stop - d]
+                blocks = (stop - start + span - 1) // span
+                eq[stop - start : blocks * span] = 0
+                first = 1 + start // span
+                p[first : first + blocks] = eq[: blocks * span].reshape(-1, span).mean(1)
+            smooth = (p[:-2] + 2 * p[1:-1] + p[2:]) * 0.25
+            period[smooth > regular] = d
+            np.maximum(regular, smooth, out=regular)
+        return regular, period
+
+    def query(self, query_ids, mask, strength, direct):
+        """Score only query postings, frontier neighborhoods and block arrays."""
+        span, m = self.micro_span, len(mask)
+        if m != len(self.novelty):
+            raise ValueError("Mask and document block counts disagree")
+        query = np.asarray(query_ids, dtype=np.int32).view(np.uint32)
+        qpair = np.unique(_pairs(query))
+        # Accumulate in double precision to avoid drift when many hits fall
+        # in one block. The frozen policy normalizes float32 block scores.
+        exact = np.zeros(m, dtype=np.float64)
+        for keys, offsets, pos, wanted, pair in (
+            (self.uni_keys, self.uni_offsets, self.uni_pos, np.unique(query), False),
+            (self.bi_keys, self.bi_offsets, self.bi_pos, qpair, True),
+        ):
+            _, starts, counts = _matches(keys, offsets, wanted)
+            if not len(starts):
+                continue
+            # Gather the disjoint posting slices in one pass. Each slice
+            # shifts by its original start minus its start in the packed list.
+            shift = starts + counts - np.cumsum(counts, dtype=np.int32)
+            offsets = np.repeat(shift, counts)
+            offsets += np.arange(len(offsets), dtype=np.int32)
+            hits = pos[offsets]
+            weights = np.repeat(1.0 / np.sqrt(counts), counts)
+            np.add.at(exact, hits // span, weights if pair else 0.55 * weights)
+            if pair:
+                np.add.at(exact, (hits + 1) // span, 0.55 * weights)
+        exact = _normalize_evidence(exact.astype(np.float32) * mask, mask)
+        roots = (
+            0.8 * np.minimum(exact, 2.5)
+            + 0.65 * np.minimum(_normalize_evidence(direct, mask), 2.5)
+            + 0.45 * np.minimum(strength, 2.5)
+        ) * mask
+        lexical = self._walk(roots, mask, strength, set(qpair))
+        return exact, lexical, self.novelty, self.regular, self.period
+
+    def _walk(self, roots, mask, strength, qpair):
+        span = self.micro_span
+        tokens = np.asarray(self.cold_ids).view(np.uint32)
+        lexical = np.zeros(len(mask))
+        if not len(roots) or not roots.any():
+            return lexical
+        frontier = _fast_peaks(roots, mask, 8, 0.25 * float(roots.max()), 4)
+        if not frontier:
+            return lexical
+        visited = set(frontier)
+        power = roots
+        for depth in range(3):
+            incoming = np.zeros_like(lexical)
+            peak = max(0.01, max(float(power[c]) for c in frontier))
+            for c in frontier:
+                a, b = max(0, span * c - 24), span * c + 2 * span
+                codes = _pairs(tokens[a : b + 1])
+                which, starts, counts = _matches(self.bi_keys, self.bi_offsets, codes)
+                weight = float(power[c]) / peak
+                local = {}
+                seen = set()
+                for i in np.flatnonzero((counts >= 2) & (counts <= 12)):
+                    key = codes[which[i]]
+                    if key in seen or key in qpair:
+                        continue
+                    seen.add(key)
+                    start, count = starts[i], counts[i]
+                    rarity = 1.0 / math.sqrt(count - 1)
+                    for j in self.bi_pos[start : start + count]:
+                        k = int(j) // span
+                        if mask[k] and abs(k - c) > 2:
+                            local[k] = local.get(k, 0) + rarity
+                for k, val in local.items():
+                    incoming[k] += weight * min(3.5, val)
+            if not incoming.any():
+                break
+            incoming *= 0.55 + 0.45 * np.minimum(1.5, strength)
+            incoming *= mask
+            scaled = _normalize_evidence(incoming, mask)
+            np.maximum(lexical, scaled * (0.78**depth), out=lexical)
+            active = mask.copy()
+            for c in visited:
+                active[max(0, c - 2) : c + 3] = False
+            frontier = _fast_peaks(incoming, active, 6, 0.28 * float(incoming.max()), 3)
+            if not frontier:
+                break
+            visited.update(frontier)
+            power = incoming
+        return lexical
+
+
 def _cost(windows, sep, measure):
     raw = _raw_cost(windows, sep)
     return raw if measure is None else max(raw, measure(windows))
@@ -519,10 +790,12 @@ def allocate_windows(
     distributed=False,
     points=None,
     readout_window=BoundedKVConfig.readout_window,
+    scale=None,
 ):
     """Place compact windows for diffuse matches or grow context around strong peaks."""
     sep, budget = separator_tokens, budget_tokens
-    extended = readout_window >= LARGE_READOUT
+    extended = scale is not None or readout_window >= LARGE_READOUT
+    scale = scale if scale is not None else 1.0
 
     def cost(windows):
         return _cost(windows, sep, measure)
@@ -537,9 +810,10 @@ def allocate_windows(
         return max(0, p - back), min(n, p + width - back)
 
     gap = 5 if distributed else 32
-    width = 128 if extended else 96
+    width = round(128 * scale) if extended else 96
+    cap = round(448 * scale)
     if distributed and extended:
-        width = max(64, min(128, (budget // max(len(centers), 1) - sep) // 4 * 4))
+        width = max(64, min(width, 256, (budget // max(len(centers), 1) - sep) // 4 * 4))
     elif distributed:
         count = min(len(centers), max(1, budget // (48 + sep)))
         width = max(40, min(88, (budget // max(1, count) - sep - 2) // 4 * 4))
@@ -575,7 +849,7 @@ def allocate_windows(
             if distributed:
                 w = widths[c]
                 if extended:
-                    inc = min(step, 448 - w)
+                    inc = min(step, cap - w)
                 elif w >= 256:
                     continue
                 if inc <= 0:
@@ -614,11 +888,11 @@ def allocate_windows(
     return windows, len(retained)
 
 
-def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_span, measure=None):
+def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_span, measure=None, scale=1.0):
     """Fit the core and satellites into the original budget, including speaker labels."""
-    cap = remaining = min(BoundedKVConfig.replay_budget, budget)
+    cap = remaining = min(round(BoundedKVConfig.replay_budget * scale), budget)
     while remaining > 0:
-        windows = _dominant_plan(hops, ranked, n, remaining, sep, micro_span)
+        windows = _dominant_plan(hops, ranked, n, remaining, sep, micro_span, scale)
         excess = _cost(windows, sep, measure) - cap
         if excess <= 0:
             return windows
@@ -626,12 +900,12 @@ def dominant(hops, ranked, n, budget, sep, *, micro_span=BoundedKVConfig.micro_s
     return []
 
 
-def _dominant_plan(hops, ranked, n, budget, sep, micro_span):
+def _dominant_plan(hops, ranked, n, budget, sep, micro_span, scale):
     """Optimize a tapered core and the marginal benefit of separate supporting windows."""
     if not ranked or not n or budget <= 0:
         return []
     center = ranked[0] * micro_span
-    width = min(budget, 2400, n)
+    width = min(budget, round(2400 * scale), n)
     prior = max(0, min(n - width, center - width // 3))
     if width < 256:
         return [(prior, prior + width)]
@@ -666,7 +940,7 @@ def _dominant_plan(hops, ranked, n, budget, sep, micro_span):
             power = evidence[c] + 0.5 * (padded[c] + padded[c + 2])
             satellites.append((c, a, b, power))
     original, best_gain = value(start, end), -np.inf
-    extra_max = min(spare, 768)
+    extra_max = min(spare, round(768 * scale))
     for extra in sorted(set(range(0, extra_max + 1, 96)) | {extra_max}):
         for back in sorted(set(range(0, extra + 1, 96)) | {extra}):
             lo, hi = start - back, end + extra - back
@@ -688,16 +962,60 @@ def _dominant_plan(hops, ranked, n, budget, sep, micro_span):
     return windows
 
 
+def _cover(windows, loc):
+    covered = np.zeros(len(loc), dtype=bool)
+    for a, b in windows:
+        covered |= (loc >= a) & (loc < b)
+    return covered
+
+
+def _compress(windows, regular, novelty, period, exact, strength, sep, micro=BoundedKVConfig.micro_span):
+    """Excise the middle of long periodic runs, protecting query and high-scoring spans."""
+    if not windows or len(regular) < 8:
+        return windows
+    dense = (regular >= 0.58) & (novelty < 0.72) & (period <= 48)
+    dense &= period > 0
+    if dense.sum() < 6:
+        return windows
+    protected = (exact > 0.35) | (strength > 1.5)
+    dense &= ~protected
+    boundaries = np.flatnonzero(np.diff(dense, prepend=False, append=False))
+    cuts = []
+    for start, end in boundaries.reshape(-1, 2).tolist():
+        if end - start >= 5:
+            a, b = micro * (start + 1), micro * (end - 1)
+            if b - a > sep + 48:
+                cuts.append((a, b))
+    if not cuts:
+        return windows
+    out = []
+    for a, b in windows:
+        cursor = a
+        for x, y in cuts:
+            if y <= cursor or x >= b:
+                continue
+            lo, hi = max(cursor, x), min(b, y)
+            if hi - lo <= sep + 32:
+                continue
+            if lo - cursor >= 32:
+                out.append((cursor, lo))
+            cursor = hi
+        if b - cursor >= 24:
+            out.append((cursor, b))
+    if out and _raw_cost(out, sep) < _raw_cost(windows, sep):
+        return out
+    return windows
+
+
 def repair(ctx, windows, hops, budget, graph=None, *, concentrated=False):
     """Recover compact linked evidence, including separators and labels in the cap."""
     n, sep = ctx.turns.length, len(ctx.turns.headers.separator)
     micro = ctx.cfg.micro_span
     measure = ctx.turns.rendered_length
     used = _cost(windows, sep, measure)
-    forward = 64
-    if ctx.cfg.readout_window >= LARGE_READOUT:
+    structured = ctx.cfg.structured_repair
+    if not structured and ctx.cfg.readout_window >= LARGE_READOUT:
         budget = min(budget, used + 1536)
-        forward = 72 if concentrated else 88
     if not windows or budget - used < 40 or n < 256:
         return windows
     scores, mask = hops[0]
@@ -705,24 +1023,99 @@ def repair(ctx, windows, hops, budget, graph=None, *, concentrated=False):
     for curve, valid in hops[1:]:
         strength = np.maximum(strength, 0.72 * np.minimum(_normalize_evidence(curve, valid), 2.5))
     loc = np.arange(len(mask)) * micro + micro // 2
-    covered = np.zeros(len(mask), dtype=bool)
-    for a, b in windows:
-        covered |= (loc >= a) & (loc < b)
+    covered = _cover(windows, loc)
     direct, links = graph if graph is not None else ctx.query_links(mask, strength)
     source = _spread(strength) * (0.2 + 0.8 * covered) + 0.9 * direct
     linked = propagate(source, links, mask)
     evidence = 1.8 * direct + 0.24 * strength + linked
     evidence += 0.31 * propagate(np.minimum(linked, 2.5), links, mask)
-    candidates = _peaks(evidence, mask & ~covered, 112, 0.35, 2)
-    plan = windows
-    for _ in range(32):
+    forward = 72 if concentrated else 88
+    if not structured:
+        if ctx.cfg.readout_window < LARGE_READOUT:
+            forward = 64
+        plan, steps, blocked = windows, 32, covered
+        saved = 0
+        candidates = _peaks(evidence, mask & ~covered, 112, 0.35, 2)
+        bounds = {c: (max(0, micro * c - 24), min(n, micro * c + forward)) for c in candidates}
+    else:
+        index = ctx.structure()
+        start = time.perf_counter()
+        exact, lexical, novelty, regular, period = index.query(ctx.query_ids, mask, strength, direct)
+        ctx.structure_ms = 1000 * (time.perf_counter() - start)
+        structural = 0.85 * np.minimum(exact, 2.5) + 0.68 * np.minimum(lexical, 2.5)
+        structural *= mask
+        uncovered = mask & ~covered
+        outside = _fast_peaks(structural, uncovered, 10, 0.15, 3)
+        inside = _fast_peaks(structural, mask & covered, 10, 0.15, 3)
+        missing = sum(float(structural[c]) for c in outside)
+        retained = sum(float(structural[c]) for c in inside)
+        uncertainty = missing / max(0.01, missing + retained)
+        plan = _compress(windows, regular, novelty, period, exact, strength, sep, micro)
+        if plan != windows:
+            measured = _cost(plan, sep, measure)
+            if measured <= used:
+                used = measured
+                covered = _cover(plan, loc)
+            else:
+                plan = windows
+        saved = max(0, _raw_cost(windows, sep) - _raw_cost(plan, sep))
+        structural_mode = missing > 0 and missing >= 0.5 * retained
+        aggressive = structural_mode or saved > 0
+        multiplier = ctx.scale
+        extra = round(1536 * multiplier)
+        if not aggressive:
+            budget = min(budget, used + extra)
+        elif concentrated and not saved:
+            budget = min(
+                budget,
+                used
+                + extra
+                + (
+                    int(2048 * uncertainty)
+                    if ctx.cfg.readout_window == LARGE_READOUT
+                    else round(2048 * multiplier * uncertainty)
+                ),
+            )
+        scale = max(0.1, float(np.quantile(evidence[mask], 0.99)), 0.25 * float(evidence.max()))
+        mix = 0.18 + 0.52 * uncertainty
+        evidence = evidence + scale * mix * structural
+        if saved:
+            p = np.pad(regular, 2)
+            edges = np.maximum(p[:-4], p[4:]) - regular
+            edges = np.maximum(edges, 0) * novelty
+            proximity = _spread(strength, (0.4, 0.65, 1, 0.65, 0.4))
+            evidence += scale * edges * (0.6 + proximity)
+            evidence *= 1 - 0.48 * regular * (exact < 0.1)
+        candidates = _fast_peaks(evidence, mask & ~covered, 112, 0.35, 2)
+        for c in outside:
+            if c not in candidates:
+                candidates.append(c)
+        blocked = np.zeros(len(mask), dtype=bool)
+        steps = min(64, round(48 * multiplier))
+        if ctx.cfg.readout_window == LARGE_READOUT and not aggressive:
+            steps = 32
+        bounds = {}
+        for c in candidates:
+            back, ahead = 24, forward
+            if structural_mode and structural[c] > 0.35:
+                d = int(period[c])
+                if regular[c] >= 0.32 and d >= 48:
+                    back = min(64, max(32, d // 3))
+                    ahead = min(208, max(forward, d + 24))
+                elif lexical[c] > exact[c]:
+                    back, ahead = 36, max(ahead, 104)
+            if saved and novelty[c] > 0.68:
+                back, ahead = max(back, 48), max(ahead, 128)
+            bounds[c] = max(0, micro * c - back), min(n, micro * c + ahead)
+    for _ in range(steps):
+        if structured and budget - used < 24:
+            break
         current = _raw_cost(plan, sep)
         bonus = _covered_bonus(links, covered)
         best = None
-        for c in candidates:
-            if covered[c]:
+        for c, (a, b) in bounds.items():
+            if covered[c] or blocked[c]:
                 continue
-            a, b = max(0, micro * c - 24), min(n, micro * c + forward)
             trial = merge_intervals(plan + [(a, b)], 6)
             delta = _raw_cost(trial, sep) - current
             if delta <= 0 or used + delta > budget:
@@ -735,16 +1128,21 @@ def repair(ctx, windows, hops, budget, graph=None, *, concentrated=False):
             break
         _, c, trial, a, b = best
         length = _cost(trial, sep, measure)
-        covered[c] = True
+        blocked[c] = True
         if length <= budget:
             plan, used = trial, length
             covered |= (loc >= a) & (loc < b)
+    if structured and saved and np.any(mask & (regular >= 0.48)):
+        trial = _compress(plan, regular, novelty, period, exact, strength, sep, micro)
+        if trial and _cost(trial, sep, measure) <= used:
+            plan = trial
     return plan
 
 
 def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, cached):
     """Localize diffuse or crowded evidence with softer votes and independent follow-ups."""
     n, micro = ctx.turns.length, ctx.cfg.micro_span
+    peaks = _fast_peaks if ctx.cfg.structured_repair else _peaks
     parts = 2 if micro % 2 == 0 else 1
     fine_width = micro // parts
 
@@ -758,7 +1156,7 @@ def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, c
     graph = ctx.query_links(mask, score)
     direct, links = graph
     score += 0.52 * np.minimum(direct, 2.5)
-    anchors = _peaks(score, mask, 6, separation=5)
+    anchors = peaks(score, mask, 6, separation=5)
     bridge, support = np.zeros_like(score), np.zeros_like(score)
     fine_bridge, linked = np.zeros_like(fine), []
     for i, c in enumerate(anchors[:5]):
@@ -782,7 +1180,7 @@ def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, c
         weight = 1.0 if i < 2 else 0.75
         bridge = np.maximum(bridge, weight * contrast)
         support += np.minimum(contrast, 2) * weight
-        linked.extend(_peaks(gain, valid, 6, separation=2, avoid=linked, distance=2))
+        linked.extend(peaks(gain, valid, 6, separation=2, avoid=linked, distance=2))
     detail = _normalize_evidence(fine, fine_mask) + 0.65 * fine_bridge
     score += 0.78 * bridge + 0.14 * support + 0.20 * paired(detail)
     source = _spread(_normalize_evidence(score, mask)) + direct
@@ -791,11 +1189,11 @@ def diversified(session, ctx, raw, mixed, mask, budget, fine_mask, fine, soft, c
     source += 1.3 * _spread(anchor_mass, (0.55, 0.9, 1, 0.9, 0.55))
     relational = propagate(source, links, mask)
     score += 0.82 * _normalize_evidence(relational, mask)
-    chosen = _peaks(score, mask, 48, separation=2)
+    chosen = peaks(score, mask, 48, separation=2)
     for curve in curves + [relational, direct]:
-        chosen.extend(_peaks(curve, mask, 5, separation=2, avoid=chosen, distance=2))
+        chosen.extend(peaks(curve, mask, 5, separation=2, avoid=chosen, distance=2))
     chosen = list(dict.fromkeys(chosen + anchors[:5] + linked))
-    chosen.extend(_peaks(score, mask, 24, separation=1, avoid=chosen, distance=1))
+    chosen.extend(peaks(score, mask, 24, separation=1, avoid=chosen, distance=1))
     points, values = {}, {}
     for c in chosen[:96]:
         pair = detail[parts * c : parts * (c + 1)]
@@ -1954,7 +2352,7 @@ class RecallSession:
     """Archive only the reusable body. Replay and generation belong to a private branch."""
 
     def reset(self, *, opening=(), query_prefix_skip=0):
-        self._ngram_index = self._turn_index = None
+        self._ngram_index = self._turn_index = self._structure_index = None
         self.cache = self._fresh_cache()
         self.archived_ids = []
         self.opening = list(opening)
@@ -2017,7 +2415,11 @@ class RecallSession:
     def _archive_step(self, part, observe):
         return self._capture_chunk(self.cache, part, observe)
 
-    def _readout_branch(self, prompt_length):
+    def _readout_branch(self, prompt_length, *, exact=False, max_tokens=0):
+        if exact:
+            # Allocate the final layout once. A cached search still forks the
+            # original summaries and uses the original attention policy.
+            return self._fork(exact=True, prompt_length=prompt_length, max_tokens=max_tokens)
         branch = self._fork()
         room = max(0, self.cfg.readout_window - prompt_length)
         for field in self._fields(branch):
@@ -2034,7 +2436,7 @@ class RecallSession:
         """Capture a continuation on a private branch, without inserting a second BOS."""
         if not len(ids):
             raise ValueError("A cache-conditioned query cannot be empty")
-        branch = self._readout_branch(len(ids))
+        branch = self._readout_branch(len(ids), exact=False)
         position = len(self.archived_ids)
         for field in self._fields(branch):
             field.decode_limit = position + len(ids)
@@ -2071,7 +2473,7 @@ class RecallSession:
     def archive(self, token_ids, chunk_size=512):
         compact = self.cfg.qk_pq and self.qk_index is not None
         if len(token_ids):
-            self._ngram_index = self._turn_index = None
+            self._ngram_index = self._turn_index = self._structure_index = None
             if compact:
                 self.qk_index.reserve(len(self.archived_ids) - len(self.opening) + len(token_ids))
         for part in self._archive_chunks(token_ids, chunk_size):
@@ -2092,18 +2494,29 @@ class RecallSession:
         self.index.finalize_calibration()
         if self.qk_index is not None:
             self.qk_index.finalize_calibration()
+        if self.cfg.structured_repair:
+            # Build once at the end of prefill, before timing any query.
+            headers = self._turn_headers()
+            self._turns(headers.separator, headers.controls)
+            self._ngrams()
+            self._structure()
 
     def memory_breakdown(self):
         """Separate growing archive storage from fixed calibration and workspace bytes."""
         residual = self.index.memory_breakdown()
         keys = self.qk_index.memory_bytes() if self.qk_index is not None else {"qk_index_bytes": 0}
         reverse = self.reverse_index.memory_bytes()["reverse_anchor_bytes"] if self.reverse_index is not None else 0
+        structure = self._structure_index.nbytes if self._structure_index is not None else 0
+        ngrams = self._ngram_index.nbytes if self.cfg.structured_repair and self._ngram_index is not None else 0
+        turns = self._turn_index.nbytes if self.cfg.structured_repair and self._turn_index is not None else 0
+        auxiliary = structure + ngrams + turns
         hbm = residual["hbm_binary_bytes"] + keys.get("qk_hbm_bytes", keys["qk_index_bytes"]) + reverse
         host = (
             residual["host_binary_bytes"]
             + residual["cold_token_bytes"]
             + residual["diverse_centroid_bytes"]
             + keys.get("qk_host_bytes", 0)
+            + auxiliary
         )
         fixed = residual["fixed_bytes"] + keys.get("qk_fixed_bytes", 0)
         n = max(1, residual["n_tokens"])
@@ -2112,11 +2525,15 @@ class RecallSession:
             "hbm_binary_bytes": residual["hbm_binary_bytes"],
             "host_binary_bytes": residual["host_binary_bytes"],
             "reverse_anchor_bytes": reverse,
+            "structure_index_bytes": structure,
+            "ngram_index_bytes": ngrams,
+            "turn_index_bytes": turns,
             "cold_token_bytes": residual["cold_token_bytes"],
             "diverse_centroid_bytes": residual["diverse_centroid_bytes"],
             "index_bytes": residual["binary_index_bytes"]
             + keys["qk_index_bytes"]
             + reverse
+            + auxiliary
             + residual["diverse_centroid_bytes"],
             "hbm_bytes_per_tok": hbm / n,
             "host_bytes_per_tok": host / n,
@@ -2190,6 +2607,11 @@ class RecallSession:
             self._ngram_index = FastNgramIndex(self.index.cold_ids, self.cfg.micro_span)
         return self._ngram_index
 
+    def _structure(self):
+        if self._structure_index is None:
+            self._structure_index = StructureIndex(self.index._ids, self.cfg.micro_span)
+        return self._structure_index
+
     def _turns(self, newline, special_ids):
         headers = self._turn_headers()
         if tuple(newline) != headers.separator or not headers.controls.issuperset(special_ids):
@@ -2257,9 +2679,18 @@ class RecallSession:
             outputs.append(scores)
         return tuple(outputs)
 
-    def _retrieve_adaptive(self, dense, heads, query, newline, special_ids, budget_tokens, *, repair_limit=None):
+    def _retrieve_adaptive(
+        self, dense, heads, query, newline, special_ids, budget_tokens, *, repair_limit=None, suffix_length=0
+    ):
         micro = self.cfg.micro_span
-        ctx = _Replay(self._turns(newline, special_ids), query, self.cfg, self._ngrams)
+        ctx = _Replay(
+            self._turns(newline, special_ids),
+            query,
+            self.cfg,
+            self._ngrams,
+            self._structure if self.cfg.structured_repair else None,
+            suffix_length,
+        )
         n = ctx.turns.length
         if repair_limit is None:
             repair_limit = budget_tokens
@@ -2268,6 +2699,8 @@ class RecallSession:
             width = self.cfg.span_size
             spans = sorted({s for lo, hi in intervals for s in range(lo // width, (hi - 1) // width + 1)})
             meta = {"recall_intervals": intervals, "recall_peaks": count, "recall_hops": hops}
+            if self.cfg.structured_repair:
+                meta["structure_ms"] = ctx.structure_ms
             return intervals, spans, meta
 
         starts = np.arange(0, n, micro)
@@ -2277,10 +2710,14 @@ class RecallSession:
         eligible &= np.minimum(starts + micro, n) > self.index.sink_skip
         if not eligible.any() or budget_tokens <= 0:
             return finish([], 0, 0)
-        if n <= repair_limit or n < 16:
+        if n < 16 or (
+            n <= repair_limit
+            and (not self.cfg.structured_repair or ctx.turns.rendered_length([(0, n)]) <= repair_limit)
+        ):
             return finish([(0, min(n, repair_limit))], 0, 0)
 
         # Pooled spans must not cross a stored page boundary, even with custom page sizes.
+        peaks = _fast_peaks if self.cfg.structured_repair else _peaks
         group = math.gcd(4, *(getattr(i, "page_size", 4 * micro) // micro for i in (self.index, self.qk_index)))
         hops, snippets = [], []
         for hop in range(3):
@@ -2313,7 +2750,7 @@ class RecallSession:
                 raw, wide = self._score_adaptive_hop(*state, micro, narrow_spec, wide_spec)
             scores = np.where(eligible, 0.75 * raw + 0.25 * np.repeat(wide, group)[: len(raw)], 0)
             if hop == 0:
-                high = _peaks(scores, eligible, 80, max(4.5, 0.25 * scores.max()))
+                high = peaks(scores, eligible, 80, max(4.5, 0.25 * scores.max()))
                 if max(scores.max(), raw.max()) < 5 or len(high) > 28:
                     windows, count, evidence, graph = diversified(
                         self, ctx, raw, scores, eligible, budget_tokens, fine_mask, fine, soft, cached
@@ -2328,7 +2765,7 @@ class RecallSession:
                 seeds = first_seeds(scores, eligible, 8)
                 fresh = centers = seeds
             elif hop == 1:
-                fresh = _peaks(scores, eligible, 3, 4.5, separation=6)
+                fresh = peaks(scores, eligible, 3, 4.5, separation=6)
                 centers = seeds + fresh
             else:
                 break
@@ -2349,7 +2786,14 @@ class RecallSession:
         )
         if concentrated:
             windows = dominant(
-                hops, ranked, n, budget_tokens, len(newline), micro_span=micro, measure=ctx.turns.rendered_length
+                hops,
+                ranked,
+                n,
+                budget_tokens,
+                len(newline),
+                micro_span=micro,
+                measure=ctx.turns.rendered_length,
+                scale=ctx.scale,
             )
             count = sum(any(lo <= c * micro < hi for lo, hi in windows) for c in ranked)
         else:
@@ -2411,6 +2855,9 @@ class RecallSession:
                 summary.extend(self.index.cold_ids[best * span : (best + 1) * span].tolist())
         return [(b * size, min(n, (b + 1) * size)) for b in chosen]
 
+    def _memory_exact(self, branch):
+        return self._memory(branch)
+
     def _prepare(
         self,
         ids,
@@ -2428,6 +2875,7 @@ class RecallSession:
         stats.update(
             global_kv_mode=cfg.mode,
             bounded_base=cfg.base,
+            exact_fit=False,
             recall_triggered=False,
             recall_spans=[],
             recall_tokens=0,
@@ -2436,6 +2884,9 @@ class RecallSession:
             zca_fit_ms=0.0,
             replay_ms=0.0,
             index_bytes=0,
+            structure_index_bytes=0,
+            ngram_index_bytes=0,
+            turn_index_bytes=0,
             qk_index_bytes=0,
             reverse_anchor_bytes=0,
             diverse_centroid_bytes=0,
@@ -2453,6 +2904,17 @@ class RecallSession:
             stats.update(qk_hbm_bytes=0, qk_host_bytes=0, qk_fixed_bytes=0)
         if cfg.adaptive_recall:
             stats.update(recall_intervals=[], recall_peaks=0, recall_hops=0)
+        if cfg.structured_repair:
+            stats["structure_ms"] = 0.0
+        context = min(cfg.readout_window, self.trained)
+        if cfg.exact_fit and len(ids) + max_tokens <= context:
+            branch = self._fresh_exact_cache()
+            # Even changing prefill chunk boundaries can change recurrent reductions.
+            logits = self._step_exact(branch, ids, last=True)
+            self._sync(logits)
+            stats.update(exact_fit=True, prompt_s=time.perf_counter() - start, kv_bytes=self._memory_exact(branch))
+            return branch, logits
+
         opening = []
         if explicit_query_end is not None:
             if not cfg.enable_recall:
@@ -2464,12 +2926,30 @@ class RecallSession:
             body, query, suffix = split_prompt_for_recall(
                 ids, self.tokenizer, explicit_query_start=explicit_query_start, tail_tokens=cfg.query_tail_tokens
             )
-        if not cfg.enable_recall or len(body) <= cfg.exact_recall_threshold or not query or query == [self._bos]:
+            if cfg.exact_readout and explicit_query_start is None:
+                # On short-context models even the default query tail may not fit.
+                room = max(1, context - max(1, max_tokens) - len(suffix))
+                if len(query) > room:
+                    body.extend(query[:-room])
+                    query = query[-room:]
+        if (
+            not cfg.enable_recall
+            or (not cfg.exact_readout and len(body) <= cfg.exact_recall_threshold)
+            or not query
+            or query == [self._bos]
+        ):
             branch = self._fresh_cache()
             prompt = ids
             position = 0
         else:
             prefix = opening + body if opening else body
+            if cfg.exact_readout:
+                available = context - max(1, max_tokens) - len(query) - len(suffix)
+                if opening:
+                    available -= len(self._turn_headers().separator)
+                if available < 0:
+                    raise ValueError("The question and requested reply exceed the exact readout window")
+                replay_room = max(0, available - min(cfg.anchor, len(prefix)))
             if (
                 opening != self.opening
                 or query_prefix_skip != self.query_prefix_skip
@@ -2491,11 +2971,19 @@ class RecallSession:
             search = time.perf_counter()
             if cfg.adaptive_recall:
                 limit = max(0, cfg.readout_window - len(query) - max(32, len(suffix)))
-                budget = min(cfg.replay_budget, limit)
-                normal = LARGE_REPLAY if cfg.readout_window >= LARGE_READOUT else BoundedKVConfig.replay_budget
-                repair_limit = limit if cfg.replay_budget == normal else budget
+                if cfg.exact_readout:
+                    limit = min(limit, replay_room)
+                if cfg.structured_repair:
+                    repair_limit = limit if cfg.replay_budget == XL_REPLAY else min(limit, cfg.replay_budget)
+                    budget = min(cfg.replay_budget, round(0.76 * repair_limit), repair_limit)
+                else:
+                    budget = min(cfg.replay_budget, limit)
+                    normal = LARGE_REPLAY if cfg.readout_window >= LARGE_READOUT else BoundedKVConfig.replay_budget
+                    repair_limit = limit if cfg.replay_budget == normal else budget
             dense = heads = None
-            if not cfg.adaptive_recall or (budget and len(body) > repair_limit and len(body) >= 16):
+            if not cfg.adaptive_recall or (
+                budget and len(body) >= 16 and (len(body) > repair_limit or cfg.structured_repair)
+            ):
                 hidden, heads = self._opening_query if opening else self._query(query)
                 dense = self.index.project(hidden)
                 self._sync(*dense)
@@ -2504,20 +2992,29 @@ class RecallSession:
                 headers = self._turn_headers()
                 newline, special_ids = headers.separator, headers.controls
                 intervals, spans, meta = self._retrieve_adaptive(
-                    dense, heads, query, newline, special_ids, budget, repair_limit=repair_limit
+                    dense,
+                    heads,
+                    query,
+                    newline,
+                    special_ids,
+                    budget,
+                    repair_limit=repair_limit,
+                    suffix_length=len(suffix),
                 )
                 end = time.perf_counter()
                 stats.update(meta)
                 replay = self._turn_index.format_intervals(intervals, max_tokens=repair_limit)
                 # Exceptionally dense turn histories use query-local workspace.
                 # Keep less than one KiB of boundary data between requests.
-                if self._turn_index.nbytes >= 1024:
+                if not cfg.structured_repair and self._turn_index.nbytes >= 1024:
                     self._turn_index = None
             else:
                 spans = self._retrieve(dense, heads)
                 end = time.perf_counter()
                 newline = self.tokenizer.encode("\n", add_special_tokens=False)
                 replay = format_replay_tokens(self.index.cold_ids, cfg.span_size, spans, newline)
+                if cfg.exact_readout:
+                    replay = replay[:replay_room]
             prompt = (list(newline) if opening else []) + replay + query + suffix
             stats.update(self.memory_breakdown())
             stats.update(
@@ -2529,10 +3026,16 @@ class RecallSession:
                 zca_fit_ms=self.index.zca_fit_ms - fitted,
                 prompt_cached_tokens=reused,
             )
-            branch = self._readout_branch(len(prompt)) if cfg.adaptive_recall else self._fork()
+            if cfg.adaptive_recall or cfg.exact_readout:
+                branch = self._readout_branch(len(prompt), exact=cfg.exact_readout, max_tokens=max_tokens)
+            else:
+                branch = self._fork()
             position = len(prefix)
-            for field in self._fields(branch):
-                field.decode_limit = position + len(prompt) + max(64, max_tokens)
+            if cfg.exact_readout:
+                position = self._field(branch).offset
+            else:
+                for field in self._fields(branch):
+                    field.decode_limit = position + len(prompt) + max(64, max_tokens)
         before = time.perf_counter()
         remaining = len(prompt)
         for part in self._chunks(prompt, prefill_chunk, position, self._field(branch)):
@@ -2576,6 +3079,7 @@ class BoundedField:
         self.trained = trained
         self.rope = rope
         self.merge = cfg.base == "emeans"
+        self.local_readout = False
         self.window = cfg.recent_window
         self.decode_limit = None
         self.length = self.n = self.first = 0
@@ -2587,6 +3091,10 @@ class BoundedField:
 
     @property
     def offset(self):
+        if self.local_readout:
+            if self.tape is not None:
+                return self.tape.cursor
+            return min(self.length, self.cfg.anchor) + self.n
         if self.length < self.trained or self.length < self.cfg.anchor:
             return self.length
         if self.merge:
@@ -2610,15 +3118,32 @@ class BoundedField:
             return x[..., : self.n, :]
         return self._join([x[..., self.first :, :], x[..., : self.first, :]])
 
-    def _copy_into(self, branch, window):
-        branch.window = max(window, self.n)
+    def _copy_into(self, branch, window, *, exact=False, prompt_length=0, max_tokens=0):
         branch.length, branch.n = self.length, self.n
+        branch.local_readout = self.local_readout
+        if self.local_readout:
+            branch.decode_limit = self.decode_limit
+        branch.merge = self.merge and not exact
+        if exact:
+            branch.window = min(window, max(1, self.trained - max(0, max_tokens)))
+            # Preserve absolute positions whenever the entire answer fits there.
+            # Otherwise pack the raw anchor and newest tail before the replay.
+            reserve = max(1, max_tokens)
+            branch.local_readout |= self.length + prompt_length + reserve > self.trained
+            room = max(0, min(window, self.trained) - reserve - prompt_length)
+            anchor = min(self.length, self.cfg.anchor)
+            if room < anchor:
+                branch.cfg = replace(self.cfg, anchor=room)
+            branch.n = min(self.n, max(0, room - anchor))
+            branch.decode_limit = min(self.trained - 1, branch.offset + prompt_length + reserve)
+        else:
+            branch.window = max(window, self.n)
         if self.anchor is not None:
-            branch.anchor = tuple(self._clone(x) for x in self.anchor)
+            branch.anchor = tuple(self._clone(x[..., : branch.cfg.anchor, :]) for x in self.anchor)
             branch.tail = tuple(self._alloc(x, branch.capacity) for x in self.tail)
             for x, out in zip(self.tail, branch.tail, strict=True):
-                out[..., : self.n, :] = self._ordered(x)
-            if self.gist is not None:
+                out[..., : branch.n, :] = self._ordered(x)[..., self.n - branch.n :, :]
+            if self.gist is not None and not exact:
                 branch.gist = Centroids(*(self._clone(x) if x is not None else None for x in vars(self.gist).values()))
         return branch
 
@@ -2633,12 +3158,21 @@ class BoundedField:
             keys.append(self._rotate(self.gist.k, pos))
             values.append(self.gist.v)
         start = self.length - self.n
-        if bounded and self.length >= self.cfg.anchor:
+        if self.local_readout or (bounded and self.length >= self.cfg.anchor):
             start = a + (self.cfg.span if self.merge else 0)
         if self.n:
             keys.append(self._rotate(self._ordered(self.tail[0]), start))
             values.append(self._ordered(self.tail[1]))
         return keys, values, start + self.n
+
+    def _needs_anchor_correction(self, offset, count):
+        return (
+            not self.local_readout
+            and not self.merge
+            and self.cfg.anchor > 0
+            and self.length > self.trained
+            and offset + count > self.cfg.anchor + self.window
+        )
 
     def _store(self, k, v):
         count = k.shape[-2]
@@ -2682,7 +3216,7 @@ class BoundedField:
                 for x, buf in zip(remaining, self.tail, strict=True):
                     buf[..., : self.n, :] = x[..., -self.n :, :]
         self.length += count
-        if self.length == self.trained:
+        if not self.local_readout and self.length == self.trained:
             self.tape = None
 
     def _prepare_tape(self, k, v):
@@ -2691,7 +3225,11 @@ class BoundedField:
             self.first = 0
         keys, values, cursor = self._prefix(self.length >= self.trained)
         size = self.cfg.anchor + self.capacity + (self.cfg.gist if self.merge else 0)
-        if self.decode_limit is not None:
+        if self.local_readout and self.decode_limit is not None:
+            # The raw prefill ring excludes the reserved reply. Its rotated
+            # decode tape must also retain every generated key through the end.
+            size = self.decode_limit
+        elif self.decode_limit is not None:
             size = min(size, sum(key.shape[-2] for key in keys) + (self.decode_limit - self.length))
         kr, vs = self._alloc(k, size), self._alloc(v, size)
         n = 0
@@ -2710,7 +3248,7 @@ class BoundedField:
             tape = self.tape
             cursor = tape.cursor
             slot = tape.length
-            if not self.merge and self.n == self.window:
+            if not self.local_readout and not self.merge and self.n == self.window:
                 slot = self.cfg.anchor + self.first
             else:
                 tape.length += 1
@@ -2726,7 +3264,13 @@ class BoundedField:
             )
             self._store(k, v)
             # Rebase a translated stream periodically to keep angles small.
-            if not self.merge and self.length > self.trained and not self.first and self.n == self.window:
+            if (
+                not self.local_readout
+                and not self.merge
+                and self.length > self.trained
+                and not self.first
+                and self.n == self.window
+            ):
                 self.tape = None
         else:
             self.tape = None

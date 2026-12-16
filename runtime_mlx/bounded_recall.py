@@ -516,9 +516,9 @@ class BoundedAttnCacheMLX(BoundedField):
         super().__init__(cfg, max_position_embeddings, rope)
         self.num_heads = num_heads
 
-    def fork(self, readout_window=4096):
+    def fork(self, readout_window=4096, **options):
         branch = type(self)(self.cfg, self.rope, max_position_embeddings=self.trained, num_heads=self.num_heads)
-        return self._copy_into(branch, readout_window)
+        return self._copy_into(branch, readout_window, **options)
 
     @staticmethod
     def _alloc(x, n):
@@ -591,7 +591,7 @@ class BoundedAttnCacheMLX(BoundedField):
             if self.tape is not None:
                 return self.tape.bias[..., : prefix + 1]
             return self._bias(self.tail[0], prefix + 1)
-        if self.gist is None and (self.merge or prefix + N <= a + self.window):
+        if self.gist is None and (self.local_readout or self.merge or prefix + N <= a + self.window):
             return "causal"
         j = mx.arange(prefix + N)
         i = j[-N:, None]
@@ -611,12 +611,7 @@ class BoundedAttnCacheMLX(BoundedField):
 
     def shared_layer(self, layer, offset, t, observe=None):
         """Use the owner's anchor correction for a translated shared query."""
-        if observe is None and (
-            self.merge
-            or not self.cfg.anchor
-            or self.length <= self.trained
-            or offset + t <= self.cfg.anchor + self.window
-        ):
+        if observe is None and not self._needs_anchor_correction(offset, t):
             return layer
         a = layer.self_attn
 
@@ -639,7 +634,7 @@ class BoundedAttnCacheMLX(BoundedField):
         a = self.cfg.anchor
         b, heads, t, d = q.shape
         groups = heads // k.shape[1]
-        if not self.merge and a and self.length > self.trained and offset + t > a + self.window:
+        if self._needs_anchor_correction(offset, t):
             fixed = mx.minimum(mx.arange(offset, offset + t), a + self.window - 1)
             delta = (self._rotate(q, fixed) - rotated).astype(mx.float32).reshape(b, k.shape[1], groups, t, d)
             correction = (delta @ k[:, :, None, :a, :].astype(mx.float32).swapaxes(-1, -2)) * scale
@@ -726,6 +721,7 @@ def install_bounded_kv_mlx(model, cfg):
     cfg = replace(cfg, base=resolve_base_kind(cfg, num_kv_heads=heads, use_k_eq_v=getattr(owner, "use_k_eq_v", False)))
     trained = text.args.max_position_embeddings
     original = text.make_cache
+    model._native_make_cache = text._native_make_cache = original
 
     def make_cache():
         caches = original()
@@ -739,7 +735,8 @@ def install_bounded_kv_mlx(model, cfg):
         return caches
 
     if gemma and cfg.base == "emeans":
-        tm._lamq_on = False
+        if not cfg.exact_fit:
+            tm._lamq_on = False
         original_masks = tm._make_masks
 
         def masks(h, cache):
@@ -814,11 +811,11 @@ def extract_query_residuals_mlx(model, query_ids, tokenizer=None, taps=None):
     return tuple(h[skip:] for h in _residuals(model, ids, taps))
 
 
-def _fork_cache(cache, readout_window):
+def _fork_cache(cache, readout_window, **options):
     out = []
     for layer in cache:
         if isinstance(layer, BoundedAttnCacheMLX):
-            out.append(layer.fork(readout_window))
+            out.append(layer.fork(readout_window, **options))
             continue
         out.append(fork_native_layer(layer, mx.array, mx.array))
     return out
@@ -860,8 +857,33 @@ class BoundedRecallSessionMLX(RecallSession):
     def _fresh_cache(self):
         return self.model.make_cache()
 
-    def _fork(self):
-        return _fork_cache(self.cache, self.cfg.readout_window)
+    def _fresh_exact_cache(self):
+        return self.model._native_make_cache()
+
+    def _fork(self, **options):
+        branch = _fork_cache(self.cache, self.cfg.readout_window, **options)
+        field = self._field(branch)
+        if field.local_readout:
+            # Gemma's native sliding layers store rotated keys in a ring. Keep
+            # them chronological and translate each key by the same angle.
+            from mlx_lm.models.cache import RotatingKVCache
+
+            for i, layer in enumerate(branch):
+                if not isinstance(layer, RotatingKVCache) or layer.keys is None:
+                    continue
+                count = min(field.offset, layer.max_size, layer.offset)
+                keys = layer._temporal_order(layer.keys)
+                start = keys.shape[2] - count
+                keys = keys[:, :, start:]
+                layer.values = layer._temporal_order(layer.values)[:, :, start:]
+                if count:
+                    block = _text(self.model).model.layers[i]
+                    rope = getattr(block, "inner", block).self_attn.rope
+                    flat = keys.reshape(1, -1, 1, keys.shape[-1])
+                    keys = rope(flat, offset=field.offset - layer.offset).reshape(keys.shape)
+                layer.keys = keys
+                layer.offset, layer._idx = field.offset, count
+        return branch
 
     @staticmethod
     def _fields(cache):
@@ -899,6 +921,10 @@ class BoundedRecallSessionMLX(RecallSession):
     @staticmethod
     def _memory(cache):
         return sum(x.nbytes for x in _states(cache))
+
+    def _step_exact(self, cache, ids, *, last=True):
+        logits = self.model(mx.array([ids]), cache=cache)
+        return logits[0, -1] if last else None
 
     def _step(self, cache, ids, *, last=True):
         if not last:
@@ -950,12 +976,13 @@ class BoundedRecallSessionMLX(RecallSession):
         branch, logits = self._prepare(
             prompt_ids, stats, explicit_query_start, prefill_chunk, max_tokens, explicit_query_end, query_prefix_skip
         )
+        step = self._step_exact if stats["exact_fit"] else self._step
         token = None
         start = time.perf_counter()
         try:
             for i in range(max_tokens):
                 if i:
-                    logits = self._step(branch, [token])
+                    logits = step(branch, [token])
                 choice = sample((logits - mx.logsumexp(logits))[None])
                 mx.eval(choice, _states(branch))
                 token = int(choice.item())

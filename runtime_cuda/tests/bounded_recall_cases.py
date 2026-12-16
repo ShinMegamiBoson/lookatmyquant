@@ -1,10 +1,12 @@
 """Run the same retrieval contracts on each backend without importing the other framework."""
 
+import math
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from dataclasses import replace
-from itertools import combinations
+from itertools import combinations, pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +17,11 @@ from runtime_mlx._bounded_common import (
     Complements,
     Edges,
     FastNgramIndex,
+    StructureIndex,
     TurnRoleIndex,
+    _compress,
+    _normalize_evidence,
+    _peaks,
     _Replay,
     allocate_windows,
     bridge_gain,
@@ -37,6 +43,7 @@ from runtime_mlx.bounded_kv_config import (
     derive_role_replacements,
     format_replay_intervals,
     interleave_rankings,
+    is_bounded_kv_mode,
     merge_intervals,
     orthogonal_rotation_np,
     parse_bounded_kv_config,
@@ -45,6 +52,233 @@ from runtime_mlx.bounded_kv_config import (
 
 ADAPTIVE_MODES = ("recall_qk", "recall_qk2", "recall_qk_8k", "recall_qk2_8k")
 PQ_MODES = ("bounded_recall_pq", "bounded_recall_pq_8k")
+XL_MODE = "bounded_recall_pq_16k"
+TINY_XL = replace(
+    parse_bounded_kv_config(XL_MODE),
+    anchor=2,
+    gist=4,
+    window=6,
+    bridge=4,
+    span=4,
+    readout_window=64,
+    replay_budget=48,
+    query_tail_tokens=4,
+    calibration_tokens=36,
+    qk_pq_centroids=16,
+)
+
+
+def check_exact_turn(session, native_step, equal):
+    """Compare all eight decisions at the trained boundary, including the prefill logits."""
+    prompt = [2, *range(8, 47)]
+    stats = {}
+    branch, actual = session._prepare(prompt, stats, max_tokens=8, explicit_query_end=5, prefill_chunk=3)
+    assert not hasattr(branch, "fields")
+    if isinstance(branch, list):
+        assert not list(session._fields(branch))
+    assert not session.archived_ids and session._structure_index is None
+    assert stats["kv_bytes"] == session._memory(branch) > 0
+    expected_tokens = []
+    for i in range(8):
+        if i:
+            actual = session._step_exact(branch, expected_tokens[-1:])
+        expected = native_step(expected_tokens[-1:] if i else prompt)
+        assert equal(actual, expected)
+        expected_tokens.append(int(expected.argmax().item()))
+    tokens = list(session.stream_answer(prompt, max_tokens=8, stats_out=stats, prefill_chunk=3))
+    assert np.asarray(tokens).ravel().tolist() == expected_tokens
+    assert stats["exact_fit"] is True and stats["recall_triggered"] is False
+    assert stats["search_ms"] == stats["structure_ms"] == 0.0
+    assert stats["archive_bytes"] == stats["structure_index_bytes"] == 0
+    assert stats["kv_bytes"] == session._memory(branch) > 0
+
+
+def check_overflow_turn(session, finite, monkeypatch):
+    """Use the same session for a native turn, a longer document and a follow-up."""
+    prompt = [(i * 7) % 80 + 8 for i in range(96)]
+    stats = {}
+    assert len(list(session.stream_answer(prompt[:40], max_tokens=8, stats_out=stats))) == 8
+    assert stats["exact_fit"] and not session.archived_ids
+    step = session._step
+    positions, branches = [], []
+
+    def record(cache, ids, *, last=True):
+        field = session._field(cache)
+        positions.extend(range(field.offset, field.offset + len(ids)))
+        result = step(cache, ids, last=last)
+        if last:
+            assert finite(result)
+            branches.append(cache)
+        return result
+
+    monkeypatch.setattr(session, "_step", record)
+    tokens = list(
+        session.stream_answer(prompt, max_tokens=8, stats_out=stats, explicit_query_start=92, prefill_chunk=7)
+    )
+    assert len(tokens) == len(branches) == 8
+    assert np.all((0 <= np.asarray(tokens)) & (np.asarray(tokens) < 96))
+    assert stats["exact_fit"] is False and stats["recall_triggered"] is True
+    assert stats["structure_index_bytes"] == session._structure_index.nbytes > 0
+    assert stats["ngram_index_bytes"] == session._ngram_index.nbytes > 0
+    host = sum(
+        stats[key]
+        for key in (
+            "cold_token_bytes",
+            "diverse_centroid_bytes",
+            "host_binary_bytes",
+            "qk_host_bytes",
+            "structure_index_bytes",
+            "ngram_index_bytes",
+            "turn_index_bytes",
+        )
+    )
+    assert stats["host_bytes_per_tok"] == host / 92
+    assert stats["total_bytes_per_tok"] == (host + stats["qk_hbm_bytes"]) / 92
+    assert stats["archive_bytes"] == host + stats["qk_hbm_bytes"] + stats["fixed_bytes"]
+    assert stats["kv_bytes"] == session._memory(branches[-1]) > 0
+    assert all(cache is branches[0] for cache in branches)
+    assert session.cfg.anchor + stats["recall_tokens"] + 4 + 8 <= min(session.cfg.readout_window, session.trained)
+    assert positions == list(range(positions[0], positions[0] + len(positions)))
+    assert positions[-1] < session.trained
+    local = len(session.archived_ids) + len(positions) + 1 > session.trained
+    for parent, field in zip(session._fields(session.cache), session._fields(branches[0]), strict=True):
+        assert parent.length == 92 and not parent.local_readout
+        if parent.merge:
+            assert parent.gist is not None
+        assert field.local_readout == local
+        assert field.gist is None and field.merge is False
+        assert field.window == min(session.cfg.readout_window, session.trained - 8)
+        assert all(t.shape[-2] == field.window for t in field.tail)
+        assert 0 <= field.offset <= field.decode_limit < field.trained
+        assert positions[0] == (session.cfg.anchor + parent.n if local else parent.length)
+        assert field.tape.cursor == field.offset == positions[-1] + 1
+        assert field.tape.length == session.cfg.anchor + parent.n + len(positions)
+    if hasattr(branches[0], "position"):
+        assert branches[0].position == positions[-1] + 1
+    else:
+        for layer in branches[0]:
+            if hasattr(layer, "max_size"):
+                assert layer.offset == positions[-1] + 1
+    index = session._structure_index
+    session._prepare(prompt, stats, explicit_query_start=92, max_tokens=8)
+    assert stats["prompt_cached_tokens"] == 92 and session._structure_index is index
+    session.archive([12, 15])
+    assert session._structure_index is None
+    session._finalize()
+    assert session._structure_index is not index and len(session._structure_index.cold_ids) == 94
+    session.reset()
+    assert session._structure_index is None
+
+
+def _direct_structure(ids, query, mask, strength, direct):
+    """Independent, token-by-token computation without the sparse index."""
+    n = len(ids)
+    seq = ids.tolist()
+    m = len(mask)
+    pairs, singles, four = {}, {}, {}
+    last = {}
+    lags = np.zeros(193)
+    repeat = np.zeros(n, dtype=np.float32)
+    for i, t in enumerate(seq):
+        singles.setdefault(t, []).append(i)
+        if i:
+            key = (seq[i - 1], t)
+            pairs.setdefault(key, []).append(i - 1)
+        if i >= 3:
+            key = (seq[i - 3], seq[i - 2], seq[i - 1], t)
+            if key in last:
+                d = i - last[key]
+                if 8 <= d <= 192:
+                    lags[d] += 1
+            last[key] = i
+            four[key] = four.get(key, 0) + 1
+    for i in range(3, n):
+        k = (seq[i - 3], seq[i - 2], seq[i - 1], seq[i])
+        repeat[i] = 1.0 - 1.0 / four[k]
+    hit = np.zeros(n, dtype=np.float32)
+    qset = set(query)
+    qpair = set(pairwise(query))
+    for t in qset:
+        pos = singles.get(t, ())
+        if 0 < len(pos) <= 48:
+            w = 0.55 / math.sqrt(len(pos))
+            for i in pos:
+                hit[i] += w
+    for key in qpair:
+        pos = pairs.get(key, ())
+        if 0 < len(pos) <= 96:
+            w = 1.0 / math.sqrt(len(pos))
+            for i in pos:
+                hit[i] += w
+                hit[i + 1] += 0.55 * w
+
+    def blocks(x):
+        return np.pad(x, (0, m * 32 - n)).reshape(m, 32)
+
+    exact = blocks(hit).sum(1) * mask
+    exact = _normalize_evidence(exact, mask)
+    novelty = 1.0 - blocks(repeat).mean(1)
+    regular = np.zeros(m, dtype=np.float32)
+    period = np.zeros(m, dtype=np.int32)
+    candidates = np.argsort(-lags, kind="stable")[:12]
+    for d in candidates.tolist():
+        if d < 8 or d >= n or lags[d] < 3:
+            continue
+        eq = np.zeros(n, dtype=np.float32)
+        eq[d:] = ids[d:] == ids[:-d]
+        counts = blocks(eq).mean(1)
+        p = np.pad(counts, 1)
+        smooth = (p[:-2] + 2 * p[1:-1] + p[2:]) * 0.25
+        better = smooth > regular
+        period[better] = d
+        regular = np.maximum(regular, smooth)
+    roots = (
+        0.8 * np.minimum(exact, 2.5)
+        + 0.65 * np.minimum(_normalize_evidence(direct, mask), 2.5)
+        + 0.45 * np.minimum(strength, 2.5)
+    ) * mask
+    frontier = _peaks(roots, mask, 8, 0.25 * float(roots.max()), 4)
+    visited = set(frontier)
+    lexical = np.zeros(m)
+    power = {c: float(roots[c]) for c in frontier}
+    for depth in range(3):
+        incoming = np.zeros(m)
+        for c in frontier:
+            a, b = max(0, 32 * c - 24), min(n - 1, 32 * c + 64)
+            weight = power[c] / max(0.01, max(power.values()))
+            local = {}
+            seen = set()
+            for i in range(a, b):
+                key = (seq[i], seq[i + 1])
+                if key in seen or key in qpair:
+                    continue
+                seen.add(key)
+                pos = pairs.get(key, ())
+                if not 2 <= len(pos) <= 12:
+                    continue
+                rarity = 1.0 / math.sqrt(len(pos) - 1)
+                for j in pos:
+                    k = j // 32
+                    if not mask[k] or abs(k - c) <= 2:
+                        continue
+                    local[k] = local.get(k, 0) + rarity
+            for k, val in local.items():
+                incoming[k] += weight * min(3.5, val)
+        if not incoming.any():
+            break
+        incoming *= 0.55 + 0.45 * np.minimum(1.5, strength)
+        incoming *= mask
+        scaled = _normalize_evidence(incoming, mask)
+        lexical = np.maximum(lexical, scaled * (0.78**depth))
+        active = mask.copy()
+        for c in visited:
+            active[max(0, c - 2) : c + 3] = False
+        frontier = _peaks(incoming, active, 6, 0.28 * float(incoming.max()), 3)
+        if not frontier:
+            break
+        visited.update(frontier)
+        power = {c: float(incoming[c]) for c in frontier}
+    return exact, lexical, novelty, regular, period
 
 
 def check_adaptive_session(session, monkeypatch, *, opening):
@@ -449,6 +683,113 @@ class ProductKeyCases:
 
 
 class RecallCases:
+    def test_xl_config(self):
+        preset = parse_bounded_kv_config(XL_MODE)
+        old = parse_bounded_kv_config("bounded_recall_pq_8k")
+        assert not (old.exact_fit or old.exact_readout or old.structured_repair)
+        assert preset == replace(
+            old,
+            mode=XL_MODE,
+            readout_window=16384,
+            replay_budget=12288,
+            exact_fit=True,
+            exact_readout=True,
+            structured_repair=True,
+        )
+        for alias in (XL_MODE, "adaptive_bf16", "adaptive_bf16_16k"):
+            assert alias in BOUNDED_HELP and is_bounded_kv_mode(alias)
+            assert parse_bounded_kv_config(alias) is preset
+        for name in ("exact_fit", "exact_readout", "structured_repair"):
+            with pytest.raises(ValueError, match=name):
+                replace(preset, **{name: 1})
+
+    @pytest.mark.parametrize("case", ["periodic", "boundary", "links", "short"])
+    def test_structure_index(self, case):
+        rng = np.random.default_rng(12)
+        ids = rng.integers(1, 190000, 8091, dtype=np.int32)
+        if case == "periodic":
+            ids[2000:4900] = np.resize(ids[1000:1061], 2900)
+            ids[6000:6120] = ids[1000:1120]
+            query = ids[1000:1116]
+        elif case == "boundary":
+            ids[31:33] = [2**30, 2**30 + 7]
+            query = ids[31:33]
+        elif case == "links":
+            ids = np.arange(len(ids), dtype=np.int32)
+            for c in (10, 50, 90):
+                ids[32 * (c + 40) : 32 * (c + 40) + 2] = ids[32 * c + 8 : 32 * c + 10]
+            query = ids[324:326]
+        else:
+            ids = query = ids[:3]
+        m = (len(ids) + 31) // 32
+        args = (np.ones(m, bool), np.zeros(m), np.zeros(m))
+        if case == "periodic":
+            args = rng.random(m) > 0.1, rng.random(m), rng.random(m)
+        expected = _direct_structure(ids, query.tolist(), *args)
+        index = StructureIndex(ids)
+        actual = index.query(query, *args)
+        assert np.shares_memory(index.cold_ids, ids)
+        assert index.nbytes == sum(
+            v.nbytes for k, v in vars(index).items() if isinstance(v, np.ndarray) and k != "cold_ids"
+        )
+        assert 0 < index.nbytes <= 28 * len(ids) + 8 + 12 * m
+        for got, want in zip(actual[:4], expected[:4], strict=True):
+            np.testing.assert_allclose(got, want, atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(actual[4], expected[4])
+        if case == "boundary":
+            assert actual[0][0] > actual[0][1] > 0
+        if case == "links":
+            assert all(actual[1][c] > 0 for c in (50, 90, 130))
+
+    def test_structure_index_query_latency(self):
+        rng = np.random.default_rng(100_000)
+        ids = rng.integers(0, 190000, 100_000, dtype=np.int32)
+        ids[25000:50000] = np.resize(ids[:61], 25000)
+        index = StructureIndex(ids)
+        m = len(index.novelty)
+        args = (np.ones(m, bool), rng.random(m), rng.random(m))
+        elapsed = []
+        for i in range(1, 12):
+            query = ids[512 * i : 512 * i + 96]
+            start = time.perf_counter()
+            exact, *_ = index.query(query, *args)
+            elapsed.append(1000 * (time.perf_counter() - start))
+            assert exact[i * 16] > 0
+        assert np.median(elapsed[1:]) < 5
+
+    def test_structured_repair_compression_and_scale(self):
+        regular = np.ones(20)
+        exact = np.zeros(20)
+        exact[10] = 1
+        plan = _compress([(0, 640)], regular, np.zeros(20), 16 * regular, exact, np.zeros(20), 1)
+        assert plan == [(0, 32), (288, 384), (608, 640)]
+        cfg = parse_bounded_kv_config(XL_MODE)
+        turns = TurnRoleIndex(TurnHeaders.probe(None), np.arange(20000))
+        ctx = _Replay(turns, [1] * 128, cfg, None, suffix_length=64)
+        assert ctx.scale == (16384 - 128 - 64) / 8000
+        scores = np.zeros(625)
+        scores[250] = 10
+        hops = [(scores, scores > 0)]
+        plan = dominant(hops, [250], 20000, cfg.replay_budget, 1, scale=ctx.scale)
+        assert sum(hi - lo for lo, hi in plan) == round(2400 * ctx.scale)
+
+    def test_xl_readout_keeps_newest_exact_tail(self):
+        session = self.session("gemma", TINY_XL)
+        session.archive(list(range(8, 70)))
+        session.archive([71])
+        parent = session._field(session.cache)
+        assert parent.first and parent.n == parent.window
+        newest = [parent._ordered(x)[..., -3:, :].tolist() for x in parent.tail]
+        # A 32-token trained range leaves three tail slots after the anchor,
+        # the 19-token prompt and an eight-token reply.
+        branch = session._readout_branch(19, exact=True, max_tokens=8)
+        field = session._field(branch)
+        assert field.local_readout and field.offset == 5 and field.n == 3
+        assert field.window == 24 and field.decode_limit == 31
+        assert field.first == 0 and field.tape is field.gist is None
+        assert [field._ordered(x).tolist() for x in field.tail] == newest
+        assert parent.first and parent.n == parent.window
+
     def test_pq_observation_slots_survive_pruning(self):
         cfg = replace(
             parse_bounded_kv_config("recall_pq"),
@@ -1182,10 +1523,14 @@ class RecallCases:
     def _adaptive_archive(self, mode, diffuse):
         """Feed both devices the same sign codes, scalar keys and query vectors."""
         cfg = replace(parse_bounded_kv_config(mode), diverse_blocks=False)
+        if cfg.qk_pq:
+            # Fit both scalar directions without introducing device-specific
+            # approximation error into the interval comparison.
+            cfg = replace(cfg, calibration_tokens=2048, qk_pq_centroids=2)
         eye = np.eye(cfg.bits, dtype=np.float32)
         p = self.backend.Projection(0, self.array(eye[0] * 0), self.array(eye))
         session = self.session("gemma", cfg, (p, p))
-        session.qk_index = self.keys(cfg)
+        session.qk_index = session._compact_key_class(cfg) if cfg.qk_pq else self.keys(cfg)
         n = cfg.readout_window + 109
         x = -np.ones((n, cfg.bits), np.float32)
         k = np.zeros((1, n, 1), np.float16)
@@ -1194,6 +1539,7 @@ class RecallCases:
             k[0, 1347] = 1
         session.index.append(range(n), (self.array(x), self.array(x)))
         session.qk_index.append(self.array(k))
+        session._finalize()
         dense = (self.array(eye[:1]),) * 2
         heads = self.array(np.ones((1, 1, 1), np.float16))
         before = session.index.memory_bytes(), session.qk_index.memory_bytes()
@@ -1213,9 +1559,14 @@ class RecallCases:
             return dense, heads
 
         session._project_query = project
+        if cfg.structured_repair:
+            # Synthetic document IDs exceed the tiny model's vocabulary.
+            session._project_followup = lambda snippet, query: project(snippet + query)
         intervals, _, meta = session._retrieve_adaptive(
             dense, heads, [21, 22], [3], {2, 95}, cfg.replay_budget, repair_limit=cfg.readout_window - 46
         )
+        if cfg.structured_repair:
+            assert meta["structure_ms"] > 0
         assert before == (session.index.memory_bytes(), session.qk_index.memory_bytes())
         assert intervals and meta["recall_intervals"] == intervals
         if diffuse:

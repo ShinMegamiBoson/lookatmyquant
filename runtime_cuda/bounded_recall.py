@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import inspect
 import math
+import sys
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
@@ -134,6 +135,30 @@ def patch_qwen35_causal_conv1d() -> bool:
             _install_conv(module, causal_conv1d_fwd, causal_conv1d_update)
         available = True
     return available
+
+
+@contextmanager
+def _native_qwen35_conv1d():
+    """Temporarily restore HF's original Qwen3.5 conv1d during exact-fit native calls."""
+    saved = []
+    for name in ("qwen3_5", "qwen3_5_moe"):
+        module = sys.modules.get(f"transformers.models.{name}.modeling_{name}")
+        if module is None:
+            continue
+        fn = getattr(module, "causal_conv1d_fn", None)
+        upd = getattr(module, "causal_conv1d_update", None)
+        if getattr(fn, "_lamq_fla_patched", False) or getattr(upd, "_lamq_fla_patched", False):
+            saved.append((module, fn, upd))
+            if getattr(fn, "_lamq_fla_patched", False):
+                module.causal_conv1d_fn = fn._lamq_orig
+            if getattr(upd, "_lamq_fla_patched", False):
+                module.causal_conv1d_update = upd._lamq_orig
+    try:
+        yield
+    finally:
+        for module, fn, upd in saved:
+            module.causal_conv1d_fn = fn
+            module.causal_conv1d_update = upd
 
 
 def nope_mask_for_rope_torch(rope, head_dim):
@@ -922,7 +947,7 @@ class _GlobalField(BoundedField):
         j = torch.arange(prefix + t, device=device)
         i = j[-t:, None]
         valid = j <= i
-        if not self.merge:
+        if not self.merge and not self.local_readout:
             valid &= (j < a) | (j > i - self.window)
         if self.gist is None:
             return valid
@@ -935,7 +960,7 @@ class _GlobalField(BoundedField):
         # Relative angles in a rolling window are translation invariant. Only
         # the fixed anchor needs a correction as the virtual cursor advances.
         a = self.cfg.anchor
-        if not self.merge and a and self.length > self.trained and cursor + q.size(-2) > a + self.window:
+        if self._needs_anchor_correction(cursor, q.size(-2)):
             fixed = torch.arange(cursor, cursor + q.size(-2), device=q.device).clamp_max(a + self.window - 1)
             delta = (self._rotate(q, fixed).float() - rotated.float()).unflatten(1, (k.size(1), -1))
             correction = (delta @ k[..., :a, :].float().unsqueeze(2).transpose(-1, -2)).flatten(1, 2) * scale
@@ -1034,6 +1059,51 @@ def extract_query_residuals_torch(model, query_ids, tokenizer=None, taps=None):
     return tuple(x[skip:] for x in hidden)
 
 
+def _native_attention(model):
+    """Keep Qwen prefill and decode on the same deterministic CUDA kernel."""
+    if next(model.parameters()).is_cuda and "linear_attention" in _backbone(model).config.layer_types:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        return sdpa_kernel(SDPBackend.FLASH_ATTENTION)
+    return nullcontext()
+
+
+def _native_bytes(cache):
+    """Count attention and recurrent tensors in DynamicCache or legacy layer tuples."""
+
+    def payload(value):
+        if torch.is_tensor(value):
+            return value.nbytes
+        if isinstance(value, dict):
+            return sum(map(payload, value.values()))
+        if isinstance(value, (list, tuple)):
+            return sum(map(payload, value))
+        return 0
+
+    if hasattr(cache, "layers"):
+        return sum(payload(vars(layer) if hasattr(layer, "__dict__") else layer) for layer in cache.layers)
+    return payload(cache.to_legacy_cache() if hasattr(cache, "to_legacy_cache") else cache)
+
+
+class _NativeCacheTorch:
+    def __init__(self, model):
+        self.model = model
+        self.device = next(model.parameters()).device
+        self.cache = None
+
+    @torch.no_grad()
+    def step(self, ids, keep=0):
+        tokens = torch.as_tensor(ids, device=self.device, dtype=torch.long).view(1, -1)
+        kwargs = {"past_key_values": self.cache} if self.cache is not None else {}
+        with _native_attention(self.model), _native_qwen35_conv1d():
+            out = self.model(input_ids=tokens, use_cache=True, logits_to_keep=keep or 1, **kwargs)
+        self.cache = out.past_key_values
+        return out.logits if keep else None
+
+    def memory_bytes(self):
+        return _native_bytes(self.cache) if self.cache is not None else 0
+
+
 class BoundedCacheTorch:
     """Keep the native recurrent and sliding layers, replacing only global attention."""
 
@@ -1045,13 +1115,14 @@ class BoundedCacheTorch:
         config = base.config
         if getattr(config, "model_type", "") not in (*_QWEN_TEXT, "gemma4_text"):
             raise ValueError("Bounded attention requires a Qwen3.5 or Gemma 4 text decoder")
-        config._attn_implementation = "sdpa"
+        if not cfg.exact_fit:
+            config._attn_implementation = "sdpa"
         heads = getattr(config, "num_global_key_value_heads", None) or config.num_key_value_heads
         kind = resolve_base_kind(cfg, num_kv_heads=heads, use_k_eq_v=getattr(config, "attention_k_eq_v", False))
         self.cfg = replace(cfg, base=kind)
         self.trained = config.max_position_embeddings
         self.device = next(base.parameters()).device
-        if self.device.type == "cuda" and config.model_type in _QWEN_TEXT:
+        if not cfg.exact_fit and self.device.type == "cuda" and config.model_type in _QWEN_TEXT:
             patch_qwen35_causal_conv1d()
         self.position = 0
         self.observer = None
@@ -1068,17 +1139,31 @@ class BoundedCacheTorch:
             self.owners[i] = owner
 
     def memory_bytes(self):
-        native = sum(t.nbytes for layer in self.cache.layers for t in vars(layer).values() if torch.is_tensor(t))
-        return native + sum(field.memory_bytes() for field in self.fields.values())
+        return _native_bytes(self.cache) + sum(field.memory_bytes() for field in self.fields.values())
 
-    def fork_for_readout(self, readout_window=4096):
+    def fork_for_readout(self, readout_window=4096, **options):
         branch = copy.copy(self)
         branch.cache = copy.copy(self.cache)
         branch.cache.layers = [fork_native_layer(layer, torch.Tensor, torch.clone) for layer in self.cache.layers]
         branch.fields = {
-            i: field._copy_into(_GlobalField(self.cfg, self.trained, field.rope), readout_window)
+            i: field._copy_into(_GlobalField(field.cfg, self.trained, field.rope), readout_window, **options)
             for i, field in self.fields.items()
         }
+        field = next(iter(branch.fields.values()))
+        if field.local_readout:
+            branch.position = field.offset
+            # Gemma's sliding keys are already rotated. Translate them by the
+            # same amount as the query so their relative angles are unchanged.
+            for _, kind, layer in _native_cache_layers(branch):
+                if kind != "sliding_attention" or layer.keys is None:
+                    continue
+                start = max(0, layer.keys.size(-2) - branch.position)
+                phase = self.base.rotary_emb.sliding_attention_inv_freq.float() * (branch.position - self.position)
+                phase = torch.cat((phase, phase))
+                keys = layer.keys[..., start:, :]
+                layer.keys = _rotate(keys.float(), phase.cos(), phase.sin()).to(keys.dtype)
+                layer.values = layer.values[..., start:, :]
+                layer.cumulative_length = branch.position
         return branch
 
     @contextmanager
@@ -1147,6 +1232,8 @@ class BoundedCacheTorch:
 
     @torch.no_grad()
     def step(self, ids, keep=0):
+        if self.device.type == "cuda" and self.base.config.model_type in _QWEN_TEXT:
+            patch_qwen35_causal_conv1d()
         tokens = torch.as_tensor(ids, device=self.device, dtype=torch.long).view(1, -1)
         outputs = []
         with self.attached():
@@ -1155,8 +1242,8 @@ class BoundedCacheTorch:
                 size = min(tokens.size(1) - start, self.cfg.prefill_chunk)
                 if self.position < self.trained:
                     size = min(size, self.trained - self.position)
-                if self.cfg.base == "emeans":
-                    field = next(iter(self.fields.values()))
+                field = next(iter(self.fields.values()))
+                if field.merge:
                     size = min(size, max(0, self.cfg.anchor - self.position) + field.capacity - field.n)
                 states = self._chunk(tokens[:, start : start + size])
                 start += size
@@ -1560,7 +1647,7 @@ class BoundedRecallSessionTorch(RecallSession):
         self.projections = projections
         base = _backbone(model)
         self.taps = residual_layers(len(base.layers))
-        if next(base.parameters()).is_cuda and base.config.model_type in _QWEN_TEXT:
+        if not cfg.exact_fit and next(base.parameters()).is_cuda and base.config.model_type in _QWEN_TEXT:
             patch_qwen35_causal_conv1d()
         self.query_graph_stats = {
             "stateless_captures": 0,
@@ -1647,8 +1734,11 @@ class BoundedRecallSessionTorch(RecallSession):
                 layout.append((i, slot, select, attn.scaling))
         return layout
 
-    def _fork(self):
-        return self.cache.fork_for_readout(self.cfg.readout_window)
+    def _fresh_exact_cache(self):
+        return _NativeCacheTorch(self.model)
+
+    def _fork(self, **options):
+        return self.cache.fork_for_readout(self.cfg.readout_window, **options)
 
     @staticmethod
     def _fields(cache):
@@ -1705,6 +1795,8 @@ class BoundedRecallSessionTorch(RecallSession):
         if not last:
             return cache.step(ids)
         return cache.step(ids, keep=1)[0, -1]
+
+    _step_exact = _step
 
     def _archive_chunks(self, ids, size):
         # Keep the caller's chunk boundaries. BoundedCacheTorch.step handles

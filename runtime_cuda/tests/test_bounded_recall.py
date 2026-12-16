@@ -21,9 +21,12 @@ from runtime_cuda.bounded_recall import (
 from runtime_cuda.tests.bounded_recall_cases import (
     ADAPTIVE_MODES,
     PQ_MODES,
+    TINY_XL,
     ProductKeyCases,
     RecallCases,
     check_adaptive_session,
+    check_exact_turn,
+    check_overflow_turn,
     pq_recall_scores,
 )
 from runtime_mlx.bounded_kv_config import (
@@ -109,6 +112,46 @@ def tiny(arch, device="cpu", trained=32):
         )
         model = Qwen3_5ForCausalLM(cfg)
     return model.eval().to(device)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@torch.no_grad()
+def test_xl_native_parity(arch, device):
+    stock, model = (tiny(arch, device, trained=48) for _ in range(2))
+    model.load_state_dict(stock.state_dict())
+    if device == "cuda":
+        stock.bfloat16()
+        model.bfloat16()
+    session = BoundedRecallSessionTorch(model, Tokenizer(), parse_bounded_kv_config("adaptive_bf16"))
+    cache = None
+
+    def step(ids):
+        nonlocal cache
+        with br._native_attention(stock):
+            out = stock(
+                input_ids=torch.tensor([ids], device=device), past_key_values=cache, use_cache=True, logits_to_keep=1
+            )
+        cache = out.past_key_values
+        return out.logits[0, -1]
+
+    check_exact_turn(session, step, torch.equal)
+    layers = [vars(layer) for layer in cache.layers]
+    tensors = torch.utils._pytree.tree_leaves(layers)
+    assert br._native_bytes(cache) == sum(t.nbytes for t in tensors if torch.is_tensor(t))
+    assert br._native_bytes(((torch.zeros(3), torch.zeros(2)),)) == 20
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("arch", ["gemma", "qwen"])
+@pytest.mark.parametrize("trained", [48, 96, 192])
+@torch.no_grad()
+def test_xl_overflow_and_reuse(arch, device, trained, monkeypatch):
+    model = tiny(arch, device, trained=trained)
+    if device == "cuda":
+        model.bfloat16()
+    session = BoundedRecallSessionTorch(model, Tokenizer(), TINY_XL)
+    check_overflow_turn(session, lambda x: torch.isfinite(x).all().item(), monkeypatch)
 
 
 class TestProductKeys(ProductKeyCases):
@@ -1154,3 +1197,19 @@ def test_query_capture_failure_is_transactional(monkeypatch, cached):
     assert session.query_graph_stats[runner.name + "_fallbacks"] == 2
     assert "forced capture failure" in session.query_graph_stats["last_error"]
     torch.testing.assert_close(_cache_snapshot(session.cache), before, rtol=0, atol=0)
+
+
+def test_native_qwen35_conv1d_restores_original_inside_context(monkeypatch):
+    import sys
+
+    orig_fn, orig_upd = Mock(name="orig_fn"), Mock(name="orig_upd")
+    fake_mod = SimpleNamespace(causal_conv1d_fn=orig_fn, causal_conv1d_update=orig_upd)
+    br._install_conv(fake_mod, Mock(name="fla_fwd"), Mock(name="fla_upd"))
+    patched_fn, patched_upd = fake_mod.causal_conv1d_fn, fake_mod.causal_conv1d_update
+    assert patched_fn._lamq_fla_patched and patched_upd._lamq_fla_patched
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen3_5.modeling_qwen3_5", fake_mod)
+    with br._native_qwen35_conv1d():
+        assert fake_mod.causal_conv1d_fn is orig_fn
+        assert fake_mod.causal_conv1d_update is orig_upd
+    assert fake_mod.causal_conv1d_fn is patched_fn
+    assert fake_mod.causal_conv1d_update is patched_upd
