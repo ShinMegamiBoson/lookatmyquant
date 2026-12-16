@@ -22,12 +22,16 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from ..file_io import pread
+
 _I32, _U32, _U64, _PTR = ct.c_int32, ct.c_uint32, ct.c_uint64, ct.c_void_p
 _IDS = ct.POINTER(_I32)
 
 
 @lru_cache(maxsize=1)
 def _native_library() -> ct.CDLL | None:
+    if not hasattr(os, "pread"):
+        return None
     src = Path(__file__).with_name("_unified_lru.c")
     try:
         digest = hashlib.sha256(src.read_bytes()).hexdigest()
@@ -302,7 +306,7 @@ class UnifiedCrossLayerLRUPool:
                     if hasattr(os, "preadv"):
                         got = os.preadv(fd, [data[done:]], offset + done)
                     else:
-                        part = os.pread(fd, nbytes - done, offset + done)
+                        part = pread(fd, nbytes - done, offset + done)
                         got = len(part)
                         data[done : done + got] = part
                     if not got:

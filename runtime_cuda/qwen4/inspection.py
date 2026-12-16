@@ -6,8 +6,6 @@ import json
 from pathlib import Path
 
 from .codec import SplitRouters, local_ple_table_meta
-from ..downloads import resolve_with_hub_cache
-from runtime_mlx.vision_common import DEFAULT_VISION_VARIANT, _normalize_vision_variant
 
 
 def _split_modes(directory, manifest, files, api, repo):
@@ -49,50 +47,15 @@ def _fact_table_info(directory, files, manifest, remote_listing):
 
 
 def inspect_qwen4(path_or_repo: str | Path, *, revision: str | None = None) -> dict | None:
-    """Return Qwen4 metadata, or None for a different model family.
+    from ..inspection import inspect_pack
 
-    For Hub packs, fetch only small JSON files from the model's own repository.
-    File sizes come from the repository listing and router names from a header.
-    """
-    directory = Path(path_or_repo).expanduser()
-    weight_name = None
-    if directory.is_file() and directory.suffix == ".safetensors":
-        weight_name, directory = directory.name, directory.parent
-    repo = None
-    if not directory.exists():
-        repo = str(path_or_repo)
-        if repo.count("/") != 1 or repo.startswith((".", "/", "~")):
-            return None
-        from huggingface_hub import snapshot_download
-
-        def metadata(patterns):
-            return Path(resolve_with_hub_cache(
-                repo, lambda source: snapshot_download(repo_id=source, revision=revision, allow_patterns=patterns),
-                revision=revision, allow_patterns=patterns,
-            ))
-
-        if ":" in repo:
-            repo, token = repo.rsplit(":", 1)
-            variant = _normalize_vision_variant(token)
-            if variant is None:
-                raise ValueError(f"Unknown vision variant {token!r}")
-            directory = metadata([f"{variant}/manifest.json"]) / variant
-        else:
-            directory = metadata(["manifest.json", "config.json", "ple_ngram_meta.json"])
-            if not any((directory / filename).is_file() for filename in ("manifest.json", "config.json")):
-                variant = DEFAULT_VISION_VARIANT
-                candidate = metadata([f"{variant}/manifest.json"]) / variant
-                if (candidate / "manifest.json").is_file():
-                    directory = candidate
-    elif revision is not None:
-        raise ValueError("A revision applies only to a Hugging Face repository")
-    if not directory.is_dir():
+    info = inspect_pack(path_or_repo, revision=revision)
+    if info and info["format"].startswith(("inkling", "bf16_sharded")):
         return None
-    if not (directory / "manifest.json").is_file() and (directory / "bf16" / "manifest.json").is_file():
-        directory = directory / "bf16"
+    return info
 
-    manifest_path = directory / "manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+
+def inspect_qwen4_files(directory, manifest, weight_name, files, api, repo):
     fmt = manifest.get("format")
     if weight_name and (fmt != "qwen4-vision-1" or weight_name != manifest.get("weight_file")):
         return None
@@ -119,19 +82,6 @@ def inspect_qwen4(path_or_repo: str | Path, *, revision: str | None = None) -> d
         }
     if fmt and not fmt.startswith("qwen4-packed"):
         return None
-    if not fmt and (directory / "artifact.json").is_file():
-        return None
-
-    files = {f.name: f.stat().st_size for f in directory.iterdir() if f.is_file()}
-    api = None
-    if repo is not None:
-        from huggingface_hub import HfApi, constants
-
-        if not constants.HF_HUB_OFFLINE:
-            api = HfApi()
-            listing = api.model_info(repo, revision=directory.name, files_metadata=True)
-            files = {f.rfilename: f.size for f in listing.siblings if "/" not in f.rfilename}
-
     if not fmt or fmt.endswith("-split"):
         modes = _split_modes(directory, manifest, files, api, repo)
         if not fmt:

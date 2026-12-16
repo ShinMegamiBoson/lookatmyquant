@@ -11,7 +11,7 @@ from pathlib import Path
 from runtime_mlx.bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode
 
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
-from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
+from .inkling.stacked.presets import resolve_stacked_preset
 from .qwen4.codec import QWEN4_FULL_TABLE_REPO, PLETableResolutionError
 
 PREFILL_CHUNK_HELP = (
@@ -199,21 +199,21 @@ def _download(args):
 
 
 def _info(args):
-    from .qwen4.inspection import inspect_qwen4
+    from .inspection import inspect_pack
 
-    info = inspect_qwen4(args.model, revision=args.revision)
+    info = inspect_pack(args.model, revision=args.revision)
     if info is not None:
-        print(json.dumps(info, indent=2, sort_keys=True))
-        return 0
+        # Keep deep validation for local CUDA packs. Hub inspection only reads metadata.
+        local = Path(args.model).expanduser().is_dir()
+        if not local or info["format"] != "inkling2-packed" or info.get("split_format"):
+            print(json.dumps(info, indent=2, sort_keys=True))
+            if args.device and info["format"] == "inkling2-packed":
+                _describe_device(args.device)
+            return 0
     path = resolve_path(args.model, revision=args.revision)
     manifest_path = path / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-        if str(manifest.get("format", "")).startswith("inkling-stacked"):
-            print(json.dumps({
-                "path": str(path), "format": manifest["format"], **stacked_metadata(path, manifest),
-            }, indent=2, sort_keys=True))
-            return 0
         if str(manifest.get("format", "")).startswith("turbo4-packed"):
             print(json.dumps({
                 "path": str(path),
@@ -230,12 +230,16 @@ def _info(args):
 
     print(json.dumps({"path": str(path), "formats": validate_packed_dir(path)}, indent=2, sort_keys=True))
     if args.device:
-        import torch
-
-        from .inkling.tuning import describe
-
-        print(describe(torch.device(args.device)))
+        _describe_device(args.device)
     return 0
+
+
+def _describe_device(device):
+    import torch
+
+    from .inkling.tuning import describe
+
+    print(describe(torch.device(device)))
 
 
 def _benchmark_prompt_ids(args, tokenizer):
@@ -452,7 +456,7 @@ def main(argv=None):
     download.add_argument("--drafter", action="store_true", help=f"treat the repository as a drafter, e.g. {DRAFTER_REPO}")
     download.add_argument("--target", help="target release size for choosing published DSpark weights")
     download.set_defaults(func=_download)
-    info = sub.add_parser("info", help="validate and inspect a packed model")
+    info = sub.add_parser("info", help="inspect Hub metadata or validate a local packed model")
     info.add_argument("model")
     info.add_argument("--revision")
     info.add_argument("--device", help="also show the Triton tuning for a CUDA device")

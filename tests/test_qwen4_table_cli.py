@@ -143,7 +143,7 @@ def test_hub_info_reads_only_model_metadata(main, tmp_path, capsys, monkeypatch)
     download.assert_called_once()
     kw = download.call_args.kwargs
     assert kw["repo_id"] == "example/model"
-    assert set(kw["allow_patterns"]) == {"manifest.json", "config.json", "ple_ngram_meta.json"}
+    assert set(kw["allow_patterns"]) == {"manifest.json", "config.json", "split.json", "ple_ngram_meta.json"}
     api.parse_safetensors_file_metadata.assert_called_once_with("example/model", "steering.safetensors", revision=tmp_path.name)
     assert got["cold_experts_gb"] == 8 and got["router_modes"] == ["balanced"]
     assert got["ple_table_repo"] == "external/table" and got["ple_table_mode"] == "full 16-bit BF16 (external)"

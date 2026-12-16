@@ -112,35 +112,35 @@ def detect_format(path: str | Path) -> str:
             return "qwen4-packed-1"
         if mfmt in ("qwen4-vision-1", "qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
             return mfmt
+    if (directory / "split.json").is_file():
+        from runtime_cuda.inspection import INKLING_SPLITS
+
+        split = json.loads((directory / "split.json").read_text())
+        if split.get("format") in INKLING_SPLITS:
+            return "inkling2-packed"
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
         "no artifact.json, manifest.json (inkling2-packed, inkling-stacked-mac-v1, turbo4-packed-1, "
-        f"or qwen4-packed-1), or lamq.json found in {directory}"
+        f"or qwen4-packed-1), split.json (inkling2-split), or lamq.json found in {directory}"
     )
 
 
 def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     """Read model metadata without loading weights into GPU memory."""
-    from runtime_cuda.qwen4.inspection import inspect_qwen4
+    from runtime_cuda.inspection import inspect_pack
 
-    qwen4 = inspect_qwen4(path_or_repo)
-    if qwen4 is not None:
+    info = inspect_pack(path_or_repo)
+    if info is not None:
         # Keep the Python dispatch family stable. manifest_format names the exact layout.
-        if qwen4["format"].startswith("qwen4-packed"):
-            return {**qwen4, "format": "qwen4-packed-1"}
-        return qwen4
+        if info["format"].startswith("qwen4-packed"):
+            return {**info, "format": "qwen4-packed-1"}
+        return info
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
     config_path = directory / "config.json"
-    if fmt == "inkling-stacked-mac-v1":
-        manifest = json.loads((directory / "manifest.json").read_text())
-        raw = manifest.get("model_config", {})
-        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-        text_cfg = {**raw.get("text_config", raw), **config.get("text_config", config)}
-    else:
-        config = json.loads(config_path.read_text())
-        text_cfg = config.get("text_config", config)
+    config = json.loads(config_path.read_text())
+    text_cfg = config.get("text_config", config)
     info: dict[str, Any] = {
         "path": str(directory),
         "format": fmt,
@@ -158,39 +158,6 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         info["separate_lm_head"] = any(
             name.endswith("lm_head.weight") for name in matrices
         )
-    elif fmt == "inkling-stacked-mac-v1":
-        from runtime_cuda.inkling.stacked.presets import stacked_metadata
-
-        info.update(
-            manifest_format=manifest.get("format"),
-            n_routed_experts=text_cfg.get("n_routed_experts", text_cfg.get("num_experts")),
-            loop_passes=text_cfg.get("loop_config", {}).get("num_passes", text_cfg.get("loop_passes")),
-            separate_lm_head=True,
-            **stacked_metadata(directory, manifest),
-        )
-    elif fmt == "inkling2-packed":
-        manifest = json.loads((directory / "manifest.json").read_text())
-        info["manifest_format"] = manifest.get("format")
-        info["packed_bytes"] = sum(
-            f.stat().st_size
-            for f in directory.iterdir()
-            if f.is_file() and f.name != "README.md"
-        )
-        info["packed_text_gb"] = manifest.get("packed_text_gb")
-        info["n_routed_experts"] = text_cfg.get("n_routed_experts")
-        info["loop_passes"] = text_cfg.get("loop_config", {}).get("num_passes")
-        info["steering_tensors"] = manifest.get("steering_tensors")
-        info["luts"] = manifest.get("luts")
-        info["separate_lm_head"] = True
-        if (directory / "split.json").exists():
-            sp = json.loads((directory / "split.json").read_text())
-            info["split_format"] = sp.get("format")
-            info["kept_experts"] = sp.get("kept_experts")
-            info["cold_experts"] = sp.get("cold_experts")
-            info["kept_bytes"] = sp.get("kept_bytes")
-            info["cold_bytes"] = sp.get("cold_bytes")
-            info["has_l18_memory"] = sp.get("l18") is not None
-            info["has_dual_routers"] = sp.get("dual_routers") is not None
     elif fmt == "turbo4-packed-1":
         manifest = json.loads((directory / "manifest.json").read_text())
         info["manifest_format"] = manifest.get("format")

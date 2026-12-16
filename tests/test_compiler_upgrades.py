@@ -140,6 +140,22 @@ class _ToyLoopedMoEModel(nn.Module):
 
 
 class ReleaseCompilerUpgradeTests(unittest.TestCase):
+    @unittest.skipUnless(torch.backends.mps.is_available(), "requires Apple Silicon")
+    def test_mps_rotations_and_moments_return_cpu_doubles(self):
+        import quantize
+
+        weights = torch.arange(512, dtype=torch.float32).view(16, 32)
+        with mock.patch.object(quantize, "DEV", "mps"):
+            rotated = quantize.embed_word(weights, None, "lm4", 33).matrix()
+        self.assertEqual(rotated.shape, weights.shape)
+        mod = _ToyExperts(2, 32, 16).to("mps")
+        H, D = A.dense_down_moments(mod, 0, weights, False, lambda m, e, x, t: x,
+                                   rmod=mod, Xr=weights)
+        for result in (rotated, H, D):
+            self.assertEqual(result.device.type, "cpu")
+            self.assertEqual(result.dtype, torch.float64)
+        self.assertEqual(D.abs().max().item(), 0)
+
     def test_dense_down_moments_and_stage_cholesky_cache(self):
         torch.manual_seed(0)
         E, hidden, inter, N = 6, 32, 16, 100

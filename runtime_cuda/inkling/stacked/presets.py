@@ -109,8 +109,10 @@ def validate_stacked_options(is_stacked, *, memory_preset, cache_mb, hot_fractio
         raise ValueError("Stacked memory and prefetch options require a stacked Inkling model")
 
 
-def stacked_metadata(path, manifest):
+def stacked_metadata(path, manifest, *, files=None):
     """Metadata shared by both inspection commands, without opening the weights."""
+    if files is None:
+        files = {f.name: f.stat().st_size for f in path.iterdir() if f.is_file()}
     experts = manifest.get("experts", {})
     return {
         "runtime_min_version": manifest.get("runtime_min_version"),
@@ -119,7 +121,6 @@ def stacked_metadata(path, manifest):
         "presets": available_stacked_presets(manifest),
         "default_preset": DEFAULT_STACKED_PRESET,
         "packed_bytes": sum(
-            f.stat().st_size for f in path.iterdir()
-            if f.is_file() and f.name != "README.md" and f.suffix.lower() != ".png"
+            size for name, size in files.items() if name != "README.md" and not name.lower().endswith(".png")
         ),
     }

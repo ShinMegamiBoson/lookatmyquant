@@ -108,7 +108,7 @@ On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-
 | **Visual Question Answering (4)** | 100.0% (4/4) | **100.0% (4/4)** | 100.0% (4/4) |
 | **Total Solved (1,206)** | **81.4% (982/1,206)** | **78.1% (942/1,206)** | 63.5% (766/1,206) |
 
-The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
+The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.7`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
 #### Stacked 0.5 + 2-bit conditional streaming (0.6 GB to 8.5 GB from one 8.69 GB download)
 
@@ -203,7 +203,7 @@ lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB \
 
 # Inkling-2-Mini memory-and-disk flash split (3.9 GB RAM + 5.6 GB disk)
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB \
-    -p "What is 17 times 24? Show the steps concisely." --stats
+    -p "What is 17 times 24? Show the steps concisely." --max-tokens 512 --stats
 
 # Sovereign (12.8 GB Inkling-2-Mini with baked-in constitution, no system prompt)
 lamq generate shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB \

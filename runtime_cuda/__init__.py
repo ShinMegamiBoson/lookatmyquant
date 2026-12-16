@@ -15,6 +15,11 @@ from .downloads import resolve_path, resolve_with_hub_cache
 
 THINKING_TOKEN = "<|content_thinking|>"
 _MODEL_DRAFTER = object()
+_DSPARK_REQUIREMENTS = (
+    "DSpark currently requires the native CUDA engine and a trellis-only target. "
+    "Remove --drafter for current Inkling models or use the legacy 3.9GB, 4.7GB, "
+    "5.4GB or 8.9GB short name with --drafter auto."
+)
 _LORA_EXPORTS = ("attach_adapter", "detach_adapters", "attach_lora_modules", "train_lora_torch")
 __all__ = list(_LORA_EXPORTS) + [
     "load_lamq_torch", "LoadedModel", "THINKING_TOKEN", "eos_ids", "load_drafter",
@@ -287,6 +292,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
                 eng.close()
             return
 
+    if (path / "split.json").is_file():
+        raise ValueError("The Inkling flash split requires Apple Silicon. For CUDA use a packed or stacked Inkling model.")
     if drafter is False or drafter == "none":
         drafter = None
     if adapter is not None:
@@ -315,7 +322,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     if engine == "native" and compressed_kv:
         raise ValueError(f"--global-kv {eff_kv} requires the Triton CUDA engine (--engine triton)")
     if engine == "triton" and drafter is not None:
-        raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
+        raise ValueError(_DSPARK_REQUIREMENTS)
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     if engine == "native":
         if eff_codec != "full":
@@ -394,7 +401,7 @@ def load_drafter(model, spec, *, context, revision=None):
     if model.engine == "qwen4":
         return _qwen4_drafter(model, spec, revision)[0]
     if model.engine != "native":
-        raise ValueError("DSpark currently requires the native CUDA engine and a trellis-only target")
+        raise ValueError(_DSPARK_REQUIREMENTS)
     from .inkling_cuda.drafter import Drafter
 
     if type(context) is not int or not 1 <= context <= model.context_limit:

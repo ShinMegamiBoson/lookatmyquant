@@ -16,15 +16,24 @@ from pathlib import Path
 import numpy as np
 import torch
 
-_pread = ctypes.CDLL(None, use_errno=True).pread
-_pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
-_pread.restype = ctypes.c_ssize_t
+from ...file_io import READ_ONLY, pread
+
+_pread = None
+if hasattr(os, "pread"):
+    _pread = ctypes.CDLL(None, use_errno=True).pread
+    _pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+    _pread.restype = ctypes.c_ssize_t
 
 
 def _read_into(fd, address, size, offset):
     calls = 0
     while size:
-        n = _pread(fd, address, size, offset)
+        if _pread is None:
+            data = pread(fd, min(size, 1 << 20), offset)
+            n = len(data)
+            ctypes.memmove(address, data, n)
+        else:
+            n = _pread(fd, address, size, offset)
         if n < 0:
             err = ctypes.get_errno()
             if err == errno.EINTR:
@@ -358,7 +367,7 @@ class TieredExpertStore:
             for kind, name in enumerate(("base_file", "res_file")):
                 path = root / layer[name]
                 size = self.sizes[kind]
-                fd = os.open(path, os.O_RDONLY | (os.O_DIRECT if direct else 0))
+                fd = os.open(path, READ_ONLY | (os.O_DIRECT if direct else 0))
                 self._stack.callback(os.close, fd)
                 if os.fstat(fd).st_size < experts * size:
                     raise ValueError(f"truncated {path.name}")

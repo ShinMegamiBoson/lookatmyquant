@@ -4,7 +4,7 @@ lamq generate shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB -p "What is 17 * 2
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter -p "Write merge_intervals in Python."
 lamq chat q38-27b --drafter q38-27b-drafter
 lamq info shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB
-lamq serve inkling-5.4gb --port 8080
+lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB --port 8080
 """
 
 from __future__ import annotations

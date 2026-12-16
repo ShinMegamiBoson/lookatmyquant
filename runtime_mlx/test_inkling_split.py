@@ -263,6 +263,21 @@ class TestInklingSplit(unittest.TestCase):
             self.assertTrue(info["has_l18_memory"])
             self.assertFalse(info["has_dual_routers"])
 
+    def test_published_split_has_no_source_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "config.json").write_text('{"text_config": {"hidden_size": 2304}}')
+            for version in (1, 2):
+                fmt = f"inkling2-split-v{version}"
+                (d / "split.json").write_text(json.dumps({"format": fmt, "kept_experts": 583}))
+                self.assertEqual(detect_format(d), "inkling2-packed")
+                info = inspect_model(d)
+                self.assertEqual(info["manifest_format"], fmt)
+                self.assertEqual(info["kept_experts"], 583)
+            (d / "split.json").write_text('{"format": "unrelated"}')
+            with self.assertRaises(FileNotFoundError):
+                detect_format(d)
+
     def test_dual_router_mode_detection_and_loading(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

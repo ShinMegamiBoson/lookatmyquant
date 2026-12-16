@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from runtime_cuda.file_io import READ_ONLY
 from runtime_cuda.inkling.formats import (
     decode_lm,
     decode_trellis,
@@ -239,7 +240,7 @@ def _dense(item):
 
 
 def _load_file_rows(path, rows, width, store, stack, resident):
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, READ_ONLY)
     stack.callback(os.close, fd)
     if os.fstat(fd).st_size < rows * width:
         raise ValueError(f"truncated {path.name}")

@@ -11,6 +11,7 @@ Three exact paths:
 from __future__ import annotations
 
 import math
+import sys
 
 import torch
 import triton
@@ -175,7 +176,7 @@ def _get_cuda_fwht():
             verbose=False,
         )
     except Exception as exc:
-        print(f"[rht] CUDA FWHT unavailable ({exc!r}), falling back to Triton", flush=True)
+        print(f"[rht] CUDA FWHT unavailable ({exc!r}), falling back to Triton", file=sys.stderr, flush=True)
         _CUDA_FWHT_MOD = None
     return _CUDA_FWHT_MOD
 

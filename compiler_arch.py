@@ -448,12 +448,12 @@ def dense_down_moments(
     for s in range(0, n_tok, chunk_size):
         xb = X[s : s + chunk_size].to(device=dev, dtype=dtype)
         hq = expert_hidden_fn(mod, e, xb, transposed).float()
-        qq = (hq.T @ hq).double().cpu()
+        qq = (hq.T @ hq).cpu().double()
         G_qq = qq if G_qq is None else (G_qq + qq)
         if need_cross:
             xrb = Xr[s : s + chunk_size].to(device=r_dev, dtype=r_dtype)
             hr = expert_hidden_fn(rmod, e, xrb, transposed).float().to(hq.device)
-            rq = (hr.T @ hq).double().cpu()
+            rq = (hr.T @ hq).cpu().double()
             G_rq = rq if G_rq is None else (G_rq + rq)
     assert G_qq is not None and n_tok > 0
     H_raw = G_qq / float(n_tok)

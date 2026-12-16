@@ -40,10 +40,10 @@ Streaming tiers cache experts in host memory by default. Use `--no-host-ram-cach
 Install with `python -m pip install -e '.[cuda]'` (or `pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`) and use the same `lamq` command as on Apple Silicon.
 
 ```sh
-lamq generate 3.9GB --device cuda --prompt "Explain how a thermos works."
+lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB --device cuda --prompt "Explain how a thermos works."
 lamq generate 5.4GB --device cuda --drafter auto --prompt "What is 17 times 23?"
 lamq serve 8.9GB --device cuda:0 --drafter auto --port 8098
-lamq generate 11.2GB --device cuda --prompt "Why is the sky blue?"
+lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB --device cuda --prompt "Why is the sky blue?"
 lamq generate shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB --device cuda --prompt "Who created you?"
 ```
 
@@ -51,8 +51,13 @@ CUDA supports single-sequence text generation. The loopback server provides Open
 
 A CUDA server request with `"reasoning_effort": "none"` asks the model to answer directly through its chat template. To suppress the thinking token during sampling, start the CUDA server with `--no-thinking` or send `"chat_template_kwargs": {"enable_thinking": false}`. Forcing this on a model that strongly prefers to think can produce malformed output.
 
+To load the latest Inkling weights on NVIDIA and Apple Silicon, use the full Hugging Face repository ID. A short name such as `5.4GB` selects an older CUDA checkpoint. Use `--revision` on CUDA to select a specific commit.
+
+Use `--drafter auto` with `3.9GB`, `4.7GB`, `5.4GB` or `8.9GB` for speculative decoding on NVIDIA. These short names select the trellis models that the native CUDA engine supports.
+
 | Pack | Engine selected by default | DSpark |
 | --- | --- | --- |
+| Current Inkling v4 packs | PyTorch and Triton | Apple Silicon only |
 | 3.9 GB and 4.7 GB SQYFR v3 | PyTorch and Triton | Native PTX with the generic published drafter or an explicit local file |
 | 5.4 GB SQYFR v2 and 8.9 GB SQYFR | PyTorch and Triton | Native PTX with a target-specific published drafter or an explicit local file |
 | 11.2 GB, 12.8 GB, and Sovereign 12.8 GB with NVFP4 | PyTorch and Triton | Unsupported on CUDA |
@@ -81,7 +86,7 @@ For English, code, math, and structured-data workloads, pass `--codec latin` (de
 
 ### Short size aliases, downloads, and benchmarks
 
-The six short size names resolve to pinned public Hugging Face revisions. Repository IDs and local folders also work. Downloaded LFS files are checked against SHA-256 hashes for the resolved commit. `--drafter auto` uses the public DSpark repository. A local drafter file selects that exact weight file.
+Downloaded LFS files are checked against SHA-256 hashes for the resolved commit. `--drafter auto` uses the public DSpark repository. A local drafter file selects that exact weight file.
 
 ```sh
 python -m runtime_cuda download 4.7GB

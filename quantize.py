@@ -454,7 +454,7 @@ def embed_word(W, H, program, seed, block=None, rec=None, center=False):
     rows = W.shape[0]
     pad = (-rows) % EMBED_T if fam == "tr" and TRELLIS_ROWS is None else 0  # the trellis over rows needs whole runs of them: zero rows, dropped after
     Wp = torch.cat([W.double(), torch.zeros(pad, W.shape[1], dtype=torch.float64)]) if pad else W.double()
-    Wr = (Wp.float().to(DEV) @ R.float().T.to(DEV)).double().cpu()  # the rotation on the GPU (a wide table is a large product)
+    Wr = (Wp.float().to(DEV) @ R.float().T.to(DEV)).cpu().double()  # the rotation on the GPU (a wide table is a large product)
     net = C.ldlq_words([Wr], None if lookup else R @ H.double() @ R.T, code, [seed], incoherent=False)[0]
     Q = net.matrix(dtype=torch.float64).reshape(Wp.shape)[:rows]  # the trellis splits rows into runs
     if rec is not None and fam in ("lm", "tr", "ter"):  # what the runtime stores: codes, row scales and the rotation's seed
@@ -463,7 +463,7 @@ def embed_word(W, H, program, seed, block=None, rec=None, center=False):
         rec.append({"codes": codes, "scales": net.cores["W.S"].data.double(), "seed": seed, "width": W.shape[1], "bits": b, "values": None if levels is not None else code.values})
         if levels is None and CODES is not None:  # for retraining: each entry's state, so its value can be trained in the table
             rec[-1]["states"] = trellis_states(net.cores["W"].data.reshape(Wp.shape)[:rows], code.values)
-    return Dense((Q.float().to(DEV) @ R.float().to(DEV)).double().cpu(), net.rate_bits() * rows / (rows + pad))
+    return Dense((Q.float().to(DEV) @ R.float().to(DEV)).cpu().double(), net.rate_bits() * rows / (rows + pad))
 
 
 @torch.no_grad()

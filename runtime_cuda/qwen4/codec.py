@@ -20,6 +20,7 @@ import numpy as np
 from runtime_mlx.vision_common import MROPE_SECTION
 
 from ..downloads import download_unavailable, resolve_with_hub_cache
+from ..file_io import READ_ONLY, pread
 from ..format_metadata import PERIODIC_RTR_KSEQ, is_rtr_fmt, normalized_hadamard, rtr_bit_offsets, rtr_wpr
 from .unified_lru import UnifiedCrossLayerLRUPool, copy_split_assets
 
@@ -394,10 +395,10 @@ def decode_bf16_bytes_np(raw: bytes) -> np.ndarray:
 
 
 def _pread_exact(fd: int, size: int, offset: int) -> bytes:
-    """Read exactly `size` bytes at `offset` via `os.pread` (handles short reads on large chunks)."""
+    """Read exactly `size` bytes at `offset` (handles short reads on large chunks)."""
     if size <= 0:
         return b""
-    first = os.pread(fd, min(size, 1 << 28), offset)
+    first = pread(fd, min(size, 1 << 28), offset)
     if len(first) == size:
         return first
     buf = bytearray(size)
@@ -406,7 +407,7 @@ def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     mv[:done] = first
     del first
     while done < size:
-        chunk = os.pread(fd, min(size - done, 1 << 28), offset + done)
+        chunk = pread(fd, min(size - done, 1 << 28), offset + done)
         if not chunk:
             raise EOFError(f"short pread: got {done} of {size} bytes at offset {offset}")
         n = len(chunk)
@@ -482,7 +483,7 @@ class PLETableReader:
         if not isinstance(shards, list) or len(shards) != count or len(set(shards)) != count:
             raise ValueError(f"bf16_sharded table requires {count} distinct shard files")
         for i, name in enumerate(shards):
-            fd = os.open(self.dir / name, os.O_RDONLY)
+            fd = os.open(self.dir / name, READ_ONLY)
             self._shard_fds.append(fd)
             rows = min(self.rows_per_shard, self.num_rows - i * self.rows_per_shard)
             size = os.fstat(fd).st_size
@@ -522,7 +523,7 @@ class PLETableReader:
 
         # Memory-map ple_ngram_index.bin (0 resident RAM until page-faulted)
         idx_path = self.dir / "ple_ngram_index.bin"
-        self._idx_fd = os.open(str(idx_path), os.O_RDONLY)
+        self._idx_fd = os.open(str(idx_path), READ_ONLY)
         idx_size = os.fstat(self._idx_fd).st_size
         self._idx_mm = mmap.mmap(self._idx_fd, idx_size, access=mmap.ACCESS_READ)
         self.bucket_ids = np.frombuffer(self._idx_mm, dtype=np.uint8, count=self.num_rows, offset=0)
@@ -532,7 +533,7 @@ class PLETableReader:
         ).reshape(n_blk, self.n_buckets)
 
         # Open ple_ngram.bin for direct pread (thread-safe, zero extra RAM copies)
-        self._bin_fd = os.open(str(self.dir / "ple_ngram.bin"), os.O_RDONLY)
+        self._bin_fd = os.open(str(self.dir / "ple_ngram.bin"), READ_ONLY)
 
         # Optional hot-bucket RAM pinning: preload hottest contiguous prefix b00..bK within ple_ram_mb
         self._pinned_raw: dict[int, bytes] = {}
@@ -582,7 +583,7 @@ class PLETableReader:
 
     def _pread_one(self, req: tuple[int, int]) -> bytes:
         row_bytes, off = req
-        return os.pread(self._bin_fd, row_bytes, off)
+        return _pread_exact(self._bin_fd, row_bytes, off)
 
     def _pread_shard_row(self, row: int) -> bytes:
         shard, local_row = divmod(row, self.rows_per_shard)
@@ -654,7 +655,7 @@ class PLETableReader:
             if len(cold_reqs) > 1 and self._io_pool is not None:
                 fetched = list(self._io_pool.map(self._pread_one, cold_reqs))
             else:
-                fetched = [os.pread(self._bin_fd, rb, off) for rb, off in cold_reqs]
+                fetched = [self._pread_one(req) for req in cold_reqs]
             for kb, s0, cnt in cold_slices:
                 bucket_raw[kb] = fetched[s0 : s0 + cnt]
 
@@ -788,7 +789,7 @@ class ColdExpertBlobStore:
             for li, meta in enumerate(layer_metas):
                 filename = meta.get("experts", {}).get("cold_file")
                 if filename:
-                    self._fds[li] = os.open(self.dir / filename, os.O_RDONLY)
+                    self._fds[li] = os.open(self.dir / filename, READ_ONLY)
                     if cache_device and os.getenv("LAMQ_SPLIT_NOCACHE") != "0":
                         self.pool.set_nocache(self._fds[li])
         except Exception:

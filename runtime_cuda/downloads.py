@@ -19,8 +19,7 @@ MODEL_REVISIONS = {
     "12.8GB": "758a177fdaba30e53cce1266504b5428290aa0c9",
 }
 DRAFTER_REPO = HF_PREFIX + "drafter"
-REVISIONS = {HF_PREFIX + size: rev for size, rev in MODEL_REVISIONS.items()}
-REVISIONS[DRAFTER_REPO] = "adac74d1cf00ed68a19a77233a62bd6dcc6c2607"
+DRAFTER_REVISION = "adac74d1cf00ed68a19a77233a62bd6dcc6c2607"
 DRAFTER_WEIGHTS = {
     "5.4GB": "mtp_4bit_5p4gb_v2.safetensors",
     "8.9GB": "mtp_4bit_8p9gb_v2.safetensors",
@@ -60,17 +59,27 @@ def download_unavailable(error):
                for client in (sys.modules.get("httpx"), sys.modules.get("httpx2")))
 
 
+def hub_request(source, revision=None, *, drafter=False):
+    """Only short names select legacy releases. A full repo ID tracks the Hub."""
+    name = str(source)
+    if not drafter and name in MODEL_REVISIONS:
+        return HF_PREFIX + name, revision or MODEL_REVISIONS[name]
+    if drafter and name in ("auto", "drafter"):
+        return DRAFTER_REPO, revision or DRAFTER_REVISION
+    return CATALOG.get(name, name), revision
+
+
 def resolve_with_hub_cache(source, resolve, *, revision=None, allow_patterns=None):
     """Use a cached Hub snapshot if the online commit lookup is unavailable."""
     try:
         return resolve(source)
     except Exception as error:
-        repo = str(source)
+        repo, revision = hub_request(source, revision)
         if not download_unavailable(error) or repo.count("/") != 1 or repo.startswith((".", "/", "~")):
             raise
         from huggingface_hub import snapshot_download
         selection = {"allow_patterns": allow_patterns} if allow_patterns is not None else {}
-        return Path(snapshot_download(repo_id=repo, revision=revision or REVISIONS.get(repo),
+        return Path(snapshot_download(repo_id=repo, revision=revision,
                                       local_files_only=True, **selection))
 
 
@@ -85,11 +94,7 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
         if revision is not None:
             raise ValueError("A revision applies only to a Hugging Face repository")
         return path
-    repo = CATALOG.get(str(path_or_repo), str(path_or_repo))
-    if repo in MODEL_REVISIONS and not drafter:
-        repo = HF_PREFIX + repo
-    elif repo in ("auto", "drafter") and drafter:
-        repo = DRAFTER_REPO
+    repo, requested = hub_request(path_or_repo, revision, drafter=drafter)
     if repo.count("/") != 1 or repo.startswith((".", "/", "~")):
         raise FileNotFoundError(f"model path does not exist: {path_or_repo}")
 
@@ -97,13 +102,12 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
 
     from huggingface_hub import HfApi, snapshot_download
 
-    requested = revision or REVISIONS.get(repo)
     hub = {} if token is None else {"token": token}
     info = HfApi().model_info(repo, revision=requested, files_metadata=True, **hub)
     if not info.sha:
         raise ValueError(f"Hugging Face returned no commit for {repo}")
     weight_name = None
-    if drafter and repo.lower() == DRAFTER_REPO.lower() and info.sha == REVISIONS[DRAFTER_REPO]:
+    if drafter and repo.lower() == DRAFTER_REPO.lower() and info.sha == DRAFTER_REVISION:
         size = str(target).rstrip("/").split("/")[-1].rsplit("-", 1)[-1]
         weight_name = DRAFTER_WEIGHTS.get(size, "mtp_4bit.safetensors")
     deepseek = repo in CATALOG.values()

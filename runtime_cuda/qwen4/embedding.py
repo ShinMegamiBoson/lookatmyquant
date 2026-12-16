@@ -33,7 +33,7 @@ class StreamingEmbedding:
         if len(buckets) != 1 or buckets[0]["fmt"] != "fp16":
             return None
 
-        file = os.fdopen(os.open(path, os.O_RDONLY), "rb", buffering=0)
+        file = path.open("rb", buffering=0)
         try:
             fd = file.fileno()
             file_size = os.fstat(fd).st_size
