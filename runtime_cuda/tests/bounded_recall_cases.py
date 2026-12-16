@@ -98,6 +98,15 @@ def check_adaptive_session(session, monkeypatch, *, opening):
     assert binary.cold_ids.tolist() == doc
     assert binary.memory_bytes()["binary_index_bytes"] == 32 * n
     assert stats["cold_token_bytes"] == 4 * n
+    assert binary.storage_tier == cfg.residual_storage_tier
+    assert stats["host_binary_bytes"] == (32 * n if cfg.qk_pq else 0)
+    assert stats["hbm_binary_bytes"] == (0 if cfg.qk_pq else 32 * n)
+    hbm = stats["hbm_binary_bytes"] + stats.get("qk_hbm_bytes", stats["qk_index_bytes"]) + stats["reverse_anchor_bytes"]
+    host = stats["host_binary_bytes"] + stats.get("qk_host_bytes", 0) + 4 * n + stats["diverse_centroid_bytes"]
+    assert stats["hbm_bytes_per_tok"] == hbm / n
+    assert stats["host_bytes_per_tok"] == host / n
+    assert stats["total_bytes_per_tok"] == (host + hbm) / n
+    assert stats["archive_bytes"] == host + hbm + stats["fixed_bytes"]
     if cfg.qk_pq:
         assert keys.head_scores and not keys._pending_queries
         assert keys.memory_breakdown()["capacity_tokens"] == keys.n_tokens == n
@@ -124,9 +133,11 @@ def check_adaptive_session(session, monkeypatch, *, opening):
     assert len(list(session.stream_answer([8, 9], max_tokens=1, stats_out=stats))) == 1
     assert not stats["recall_triggered"] and stats["recall_intervals"] == []
     assert stats["recall_hops"] == stats["recall_peaks"] == stats["recall_tokens"] == 0
+    assert stats["hbm_binary_bytes"] == stats["host_binary_bytes"] == stats["archive_bytes"] == 0
+    assert stats["hbm_bytes_per_tok"] == stats["host_bytes_per_tok"] == stats["total_bytes_per_tok"] == 0
 
 
-def pq_recall_scores(cls, array):
+def pq_recall_scores(cls, array, *, hierarchical=False):
     """Independent fits on a common fixture for comparing CPU, CUDA and Metal."""
     cfg = replace(
         parse_bounded_kv_config("recall_pq"),
@@ -135,6 +146,9 @@ def pq_recall_scores(cls, array):
         qk_pq_subspaces=2,
         qk_pq_centroids=16,
         qk_min_pages=1,
+        qk_page_tokens=32 if hierarchical else 256,
+        qk_super_page_factor=2 if hierarchical else 16,
+        qk_max_routed_pages=1 if hierarchical else 512,
         qk_top_page_fraction=0.1,
     )
     rng = np.random.default_rng(432)
@@ -163,6 +177,124 @@ def pq_recall_scores(cls, array):
 
 class ProductKeyCases:
     """Use the same calibrated inputs on every device, including CPU-only runs."""
+
+    def test_routing_limits_and_storage_presets(self):
+        for mode in (*PQ_MODES, *ADAPTIVE_MODES, "recall", "recall_multihop", "recall_diverse", "bounded"):
+            cfg = parse_bounded_kv_config(mode)
+            assert cfg.residual_storage_tier == ("host" if mode in PQ_MODES else "gpu")
+            assert (cfg.qk_super_page_factor, cfg.qk_max_routed_pages) == (16, 512)
+        cfg = parse_bounded_kv_config("recall_pq")
+        for name in ("super_page_factor", "max_routed_pages"):
+            for bad in (0, -1, 1.5, True):
+                with pytest.raises(ValueError, match=name):
+                    replace(cfg, **{"qk_" + name: bad})
+                with pytest.raises(ValueError, match=name):
+                    self.keys(cfg, **{name: bad})
+        for bad in ("disk", "GPU", None, False):
+            with pytest.raises(ValueError, match="residual_storage_tier"):
+                replace(cfg, residual_storage_tier=bad)
+        index = self.keys(cfg, super_page_factor=1, max_routed_pages=1)
+        assert index.super_page_factor == index.max_routed_pages == 1
+
+    def test_flat_routing_at_cap(self):
+        # At 131,072 tokens every page participates in the original KL vote.
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            calibration_tokens=128,
+            qk_pq_centroids=8,
+            qk_pq_subspaces=1,
+        )
+        rng = np.random.default_rng(73)
+        index = self.keys(cfg)
+        n = cfg.qk_page_tokens * cfg.qk_max_routed_pages
+        index.append(self.array(rng.standard_normal((1, n, 4), dtype=np.float32)))
+        q = self.array(rng.standard_normal((1, 5, 4), dtype=np.float32))
+        bounds = index._numpy(index.page_upper_bounds(q)).astype(np.float64)
+        z = (bounds - bounds.mean(-1, keepdims=True)) / bounds.std(-1, keepdims=True)
+        p = np.exp(2 * z)
+        p /= p.sum(-1, keepdims=True)
+        weights = (p * np.log(p * index.n_pages)).sum(-1, keepdims=True)
+        votes = (p * weights).sum((0, 1))
+        count = int(np.ceil(index.n_pages * cfg.qk_top_page_fraction))
+        expected = np.sort(np.argsort(-votes)[:count])
+        pages = index._route({0: q})
+        np.testing.assert_array_equal(index._numpy(pages), expected)
+        view = index._pool_view(32)
+        all_pages = index._arange(index.n_pages)
+        full = view._score_pages(0, q, all_pages, index._fetch(all_pages))
+        routed = view._score_pages(0, q, pages, index._fetch(pages))
+        cols = np.isin(np.arange(n // 32) // 8, expected)
+        np.testing.assert_array_equal(index._numpy(routed)[:, cols], index._numpy(full)[:, cols])
+
+    @pytest.mark.parametrize("factor, cap, parents", [(16, 512, 41), (4, 3, 128)])
+    def test_hierarchical_routing_and_incremental_boxes(self, monkeypatch, factor, cap, parents):
+        # Small pages exercise the default 512-page cap and three midpoint chunks.
+        cfg = replace(
+            parse_bounded_kv_config("recall_pq"),
+            calibration_tokens=128,
+            sink_skip=35,
+            qk_page_tokens=32,
+            qk_pq_centroids=16,
+            qk_pq_subspaces=2,
+        )
+        index = self.keys(cfg, super_page_factor=factor, max_routed_pages=cap)
+        p = index.page_tokens
+        n, width = 2608 * p + 15, 16
+        rng = np.random.default_rng(107)
+        keys = rng.standard_normal((2, n, 4), dtype=np.float32)
+        query = rng.standard_normal((2, 1, 4), dtype=np.float32)
+        keys[:, : cfg.sink_skip] = 1000 * query
+        keys[:, -2] = 50 * query[:, 0]
+        read = index._numpy
+        start = 0
+        for end in (137, 229, 2 * factor * p - 3, 2 * factor * p + 5, 4 * factor * p + 7, n - 5, n):
+            index.append(self.array(keys[:, start:end]))
+            start = end
+            assert index.n_tokens == end
+            assert index.n_super == (index.n_pages + factor - 1) // factor
+            for pages, groups, op in (
+                (index.k_min, index.super_k_min, np.minimum),
+                (index.k_max, index.super_k_max, np.maximum),
+            ):
+                assert groups.shape[1] == (pages.shape[1] + factor - 1) // factor
+                expected = op.reduceat(read(pages)[:, : index.n_pages], np.arange(0, index.n_pages, factor), axis=1)
+                np.testing.assert_array_equal(read(groups)[:, : index.n_super], expected)
+        router = sum(a.nbytes for a in (index.k_min, index.k_max, index.super_k_min, index.super_k_max))
+        report = index.memory_breakdown()
+        assert report["hbm_router_bytes"] == router == index.memory_bytes()["qk_hbm_bytes"]
+        assert report["hbm_bytes_per_tok"] == router / n
+        assert index.memory_bytes()["qk_index_bytes"] == router + report["host_pq_bytes"] + report["fixed_bytes"]
+
+        stages = []
+        vote = index._vote
+
+        def record(projected, lower, upper, count):
+            stages.append((lower.shape[1], count))
+            return vote(projected, lower, upper, count)
+
+        monkeypatch.setattr(index, "_vote", record)
+        projected = index._project_queries(self.array(query))
+        pages = index._route(projected)
+        assert len(stages) == 2 and stages[0] == (index.n_super, parents)
+        assert stages[1][1] == cap and cap < stages[1][0] <= parents * factor
+        chosen = read(pages)
+        assert len(chosen) == cap and np.all(np.diff(chosen) > 0)
+        assert chosen[0] >= 1 and chosen[-1] == (n - 2) // p
+        view = index._pool_view(width)
+        q = projected[0]
+        scores = read(view._score_pages(0, q, pages, index._fetch(pages)))
+        assert scores.shape == (2, (n + width - 1) // width)
+        assert np.isfinite(scores).all() and np.all(scores.argmax(1) == (n - 2) // width)
+        assert np.all(scores[:, : cfg.sink_skip // width] == scores.min(1, keepdims=True))
+        columns = np.arange(scores.shape[1]) * width // p
+        routed = np.isin(columns, chosen)
+        all_pages = index._arange(index.n_pages)
+        full = read(view._score_pages(0, q, all_pages, index._fetch(all_pages)))
+        np.testing.assert_array_equal(scores[:, routed], full[:, routed])
+        background = ~routed & (columns >= 1)
+        mids = (index._float(index.k_min[:, 1 : index.n_pages]) + index._float(index.k_max[:, 1 : index.n_pages])) / 2
+        expected = read(q @ mids.swapaxes(1, 2))[:, 0]
+        np.testing.assert_allclose(scores[:, background], expected[:, columns[background] - 1], atol=1e-5)
 
     def test_pq_emeans(self):
         rng = np.random.default_rng(37)
@@ -244,7 +376,7 @@ class ProductKeyCases:
         read = index._numpy
         report, sizes = index.memory_breakdown(), index.memory_bytes()
         assert report["capacity_tokens"] == report["n_tokens"] == n
-        assert report["hbm_router_bytes"] == h * index.n_pages * d * 4
+        assert report["hbm_router_bytes"] == h * (index.n_pages + index.n_super) * d * 4
         assert report["host_pq_bytes"] == (h * n * 10 if tier == "host" else 0)
         assert report["hbm_pq_bytes"] + report["host_pq_bytes"] == h * n * 10
         assert report["fixed_bytes"] == h * d * (1 + d + cfg.qk_pq_centroids) * 4

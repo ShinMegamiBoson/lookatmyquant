@@ -220,10 +220,11 @@ def test_adaptive_cuda_matches_cpu():
         def session(arch, cfg, projections=None):
             return BoundedRecallSessionTorch(tiny(arch, "cuda"), Tokenizer(), cfg, projections)
 
-    expected = pq_recall_scores(br.CompactNoPEKeyIndexTorch, torch.tensor)
-    actual = pq_recall_scores(br.CompactNoPEKeyIndexTorch, CUDA.array)
-    for a, b in zip(actual, expected, strict=True):
-        np.testing.assert_allclose(a, b, rtol=4e-3, atol=0.01)
+    for hierarchical in (False, True):
+        expected = pq_recall_scores(br.CompactNoPEKeyIndexTorch, torch.tensor, hierarchical=hierarchical)
+        actual = pq_recall_scores(br.CompactNoPEKeyIndexTorch, CUDA.array, hierarchical=hierarchical)
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(a, b, rtol=4e-3, atol=0.01)
 
     cpu, gpu = TestCompactRecall(), CUDA()
     for mode in ADAPTIVE_MODES:
@@ -448,6 +449,124 @@ def test_hadamard_seed_and_bits():
     expected = ((h[:128] * signs[1]) @ h * signs[0]).T[:217]
     assert torch.equal(expected, torch.tensor(double_hadamard_basis_np(217)))
     assert pack_signs(torch.tensor([[1, -1, -1, -1, 1, -1, -1, -1]])).item() == 17
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_host_residual_exact_streaming(device):
+    # Four blocks force both staging slots to be reused. The sink covers the
+    # entire first transfer and part of the first span in the next transfer.
+    n, skip = 3 * 32768 + 53, 32768 + 19
+    cfg = BoundedKVConfig(span_size=256, sink_skip=skip, residual_storage_tier="host")
+    p = br.Projection(0, torch.zeros(128, device=device), torch.eye(128, device=device))
+    host = ResidualBinaryIndexTorch(cfg, (p, p))
+    resident = ResidualBinaryIndexTorch(cfg, (p, p), storage_tier="gpu")
+    host.reserve(n, device=device)
+    assert host._packed.shape == (2, n, 16) and host._packed.is_contiguous()
+    assert host._packed.device.type == "cpu" and host._packed.dtype == torch.uint8
+    assert host._packed.is_pinned() == (device == "cuda")
+    stream = host._copy_stream
+    assert (stream is not None) == (device == "cuda")
+    gen = torch.Generator(device=device).manual_seed(104)
+    codes = torch.randint(256, (2, n, 16), dtype=torch.uint8, generator=gen, device=device)
+    # An exact match just inside the sink must never compete with the needle.
+    codes[:, skip - 1] = codes[:, -2]
+    for start in range(0, n, 8191):
+        x = br.unpack_signs(codes[:, start : start + 8191])
+        ids = range(start, start + x.size(1))
+        for index in (resident, host):
+            index.append(ids, x)
+
+    binary = codes[:, [-2, n // 2]]
+    dense = br.unpack_signs(binary) / cfg.bits**0.5
+    dense[:, 1] = torch.randn((2, cfg.bits), device=device, generator=gen)
+    for width in (16, 32, 64, 128, 256):
+        actual = host._pool_view(width)
+        reference = resident._pool_view(width)
+        assert actual._copy_stream is stream
+        for query in (dense, dense.bfloat16(), binary):
+            joint = host.span_maxima(query, width)
+            expected = torch.cat([reference._maxima(q, i, skip) for i, q in enumerate(query)])
+            assert joint.shape == (4, (n + width - 1) // width)
+            assert joint.dtype == torch.float32
+            assert torch.isneginf(joint[:, : skip // width]).all()
+            assert torch.isfinite(joint[:, skip // width :]).all()
+            assert joint[::2].argmax(1).tolist() == [(n - 2) // width] * 2
+            atol = 0 if query.dtype == torch.uint8 else 1e-4
+            torch.testing.assert_close(joint, expected, atol=atol, rtol=0)
+            torch.testing.assert_close(actual._maxima(query[1], 1, skip), expected[2:], atol=atol, rtol=0)
+            if query.dtype == torch.uint8:
+                assert joint[::2, -1].tolist() == [1, 1]
+    mixed = (dense[0], binary[1])
+    torch.testing.assert_close(host.span_maxima(mixed), resident.span_maxima(mixed), atol=1e-4, rtol=0)
+    eligible = torch.ones(host.spans, device=device, dtype=torch.bool)
+    for queries in (mixed, (dense[0, 0], binary[1, 0])):
+        torch.testing.assert_close(
+            host.score_spans(queries, eligible), resident.score_spans(queries, eligible), atol=1e-4, rtol=0
+        )
+    assert host._copy_stream is stream
+    assert torch.equal(torch.stack(host.codes), codes.cpu())
+    assert torch.equal(host._pages[-1][1], codes[1, -53:].cpu())
+    assert torch.equal(host._seed_codes([0, host.spans - 1], 0), resident._seed_codes([0, host.spans - 1], 0))
+    for index in (host, resident):
+        info = index.memory_breakdown()
+        assert info["capacity_tokens"] == info["n_tokens"] == n
+        assert info["hbm_router_bytes"] == 0
+        assert info["host_binary_bytes"] == (32 * n if index is host else 0)
+        assert info["hbm_binary_bytes"] == (0 if index is host else 32 * n)
+        assert info["hbm_bytes_per_tok"] == (0 if index is host else 32)
+        assert info["host_bytes_per_tok"] == (36 if index is host else 4)
+        assert info["total_bytes_per_tok"] == 36
+        assert index.memory_bytes()["binary_index_bytes"] == 32 * n
+
+
+def test_host_residual_growth_and_calibration():
+    with pytest.raises(ValueError, match="storage_tier"):
+        ResidualBinaryIndexTorch(CFG, storage_tier="disk")
+    host = ResidualBinaryIndexTorch(CFG, storage_tier="host")
+    with pytest.raises(ValueError):
+        host.reserve(-1)
+    host.reserve(40)
+    assert host._packed is None
+    x = torch.randn(67, 64)
+    host.append(range(39), (x[:39], x[:39]))
+    assert host._packed.shape == (2, 40, 16)
+    prefix = torch.stack(host.codes)
+    host.append(range(39, 67), (x[39:], x[39:]))
+    assert host.memory_breakdown()["capacity_tokens"] == 80
+    assert host.memory_breakdown()["host_binary_bytes"] == 80 * 32
+    assert torch.equal(prefix, torch.stack(host.codes)[:, :39])
+    host.reserve(200)
+    assert host._packed.shape == (2, 200, 16)
+    assert all(x.shape == (67, 16) for x in host.codes)
+    assert torch.equal(host._seed_codes([0, 1], 0), host.codes[0][:6])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires an NVIDIA device")
+def test_host_residual_cross_stream_reuse():
+    # The writer, transfer stream, and readers must agree without a host read
+    # or device-wide synchronization between appending and launching the scans.
+    n = 4 * 32768 + 9
+    index = ResidualBinaryIndexTorch(storage_tier="host")
+    index.reserve(n, device="cuda")
+    writer = torch.cuda.current_stream()
+    readers = [torch.cuda.Stream() for _ in range(2)]
+    q = torch.randint(256, (2, 2, 16), dtype=torch.uint8, device="cuda")
+    for reader in readers:
+        reader.wait_stream(writer)
+    codes = torch.randint(256, (2, n, 16), dtype=torch.uint8, device="cuda")
+    positions = [32768 + 1, n - 1]
+    codes[:, positions] = q
+    index._store(codes)
+    results = []
+    for reader in readers:
+        with torch.cuda.stream(reader):
+            results.append(index.span_maxima(q, 32))
+            results.append(index.span_maxima(q, 32))
+    for reader in readers:
+        writer.wait_stream(reader)
+    for result in results:
+        assert result.argmax(1).tolist() == [i // 32 for i in positions] * 2
+        assert torch.equal(result, results[0])
 
 
 def test_paged_index_and_recent():

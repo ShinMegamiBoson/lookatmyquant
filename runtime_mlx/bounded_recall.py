@@ -264,6 +264,8 @@ def emeans_pq_fit_mlx(x, num_subspaces, num_centroids=256, *, steps=8, seed=42):
 
 
 class CompactNoPEKeyIndexMLX(_MLXOps, CompactNoPEKeyIndex):
+    _float16 = mx.float16
+    _empty = staticmethod(mx.empty)
     _min = staticmethod(mx.min)
     _minimum = staticmethod(mx.minimum)
     _arange = staticmethod(mx.arange)
@@ -308,20 +310,15 @@ class CompactNoPEKeyIndexMLX(_MLXOps, CompactNoPEKeyIndex):
         adjacent = mx.where(increase, bits + 1, bits - 1).view(mx.float16)
         return mx.where(inward, adjacent, half)
 
-    def _allocate(self, size, pages):
+    def _allocate(self, size):
         # Both storage tiers use the same unified memory on Apple Silicon.
         shape = (size, self.active_kv_heads)
         codes = mx.empty((*shape, self.pq_subspaces), mx.uint8)
         scales = mx.empty(shape, mx.float16)
-        bounds = (self.active_kv_heads, pages, self.rank)
-        lower, upper = mx.empty(bounds, mx.float16), mx.empty(bounds, mx.float16)
         if self.n_tokens:
             codes[: self.n_tokens] = self.codes[: self.n_tokens]
             scales[: self.n_tokens] = self.scales[: self.n_tokens]
-            lower[:, : self.n_pages] = self.k_min[:, : self.n_pages]
-            upper[:, : self.n_pages] = self.k_max[:, : self.n_pages]
         self.codes, self.scales = codes, scales
-        self.k_min, self.k_max = lower, upper
 
     def _write_codes(self, low, start, end):
         h, m, k, d = self.codebooks.shape

@@ -454,6 +454,7 @@ def _lut_maxima(lut, codes, scales, invalid, page, width):
 
 
 class CompactNoPEKeyIndexTorch(_TorchOps, CompactNoPEKeyIndex):
+    _float16 = torch.float16
     _min = staticmethod(torch.amin)
     _minimum = staticmethod(torch.minimum)
     _bound_product = staticmethod(torch.bmm)
@@ -492,7 +493,10 @@ class CompactNoPEKeyIndexTorch(_TorchOps, CompactNoPEKeyIndex):
         direction = torch.full_like(half, torch.inf if upper else -torch.inf)
         return torch.where(inward, torch.nextafter(half, direction), half)
 
-    def _allocate(self, size, pages):
+    def _empty(self, shape, dtype):
+        return torch.empty(shape, dtype=dtype, device=self.codebooks.device)
+
+    def _allocate(self, size):
         device = self.codebooks.device
         self._pinned = self.storage_tier == "host" and device.type == "cuda"
         storage = {
@@ -502,17 +506,11 @@ class CompactNoPEKeyIndexTorch(_TorchOps, CompactNoPEKeyIndex):
         shape = (size, self.active_kv_heads)
         codes = torch.empty(*shape, self.pq_subspaces, dtype=torch.uint8, **storage)
         scales = torch.empty(*shape, dtype=torch.float16, **storage)
-        bounds = (self.active_kv_heads, pages, self.rank)
-        lower = torch.empty(bounds, device=device, dtype=torch.float16)
-        upper = torch.empty_like(lower)
         if self.n_tokens:
             self._wait_for_host()
             codes[: self.n_tokens].copy_(self.codes[: self.n_tokens])
             scales[: self.n_tokens].copy_(self.scales[: self.n_tokens])
-            lower[:, : self.n_pages].copy_(self.k_min[:, : self.n_pages])
-            upper[:, : self.n_pages].copy_(self.k_max[:, : self.n_pages])
         self.codes, self.scales = codes, scales
-        self.k_min, self.k_max = lower, upper
 
     def _wait_for_host(self):
         if self._ready is not None:
@@ -555,11 +553,185 @@ class ReverseAnchorIndexTorch(_TorchOps, ReverseAnchorIndex):
     pass
 
 
+_RESIDUAL_CHUNK = 32768
+
+
+class _PackedPages:
+    """Expose the packed host tensor as pages without duplicating its storage."""
+
+    def __init__(self, data, length, page_size):
+        self.data, self.length, self.page_size = data, length, page_size
+        self.ready = None
+
+    def wait(self):
+        if self.ready is not None:
+            self.ready.synchronize()
+            self.ready = None
+
+    def __len__(self):
+        return math.ceil(self.length / self.page_size)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        self.wait()
+        start = i * self.page_size
+        return self.data[:, start : min(start + self.page_size, self.length)].unbind()
+
+
 class ResidualBinaryIndexTorch(_TorchOps, BinaryIndex):
     _fit = staticmethod(fit_projection)
     _sync = staticmethod(_sync)
     _pack_signs = staticmethod(pack_signs)
     _normalize = staticmethod(partial(F.normalize, dim=-1))
+    _packed = _copy_stream = None
+    _reserved = 0
+
+    def _binary_bytes(self):
+        return self._packed.nbytes if self._packed is not None else super()._binary_bytes()
+
+    @property
+    def codes(self):
+        if self.storage_tier == "gpu":
+            return super().codes
+        if not self.n_tokens:
+            return ()
+        self._pages.wait()
+        return self._packed[:, : self.n_tokens].unbind()
+
+    def reserve(self, n_tokens, *, device=None):
+        """Reserve host storage now, or defer until the compute device is known."""
+        if n_tokens < 0:
+            raise ValueError("Expected a nonnegative archive length")
+        if self.storage_tier != "host":
+            return
+        self._reserved = max(self._reserved, n_tokens)
+        if self._packed is not None:
+            device = self._copy_stream.device if self._copy_stream is not None else self._packed.device
+        elif device is None and self.projections:
+            device = self.projections[0].matrix.device
+        if device is not None:
+            self._ensure_capacity(n_tokens, torch.device(device))
+
+    def _ensure_capacity(self, end, device):
+        if end <= self._capacity:
+            return
+        size = max(end, len(self._ids), self._reserved, 2 * self._capacity)
+        pinned = device.type == "cuda"
+        data = torch.empty(2, size, self.cfg.bits // 8, dtype=torch.uint8, device="cpu", pin_memory=pinned)
+        if pinned and self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(device=device)
+        if self.n_tokens:
+            self._pages.wait()
+            data[:, : self.n_tokens].copy_(self._packed[:, : self.n_tokens])
+        self._packed, self._capacity = data, size
+        self._pages = _PackedPages(data, self.n_tokens, self.page_size)
+
+    def _store(self, codes):
+        if self.storage_tier == "gpu":
+            return super()._store(codes)
+        start, end = self.n_tokens, self.n_tokens + len(codes[0])
+        if start == end:
+            return
+        device = codes[0].device
+        self._ensure_capacity(end, device)
+        pinned = self._copy_stream is not None
+        if pinned:
+            writer = torch.cuda.current_stream(device)
+            if self._pages.ready is not None:
+                writer.wait_event(self._pages.ready)
+        for i, tap in enumerate(codes):
+            self._packed[i, start:end].copy_(tap.contiguous(), non_blocking=pinned)
+        if pinned:
+            self._pages.ready = writer.record_event()
+        self.n_tokens = self._pages.length = end
+
+    def _seed_codes(self, seeds, scale):
+        codes = super()._seed_codes(seeds, scale)
+        return codes.to(self._copy_stream.device) if self._copy_stream is not None else codes
+
+    def _chunks(self, taps, device):
+        """Prefetch one block while the compute stream scores the preceding block."""
+        src = self._packed[taps, : self.n_tokens]
+        starts = range(0, self.n_tokens, _RESIDUAL_CHUNK)
+        transfer = self._copy_stream
+        if transfer is None or device.type != "cuda":
+            self._pages.wait()
+            for start in starts:
+                yield start, src[:, start : start + _RESIDUAL_CHUNK]
+            return
+
+        compute = torch.cuda.current_stream(device)
+        if self._pages.ready is not None:
+            transfer.wait_event(self._pages.ready)
+        slots = min(2, len(starts))
+        with torch.cuda.stream(transfer):
+            buffers = torch.empty(
+                slots, len(src), min(self.n_tokens, _RESIDUAL_CHUNK), src.size(-1), device=device, dtype=src.dtype
+            )
+        # record_stream protects the allocation after the scan. Within the scan,
+        # consumed protects each slot from being refilled while still in use.
+        buffers.record_stream(compute)
+        ready = [torch.cuda.Event() for _ in range(slots)]
+        consumed = [torch.cuda.Event() for _ in range(slots)]
+
+        def stage(i):
+            slot, start = i % slots, starts[i]
+            length = min(_RESIDUAL_CHUNK, self.n_tokens - start)
+            block = buffers[slot, :, :length]
+            with torch.cuda.stream(transfer):
+                if i >= slots:
+                    transfer.wait_event(consumed[slot])
+                for dst, tap in zip(block, src, strict=True):
+                    dst.copy_(tap[start : start + length], non_blocking=True)
+                transfer.record_event(ready[slot])
+            return block
+
+        block = stage(0)
+        for i, start in enumerate(starts):
+            slot = i % slots
+            following = stage(i + 1) if i + 1 < len(starts) else None
+            compute.wait_event(ready[slot])
+            yield start, block
+            if i + slots < len(starts):
+                compute.record_event(consumed[slot])
+            block = following
+
+    @torch.no_grad()
+    def _search(self, q, taps, sink_skip):
+        """Scan every sign code, pooling only after masking individual sink tokens."""
+        width = self.span_size
+        binary = q.dtype == torch.uint8
+        if binary:
+            q = unpack_signs(q, torch.bfloat16 if q.is_cuda else torch.float32)
+        else:
+            q = q.float()
+        divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
+        if q.ndim == 2:
+            q = q.unsqueeze(1)
+        output = q.new_empty(q.size(0) * q.size(1), math.ceil(self.n_tokens / width), dtype=torch.float32)
+        if not self.n_tokens:
+            return output
+        for start, packed in self._chunks(taps, q.device):
+            sim = q @ unpack_signs(packed, q.dtype).transpose(1, 2)
+            col, offset = divmod(start, width)
+            maxima = self._pool(sim.div_(divisor), width, skip=max(0, sink_skip - start), offset=offset)
+            # Standard widths divide the transfer size. Join a split span for custom widths.
+            if offset:
+                maxima[:, 0] = torch.maximum(maxima[:, 0], output[:, col])
+            output[:, col : col + maxima.size(1)].copy_(maxima)
+            del sim
+        return output
+
+    def _joint_maxima(self, queries, sink_skip):
+        if self.storage_tier == "host" and all(q.shape == queries[0].shape for q in queries):
+            q = queries if torch.is_tensor(queries) else torch.stack(tuple(queries))
+            return self._search(q, slice(0, len(q)), sink_skip)
+        return super()._joint_maxima(queries, sink_skip)
 
     @staticmethod
     def _dense(q):
@@ -587,6 +759,8 @@ class ResidualBinaryIndexTorch(_TorchOps, BinaryIndex):
         return pack_signs(proj.whiten(x.float()))
 
     def _maxima(self, query, i, sink_skip=0):
+        if self.storage_tier == "host":
+            return self._search(query.unsqueeze(0), slice(i, i + 1), sink_skip)
         binary = query.dtype == torch.uint8
         q = unpack_signs(query, torch.bfloat16 if query.is_cuda else torch.float32) if binary else query.float()
         divisor = self.cfg.bits if binary else math.sqrt(self.cfg.bits)
@@ -597,6 +771,11 @@ class ResidualBinaryIndexTorch(_TorchOps, BinaryIndex):
         return torch.cat(reduced, -1).float()
 
     def score_spans(self, queries, eligible):
+        if self.storage_tier == "host":
+            queries = tuple(queries)
+            counts = [1 if q.ndim == 1 else len(q) for q in queries]
+            rows = self._joint_maxima(queries, 0).split(counts)
+            return sum(span_scores(x, eligible, self.cfg.tau) for x in rows)
         return sum(span_scores(self._maxima(q, i), eligible, self.cfg.tau) for i, q in enumerate(queries))
 
     def _rank(self, queries, eligible, count):
@@ -1531,6 +1710,11 @@ class BoundedRecallSessionTorch(RecallSession):
         # Keep the caller's chunk boundaries. BoundedCacheTorch.step handles
         # the additional splits needed for centroid flushes within each chunk.
         return self._chunks(ids, size, self.cache.position)
+
+    def archive(self, token_ids, chunk_size=512):
+        if len(token_ids) and self.cfg.residual_storage_tier == "host":
+            self.index.reserve(len(self.index.cold_ids) + len(token_ids), device=self.cache.device)
+        return super().archive(token_ids, chunk_size)
 
     @torch.no_grad()
     def _capture_chunk(self, cache, part, observe):

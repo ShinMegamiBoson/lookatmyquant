@@ -1073,14 +1073,18 @@ class _SpanIndex:
 class BinaryIndex(_SpanIndex):
     """Keep completed pages immutable. Only the current page grows during archiving."""
 
-    def __init__(self, cfg=None, projections=None, *, taps=(0, 1), document_start=0):
+    def __init__(self, cfg=None, projections=None, *, taps=(0, 1), document_start=0, storage_tier: str | None = None):
         self.cfg = cfg or BoundedKVConfig()
+        if storage_tier is not None and storage_tier != self.cfg.residual_storage_tier:
+            self.cfg = replace(self.cfg, residual_storage_tier=storage_tier)
+        self.storage_tier = self.cfg.residual_storage_tier
         self.projections = projections
         self.taps = taps if projections is None else tuple(p.layer for p in projections)
         self.span_size = self.cfg.span_size
         self.page_size = max(1, BLOCK // self.span_size) * self.span_size
         self._ids = array("i")
         self._pages = []
+        self.n_tokens = self._capacity = 0
         self._pending = [[], []]
         self._buffered = 0
         self.zca_fit_ms = 0.0
@@ -1101,6 +1105,9 @@ class BinaryIndex(_SpanIndex):
     def spans(self):
         return math.ceil(len(self._ids) / self.span_size)
 
+    def _binary_bytes(self):
+        return sum(x.nbytes for page in self._pages for x in page)
+
     def memory_bytes(self):
         centers = 0
         if self.cfg.diverse_blocks:
@@ -1108,10 +1115,32 @@ class BinaryIndex(_SpanIndex):
             if self._partial_centers is not None:
                 centers += self._partial_centers.nbytes
         return {
-            "binary_index_bytes": sum(x.nbytes for page in self._pages for x in page),
+            "binary_index_bytes": self._binary_bytes(),
             "diverse_centroid_bytes": centers,
             "cold_token_bytes": self.cold_ids.nbytes,
             "projection_bytes": sum(p.mean.nbytes + p.matrix.nbytes for p in self.projections or ()),
+        }
+
+    def memory_breakdown(self):
+        """Count allocated codes by logical tier, including on unified memory."""
+        sizes = self.memory_bytes()
+        binary = sizes["binary_index_bytes"]
+        host = binary if self.storage_tier == "host" else 0
+        hbm = binary - host
+        cold = host + sizes["cold_token_bytes"] + sizes["diverse_centroid_bytes"]
+        partial = self._partial.nbytes if self.cfg.diverse_blocks and self._partial is not None else 0
+        n = max(1, self.n_tokens)
+        return {
+            **sizes,
+            "hbm_router_bytes": 0,
+            "host_binary_bytes": host,
+            "hbm_binary_bytes": hbm,
+            "fixed_bytes": sizes["projection_bytes"] + partial,
+            "hbm_bytes_per_tok": hbm / n,
+            "host_bytes_per_tok": cold / n,
+            "total_bytes_per_tok": (hbm + cold) / n,
+            "n_tokens": self.n_tokens,
+            "capacity_tokens": self._capacity,
         }
 
     def _encode(self, residuals):
@@ -1121,6 +1150,9 @@ class BinaryIndex(_SpanIndex):
             self._append_centers(dense)
         else:
             codes = tuple(self._pack(p, h) for p, h in zip(self.projections, residuals, strict=True))
+        self._store(codes)
+
+    def _store(self, codes):
         start = 0
         while start < len(codes[0]):
             if not self._pages or len(self._pages[-1][0]) == self.page_size:
@@ -1131,6 +1163,8 @@ class BinaryIndex(_SpanIndex):
                 page[i] = self._cat([page[i], x[start:end]])
             self._realize(*page)
             start = end
+        self.n_tokens += start
+        self._capacity = self.n_tokens
 
     def _append_centers(self, dense):
         size = self.cfg.block_size
@@ -1168,7 +1202,7 @@ class BinaryIndex(_SpanIndex):
         return np.stack(blocks, axis=1)
 
     def demand(self, queries, eligible):
-        maxima = self._cat([self._maxima(q, i, self.sink_skip) for i, q in enumerate(queries)])
+        maxima = self._joint_maxima(queries, self.sink_skip)
         scores = self._scores(maxima, eligible)
         self._realize(maxima, scores)
         block = _block_demand(
@@ -1177,11 +1211,23 @@ class BinaryIndex(_SpanIndex):
         query = tuple(self._numpy(self._dense(q)) for q in queries)
         return block, self._numpy(scores), query
 
+    def _joint_maxima(self, queries, sink_skip):
+        return self._cat([self._maxima(q, i, sink_skip) for i, q in enumerate(queries)])
+
+    def _pool_view(self, width):
+        if width <= 0:
+            raise ValueError("Expected a positive scan width")
+        self.finalize_calibration()
+        return super()._pool_view(width)
+
+    def span_maxima(self, queries, width=32):
+        """Return rows in tap order, excluding the opening sink from the maxima."""
+        return self._pool_view(width)._joint_maxima(queries, self.sink_skip)
+
     def _maxima_batches(self, queries):
-        sample = self._pages[0][0] if self._pages else None
-        step = max(1, self._chunk_limit(sample) // max(self.spans, min(len(self._ids), self.page_size), 1))
+        step = max(1, self._chunk_limit(queries[0]) // max(self.spans, min(self.n_tokens, self.page_size), 1))
         if sum(map(len, queries)) <= step:
-            yield self._cat([self._maxima(q, i, self.sink_skip) for i, q in enumerate(queries)])
+            yield self._joint_maxima(queries, self.sink_skip)
             return
         for i, q in enumerate(queries):
             for start in range(0, len(q), step):
@@ -1405,14 +1451,29 @@ def pq_schedule(shape, m, k, steps):
 
 
 class CompactNoPEKeyIndex(NoPEKeyIndex):
-    """Search low-rank product codes using per-page bounds on the unquantized keys."""
+    """Route queries through nested bounding boxes before reading product codes."""
 
-    def __init__(self, cfg, owners=(0,), *, document_start=0):
+    def __init__(
+        self,
+        cfg,
+        owners=(0,),
+        *,
+        document_start=0,
+        super_page_factor: int | None = None,
+        max_routed_pages: int | None = None,
+    ):
+        if super_page_factor is not None:
+            cfg = replace(cfg, qk_super_page_factor=super_page_factor)
+        if max_routed_pages is not None:
+            cfg = replace(cfg, qk_max_routed_pages=max_routed_pages)
         super().__init__(cfg, owners, document_start=document_start)
         self.all_groups = self.groups
         self.rank = cfg.qk_rank
         self.pq_subspaces = cfg.qk_pq_subspaces
         self.page_size = self.page_tokens = cfg.qk_page_tokens
+        self.super_page_factor = cfg.qk_super_page_factor
+        self.max_routed_pages = cfg.qk_max_routed_pages
+        self.k_min = self.k_max = self.super_k_min = self.super_k_max = None
         self.storage_tier = cfg.qk_storage_tier
         self._pending_queries = {}
         self._slices, self.active_heads, self.head_scores = {}, {}, {}
@@ -1422,6 +1483,10 @@ class CompactNoPEKeyIndex(NoPEKeyIndex):
     @property
     def n_pages(self):
         return math.ceil(self.n_tokens / self.page_tokens)
+
+    @property
+    def n_super(self):
+        return math.ceil(self.n_pages / self.super_page_factor)
 
     def reserve(self, n_tokens):
         """Defer allocation until calibration determines the retained head count."""
@@ -1532,8 +1597,40 @@ class CompactNoPEKeyIndex(NoPEKeyIndex):
     def _ensure_capacity(self, end):
         if end > self._capacity:
             size = max(end, self._reserved, 2 * self._capacity)
-            self._allocate(size, math.ceil(size / self.page_tokens))
+            self._allocate(size)
+            pages = math.ceil(size / self.page_tokens)
+            supers = math.ceil(pages / self.super_page_factor)
+
+            def grow(old, used, capacity):
+                bounds = self._empty((self.active_kv_heads, capacity, self.rank), self._float16)
+                if used:
+                    bounds[:, :used] = old[:, :used]
+                return bounds
+
+            self.k_min = grow(self.k_min, self.n_pages, pages)
+            self.k_max = grow(self.k_max, self.n_pages, pages)
+            self.super_k_min = grow(self.super_k_min, self.n_super, supers)
+            self.super_k_max = grow(self.super_k_max, self.n_super, supers)
             self._capacity = size
+
+    def _update_supers(self, first):
+        # A joined page already encloses its previous keys. Only its siblings
+        # preceding the append need the old super-page endpoint.
+        factor = self.super_page_factor
+        group, offset = divmod(first, factor)
+        for pages, target, reduce, merge, fill in (
+            (self.k_min, self.super_k_min, self._min, self._minimum, math.inf),
+            (self.k_max, self.super_k_max, self._max, self._maximum, -math.inf),
+        ):
+            touched = pages[:, first : self.n_pages]
+            if group + 1 == self.n_super:
+                values = reduce(touched, 1)[:, None, :]
+            else:
+                block = self._pad(touched.swapaxes(1, 2), offset, -self.n_pages % factor, fill)
+                values = reduce(block.reshape(len(pages), self.rank, -1, factor), -1).swapaxes(1, 2)
+            if offset:
+                values[:, 0] = merge(values[:, 0], target[:, group])
+            target[:, group : self.n_super] = values
 
     def _store(self, low):
         start, length = self.n_tokens, low.shape[1]
@@ -1552,13 +1649,14 @@ class CompactNoPEKeyIndex(NoPEKeyIndex):
                 values[:, 0] = merge(values[:, 0], target[:, page])
             target[:, page : page + values.shape[1]] = values
         self.n_tokens = end
-        self._realize(self.codes, self.scales, self.k_min, self.k_max)
+        self._update_supers(page)
+        self._realize(self.codes, self.scales, self.k_min, self.k_max, self.super_k_min, self.super_k_max)
 
     def memory_breakdown(self):
         """Allocated payload bytes, with logical placement on unified memory or CPU."""
         router = pq = books = parameters = 0
         if self.means:
-            router = self.k_min.nbytes + self.k_max.nbytes
+            router = sum(x.nbytes for x in (self.k_min, self.k_max, self.super_k_min, self.super_k_max))
             pq = self.codes.nbytes + self.scales.nbytes
             books = self.codebooks.nbytes
             parameters = self._basis.nbytes + self._mean.nbytes
@@ -1604,40 +1702,75 @@ class CompactNoPEKeyIndex(NoPEKeyIndex):
             projected[o] = self._rotate(self._float(q), self.rotations[o])
         return projected
 
+    def _bounds(self, q_low, lower, upper):
+        q = self._float(q_low)
+        bounds = self._bound_product(self._clip(q, 0, math.inf), self._float(upper).swapaxes(1, 2))
+        return bounds + self._bound_product(self._clip(q, -math.inf, 0), self._float(lower).swapaxes(1, 2))
+
     def page_upper_bounds(self, q_low, owner=None):
         """Maximize each query over the FP16 box enclosing each page's projected keys."""
         s = slice(None) if owner is None else self._slices[owner]
         first = self.n_pages if self.n_tokens <= self.sink_skip else self.sink_skip // self.page_tokens
-        upper = self._float(self.k_max[s, first : self.n_pages])
-        lower = self._float(self.k_min[s, first : self.n_pages])
-        q = self._float(q_low)
-        bounds = self._bound_product(self._clip(q, 0, math.inf), upper.swapaxes(1, 2))
-        bounds = bounds + self._bound_product(self._clip(q, -math.inf, 0), lower.swapaxes(1, 2))
+        bounds = self._bounds(q_low, self.k_min[s, first : self.n_pages], self.k_max[s, first : self.n_pages])
         return self._pad(bounds, first, 0, -math.inf) if first else bounds
 
-    def _route(self, projected):
-        n = self.n_pages
-        count = min(n, max(self.cfg.qk_min_pages, math.ceil(n * self.cfg.qk_top_page_fraction)))
-        first = self.sink_skip // self.page_tokens
-        if count == n or self.n_tokens <= self.sink_skip:
-            return self._arange(count)
-        if count >= n - first:
-            return self._arange(n - first) + first
+    def _vote(self, projected, lower, upper, count):
+        """Rank boxes by the same KL-weighted votes at both levels."""
+        size = lower.shape[1]
+        if count >= size:
+            return self._arange(size)
         votes = 0
         batches = projected.items()
         lengths = {q.shape[1] for q in projected.values()}
-        if len(lengths) == 1 and next(iter(lengths)) * self.active_kv_heads * n <= 1 << 22:
+        hierarchical = self.n_pages > self.max_routed_pages
+        if (
+            not hierarchical
+            and len(lengths) == 1
+            and next(iter(lengths)) * self.active_kv_heads * self.n_pages <= 1 << 22
+        ):
             batches = [(None, self._cat(list(projected.values())))]
-        for owner, q in batches:
-            bounds = self.page_upper_bounds(q, owner)[..., first:]
-            centered = bounds - bounds.mean(-1, True)
-            sd = self._sqrt(centered.square().mean(-1, True))
-            logp = self._log_softmax(2 * centered / self._clip(sd, 1e-8, math.inf))
-            p = logp.exp()
-            kl = (p * (logp + math.log(n - first))).sum(-1, True)
-            votes = votes + (self._clip(kl, 0, math.inf) * p).sum((0, 1))
-            self._realize(votes)
-        return self._top_indices(votes, count) + first
+        for owner, query in batches:
+            s = slice(None) if owner is None else self._slices[owner]
+            step = max(1, (1 << 21) // (size * len(query))) if hierarchical else query.shape[1]
+            for start in range(0, query.shape[1], step):
+                bounds = self._bounds(query[:, start : start + step], lower[s], upper[s])
+                centered = bounds - bounds.mean(-1, True)
+                sd = self._sqrt(centered.square().mean(-1, True))
+                logp = self._log_softmax(2 * centered / self._clip(sd, 1e-8, math.inf))
+                p = logp.exp()
+                kl = (p * (logp + math.log(size))).sum(-1, True)
+                votes = votes + (self._clip(kl, 0, math.inf) * p).sum((0, 1))
+                self._realize(votes)
+        return self._top_indices(votes, count)
+
+    def _route(self, projected):
+        n = self.n_pages
+        count = min(n, self.max_routed_pages, max(self.cfg.qk_min_pages, math.ceil(n * self.cfg.qk_top_page_fraction)))
+        first = self.sink_skip // self.page_tokens
+        if count == n or self.n_tokens <= self.sink_skip:
+            return self._arange(count)
+        if n <= self.max_routed_pages:
+            return self._vote(projected, self.k_min[:, first:n], self.k_max[:, first:n], count) + first
+
+        factor = self.super_page_factor
+        start = first // factor
+        k = min(self.n_super, max(16, min(128, math.ceil(self.n_super * 0.25))))
+        if k >= self.n_super - start:
+            # Every eligible parent survived, so its children are already contiguous.
+            return self._vote(projected, self.k_min[:, first:n], self.k_max[:, first:n], count) + first
+        lower = self.super_k_min[:, start : self.n_super]
+        upper = self.super_k_max[:, start : self.n_super]
+        parents = self._vote(projected, lower, upper, k) + start
+        children = (parents[:, None] * factor + self._arange(factor)).reshape(-1)
+        if first % factor or n % factor:
+            # Both backends return sorted indices. Only the outer groups can
+            # include whole sink pages or padding past the end of the archive.
+            lo, hi = self._stack([parents[0], parents[-1]]).tolist()
+            children = children[max(0, first - lo * factor) : len(children) - max(0, (hi + 1) * factor - n)]
+        if count >= len(children):
+            return children
+        pick = self._vote(projected, self.k_min[:, children], self.k_max[:, children], count)
+        return children[pick]
 
     def _score_pages(self, owner, q, pages, payload):
         s = self._slices[owner]
@@ -1655,12 +1788,28 @@ class CompactNoPEKeyIndex(NoPEKeyIndex):
         # A flat background erases the median absolute deviation used by robust votes.
         # Exclude empty sink pages before adding their infinite box endpoints.
         first = self.sink_skip // p
+        per_page = p // w
+        cols = (pages[:, None] * per_page + self._arange(per_page)).reshape(-1)
+        if self.n_pages > 512:
+            # Broadcast into the output a chunk at a time. A full repeat would
+            # otherwise need a second dense query-by-span matrix.
+            result = self._empty((len(selected), self.n_pages, per_page), self._float32)
+            for lo in range(first, self.n_pages, 1024):
+                hi = min(self.n_pages, lo + 1024)
+                mid = (self._float(self.k_min[s, lo:hi]) + self._float(self.k_max[s, lo:hi])) * 0.5
+                result[:, lo:hi] = (q @ mid.swapaxes(1, 2)).reshape(len(selected), -1, 1)
+                self._realize(result)
+            result = result.reshape(len(selected), -1)
+            result[:, cols] = selected
+            result = result[:, :spans]
+            if self.sink_skip >= w:
+                skip = self.sink_skip // w
+                result[:, :skip] = self._min(result[:, skip:], -1)[:, None]
+            return result
         mid = 0.5 * (
             self._float(self.k_min[s, first : self.n_pages]) + self._float(self.k_max[s, first : self.n_pages])
         )
         coarse = (q @ mid.swapaxes(1, 2)).reshape(len(selected), -1)
-        per_page = p // w
-        cols = (pages[:, None] * per_page + self._arange(per_page)).reshape(-1)
         result = self._repeat_pages(self._pad(coarse, first, 0, 0) if first else coarse, per_page)
         if self.n_tokens % p or self.sink_skip >= w:
             valid = (cols < spans) & ((cols + 1) * w > self.sink_skip)
@@ -1811,7 +1960,13 @@ class RecallSession:
         self.opening = list(opening)
         self.query_prefix_skip = query_prefix_skip
         self._opening_query = None
-        self.index = self._binary_class(self.cfg, self.projections, taps=self.taps, document_start=len(opening))
+        self.index = self._binary_class(
+            self.cfg,
+            self.projections,
+            taps=self.taps,
+            document_start=len(opening),
+            storage_tier=self.cfg.residual_storage_tier,
+        )
         self.qk_index = self.reverse_index = None
         if self.cfg.qk_bits or opening:
             self.layout = self._layout()
@@ -1937,6 +2092,38 @@ class RecallSession:
         self.index.finalize_calibration()
         if self.qk_index is not None:
             self.qk_index.finalize_calibration()
+
+    def memory_breakdown(self):
+        """Separate growing archive storage from fixed calibration and workspace bytes."""
+        residual = self.index.memory_breakdown()
+        keys = self.qk_index.memory_bytes() if self.qk_index is not None else {"qk_index_bytes": 0}
+        reverse = self.reverse_index.memory_bytes()["reverse_anchor_bytes"] if self.reverse_index is not None else 0
+        hbm = residual["hbm_binary_bytes"] + keys.get("qk_hbm_bytes", keys["qk_index_bytes"]) + reverse
+        host = (
+            residual["host_binary_bytes"]
+            + residual["cold_token_bytes"]
+            + residual["diverse_centroid_bytes"]
+            + keys.get("qk_host_bytes", 0)
+        )
+        fixed = residual["fixed_bytes"] + keys.get("qk_fixed_bytes", 0)
+        n = max(1, residual["n_tokens"])
+        return {
+            **keys,
+            "hbm_binary_bytes": residual["hbm_binary_bytes"],
+            "host_binary_bytes": residual["host_binary_bytes"],
+            "reverse_anchor_bytes": reverse,
+            "cold_token_bytes": residual["cold_token_bytes"],
+            "diverse_centroid_bytes": residual["diverse_centroid_bytes"],
+            "index_bytes": residual["binary_index_bytes"]
+            + keys["qk_index_bytes"]
+            + reverse
+            + residual["diverse_centroid_bytes"],
+            "hbm_bytes_per_tok": hbm / n,
+            "host_bytes_per_tok": host / n,
+            "total_bytes_per_tok": (hbm + host) / n,
+            "fixed_bytes": fixed,
+            "archive_bytes": hbm + host + fixed,
+        }
 
     def _retrieve(self, dense, heads):
         recent = self._field(self.cache).n
@@ -2253,6 +2440,13 @@ class RecallSession:
             reverse_anchor_bytes=0,
             diverse_centroid_bytes=0,
             cold_token_bytes=0,
+            hbm_binary_bytes=0,
+            host_binary_bytes=0,
+            hbm_bytes_per_tok=0,
+            host_bytes_per_tok=0,
+            total_bytes_per_tok=0,
+            fixed_bytes=0,
+            archive_bytes=0,
             prompt_cached_tokens=0,
         )
         if cfg.qk_pq:
@@ -2325,11 +2519,7 @@ class RecallSession:
                 newline = self.tokenizer.encode("\n", add_special_tokens=False)
                 replay = format_replay_tokens(self.index.cold_ids, cfg.span_size, spans, newline)
             prompt = (list(newline) if opening else []) + replay + query + suffix
-            memory = self.index.memory_bytes()
-            for index in (self.qk_index, self.reverse_index):
-                if index is not None:
-                    stats.update(index.memory_bytes())
-            stats["diverse_centroid_bytes"] = memory["diverse_centroid_bytes"]
+            stats.update(self.memory_breakdown())
             stats.update(
                 recall_triggered=True,
                 recall_spans=spans,
@@ -2338,11 +2528,6 @@ class RecallSession:
                 scan_ms=1000 * (end - scan),
                 zca_fit_ms=self.index.zca_fit_ms - fitted,
                 prompt_cached_tokens=reused,
-                index_bytes=memory["binary_index_bytes"]
-                + stats["qk_index_bytes"]
-                + stats["reverse_anchor_bytes"]
-                + stats["diverse_centroid_bytes"],
-                cold_token_bytes=memory["cold_token_bytes"],
             )
             branch = self._readout_branch(len(prompt)) if cfg.adaptive_recall else self._fork()
             position = len(prefix)

@@ -162,12 +162,13 @@ def test_pq_presets_and_validation():
             replace(cfg, **{field: value})
 
 
-def test_pq_cross_backend():
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_pq_cross_backend(hierarchical):
     torch = pytest.importorskip("torch")
     from runtime_cuda.bounded_recall import CompactNoPEKeyIndexTorch
 
-    expected = pq_recall_scores(CompactNoPEKeyIndexTorch, torch.tensor)
-    actual = pq_recall_scores(br.CompactNoPEKeyIndexMLX, mx.array)
+    expected = pq_recall_scores(CompactNoPEKeyIndexTorch, torch.tensor, hierarchical=hierarchical)
+    actual = pq_recall_scores(br.CompactNoPEKeyIndexMLX, mx.array, hierarchical=hierarchical)
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_allclose(a, b, rtol=4e-3, atol=0.01)
 
@@ -481,6 +482,36 @@ def test_incremental_fit_and_codes():
     for codes in index.codes:
         assert codes.dtype == mx.uint8 and codes.shape == (59, 16)
     assert pack_signs(mx.array([[1, -1, -1, -1, 1, -1, -1, -1]])).item() == 17
+
+
+def test_residual_storage_on_unified_memory():
+    with pytest.raises(ValueError, match="storage_tier"):
+        ResidualBinaryIndexMLX(CFG, storage_tier="disk")
+    cfg = replace(parse_bounded_kv_config("recall_pq"), diverse_blocks=False, sink_skip=37)
+    p = br.Projection(0, mx.zeros(128), mx.eye(128))
+    host = ResidualBinaryIndexMLX(cfg, (p, p))
+    gpu = ResidualBinaryIndexMLX(cfg, (p, p), storage_tier="gpu")
+    n = 16384 + 19
+    x = np.random.default_rng(25).standard_normal((n, cfg.bits), dtype=np.float32)
+    x[cfg.sink_skip - 1] = x[-2]
+    for index in (host, gpu):
+        for start in range(0, n, 4093):
+            part = mx.array(x[start : start + 4093])
+            index.append(range(start, start + len(part)), (part, -part))
+        info = index.memory_breakdown()
+        assert info["host_binary_bytes"] == (32 * n if index is host else 0)
+        assert info["hbm_binary_bytes"] == (0 if index is host else 32 * n)
+        assert info["hbm_router_bytes"] == 0
+        assert info["total_bytes_per_tok"] == 36
+        assert info["capacity_tokens"] == info["n_tokens"] == n
+    dense = mx.array(x[-2:-1])
+    for q in (dense, dense.astype(mx.bfloat16), pack_signs(dense)):
+        queries = (q, pack_signs(-dense))
+        for width in (16, 32, 64, 128, 256):
+            actual = np.asarray(host.span_maxima(queries, width))
+            np.testing.assert_array_equal(actual, np.asarray(gpu.span_maxima(queries, width)))
+            assert np.all(np.isneginf(actual[:, : cfg.sink_skip // width]))
+            assert np.all(actual.argmax(1) == (n - 2) // width)
 
 
 def test_multihop_and_specificity():

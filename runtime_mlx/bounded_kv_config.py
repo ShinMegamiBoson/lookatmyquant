@@ -64,6 +64,9 @@ class BoundedKVConfig:
     qk_min_pages: int = 32
     qk_storage_tier: str = "host"
     query_novelty_tokens: int = 0
+    qk_super_page_factor: int = 16
+    qk_max_routed_pages: int = 512
+    residual_storage_tier: str = "gpu"
 
     def __post_init__(self):
         if self.base not in ("auto", "stream", "emeans"):
@@ -129,7 +132,15 @@ class BoundedKVConfig:
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0 < value <= 1:
                 raise ValueError(f"{name} must be in (0, 1]")
-        for name in ("qk_min_active_heads", "qk_rank", "qk_pq_subspaces", "qk_pq_centroids", "qk_page_tokens"):
+        for name in (
+            "qk_min_active_heads",
+            "qk_rank",
+            "qk_pq_subspaces",
+            "qk_pq_centroids",
+            "qk_page_tokens",
+            "qk_super_page_factor",
+            "qk_max_routed_pages",
+        ):
             value = getattr(self, name)
             if name == "qk_rank" and value is None:
                 continue
@@ -143,8 +154,10 @@ class BoundedKVConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if self.qk_storage_tier not in ("host", "gpu"):
-            raise ValueError("qk_storage_tier must be 'host' or 'gpu'")
+        for name in ("qk_storage_tier", "residual_storage_tier"):
+            tier = getattr(self, name)
+            if not isinstance(tier, str) or tier not in ("host", "gpu"):
+                raise ValueError(f"{name} must be 'host' or 'gpu'")
 
     @property
     def recent_window(self) -> int:
@@ -193,6 +206,7 @@ _MODES = {
             enable_recall=True,
             qk_bits=2,
             qk_pq=True,
+            residual_storage_tier="host",
             diverse_blocks=True,
             adaptive_recall=True,
             query_novelty_tokens=96,
@@ -202,6 +216,7 @@ _MODES = {
             enable_recall=True,
             qk_bits=2,
             qk_pq=True,
+            residual_storage_tier="host",
             diverse_blocks=True,
             adaptive_recall=True,
             readout_window=LARGE_READOUT,
