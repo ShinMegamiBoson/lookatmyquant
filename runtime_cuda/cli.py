@@ -281,8 +281,6 @@ def _mlx_benchmark_result(args):
     fmt = detect_format(path)
     if fmt not in ("inkling2-packed", "inkling-stacked-mac-v1") and args.codec != "full":
         raise ValueError("--codec latin requires an Inkling model")
-    if not automaton_options(args) and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (args.top_k or args.seed is not None):
-        raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
     if fmt != "qwen4-packed-1" and args.draft_block_size is not None:
         raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
     rt = Runtime.load(path, drafter=False if automaton_options(args) else args.drafter, global_kv=args.global_kv,

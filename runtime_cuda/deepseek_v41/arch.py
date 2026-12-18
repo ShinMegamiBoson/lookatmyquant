@@ -20,6 +20,7 @@ from deepseek_v41.arch import (
     normalize_checkpoint,
 )
 
+from ..sampling import sampling_probs as _probs
 from . import triton_kernels as fast
 from . import vision
 from .disk_stores import NgramHashState
@@ -260,20 +261,6 @@ def weight_device(name, devices):
     )
 
 
-def _probs(logits, temperature, top_p):
-    if not (0 < top_p <= 1) or temperature < 0:
-        raise ValueError("temperature must be nonnegative and top_p in (0,1]")
-    if temperature == 0:
-        return F.one_hot(logits.argmax(-1), logits.shape[-1]).float()
-    p = (logits.float() / max(temperature, 1.0e-5)).softmax(-1)
-    if top_p < 1:
-        val, idx = p.sort(descending=True)
-        val = val.masked_fill(val.cumsum(-1) - val >= top_p, 0)
-        p = torch.zeros_like(p).scatter_(-1, idx, val)
-        p = p / p.sum(-1, True)
-    return p
-
-
 def _draw(p, u):
     # Inverse CDF with one scalar uniform per token, independent of block length.
     cdf = p.double().cumsum(-1) if p.device.type != "mps" else p.cumsum(-1)
@@ -404,6 +391,7 @@ def verify_draft(
     *,
     temperature=0.0,
     top_p=1.0,
+    top_k=0,
     uniforms=None,
     generator=None,
 ):
@@ -418,20 +406,20 @@ def verify_draft(
         raise ValueError(
             "verification needs one target distribution per proposal plus a bonus"
         )
-    if uniforms is not None or temperature == 0:
-        if temperature == 0:
-            if not 0 < top_p <= 1:
-                raise ValueError("top_p must be in (0,1]")
+    if uniforms is not None or temperature == 0 or top_p == 0:
+        if temperature == 0 or top_p == 0:
+            if not 0 <= top_p <= 1:
+                raise ValueError("top_p must be in [0,1]")
             draws = target.argmax(-1)
         else:
             draws = _draw(
-                _probs(target, temperature, top_p), uniforms.to(target.device)
+                _probs(target, temperature, top_p, top_k), uniforms.to(target.device)
             )
         bad = (draws[:-1] != proposals).nonzero()
         return draws[: int(bad[0, 0]) + 1] if len(bad) else draws
 
-    p = _probs(target, temperature, top_p)
-    q = _probs(draft, temperature, top_p)
+    p = _probs(target, temperature, top_p, top_k)
+    q = _probs(draft, temperature, top_p, top_k)
 
     def uniform():
         return torch.rand((), generator=generator).to(p.device)
@@ -597,6 +585,7 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
         *,
         temperature=None,
         top_p=1.0,
+        top_k=0,
         uniforms=None,
         verify_k=None,
         strict_parity=False,
@@ -631,7 +620,7 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
             e = self.weights[prefix + ".markov_head.embed.weight"][out[-1]]
             embeds.append(e)
             logits[:, j] += self._linear(prefix + ".markov_head.head", e.float())
-            p = _probs(logits[:, j], temp, top_p)
+            p = _probs(logits[:, j], temp, top_p, top_k)
             out.append(_draw(p, uniforms[:, j].to(o.device)))
         confidence = self._linear(
             prefix + ".confidence_head.proj",
@@ -701,6 +690,7 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
         *,
         verify_k=None,
         strict_parity=False,
+        top_k=0,
         on_emit=None,
     ):
         c = self.config
@@ -712,9 +702,9 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
         def sample(logits, j):
             if trace is not None:
                 trace(logits)
-            if temperature == 0 and 0 < top_p <= 1:
+            if top_p == 0 or (temperature == 0 and 0 < top_p <= 1):
                 return int(logits[0].argmax())
-            p = _probs(logits[0], temperature, top_p)
+            p = _probs(logits[0], temperature, top_p, top_k)
             return int(_draw(p, draws[j].to(p.device)))
 
         if hidden is None:
@@ -757,6 +747,7 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
                 pos,
                 temperature=temperature,
                 top_p=top_p,
+                top_k=top_k,
                 uniforms=u[None],
                 verify_k=verify_k,
                 strict_parity=strict_parity,
@@ -771,6 +762,7 @@ class DeepSeekV41Model(nn.Module, DeepSeekCore):
                 draft[0, 1 : k + 1],
                 temperature=temperature,
                 top_p=top_p,
+                top_k=top_k,
                 uniforms=u[: k + 1],
             )
             self.checks += 1

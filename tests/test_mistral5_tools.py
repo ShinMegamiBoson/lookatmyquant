@@ -451,12 +451,14 @@ def test_chat_choices_defaults_and_errors(hosted, tok):
     assert requests[-1][0] == tok.chat(FIRST, "high")
     post(messages=HISTORY, tools=TOOLS, tool_choice="none")
     assert requests[-1][0] == tok.chat(HISTORY, "high")
+    post(**dict(opts, top_p=0, reasoning_effort=1.0))
+    assert requests[-1][1]["temp"] == 0
     out = post(**opts, max_tokens=20)
     assert out["choices"][0]["finish_reason"] == "length"
     assert "tool_calls" not in out["choices"][0]["message"]
     for invalid in (
         {"tool_choice": {"type": "function", "function": {"name": "bad"}}},
-        {"top_p": 0},
+        {"top_p": -0.1},
         {"top_p": 1.1},
         {"top_k": -1},
         {"top_k": 1.5},

@@ -993,6 +993,7 @@ class BatchSequence:
         temp: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
+        seed: int | None = None,
         max_thinking_tokens: int | None = None,
         use_prefix_cache: bool = True,
     ):
@@ -1001,7 +1002,8 @@ class BatchSequence:
         self.pool = pool
         self.max_tokens = int(max_tokens)
         self.eos_ids = set(int(x) for x in eos_ids)
-        self.temp = float(temp)
+        self.temp = float(temp) if top_p else 0.0
+        self.rng_key = mx.random.key(seed & ((1 << 64) - 1)) if self.temp and seed is not None else None
         self.top_p = float(top_p)
         self.top_k = int(top_k)
         self.use_prefix_cache = use_prefix_cache
@@ -1656,6 +1658,9 @@ def _sample_slot_token(model: Inkling2LoopPackedMLX, row_ord_logits: mx.array, s
     if seq.temp <= 0.0:
         idx = int(mx.argmax(row_ord_logits, axis=-1).item())
         return int(model.lm_head.order_np[idx])
+    key = None
+    if seq.rng_key is not None:
+        seq.rng_key, key = mx.random.split(seq.rng_key)
     tok_mx = _sample_ordered_gpu(
         row_ord_logits,
         model.lm_head.order_mx,
@@ -1663,8 +1668,26 @@ def _sample_slot_token(model: Inkling2LoopPackedMLX, row_ord_logits: mx.array, s
         temp=seq.temp,
         top_p=seq.top_p,
         top_k=seq.top_k,
+        key=key,
     )
     return int(tok_mx.item())
+
+
+def _decode_tokens(model, pool, seqs):
+    def step(group):
+        logits, _ = forward_batched(model, [s.last_token for s in group], pool, group, K=1)
+        if all(s.temp <= 0.0 for s in group):
+            indices = np.asarray(mx.argmax(logits[:, 0, :], axis=-1))
+            return [int(model.lm_head.order_np[int(i)]) for i in indices]
+        return [_sample_slot_token(model, logits[i, 0], s) for i, s in enumerate(group)]
+
+    # Metal reductions can change a sampled token when another client joins
+    # or leaves. Keep the decode shape fixed for explicit random seeds only.
+    if len(seqs) == 1 or all(s.rng_key is None for s in seqs):
+        return step(seqs)
+    shared = [s for s in seqs if s.rng_key is None]
+    tokens = iter(step(shared) if shared else ())
+    return [next(tokens) if s.rng_key is None else step([s])[0] for s in seqs]
 
 
 def _step_dspark_batched(
@@ -1954,14 +1977,7 @@ def generate_batch(
             decode_tokens += acc
             decode_steps += 1
         else:
-            step_toks = [s.last_token for s in active]
-            ord_l, _ = forward_batched(model, step_toks, pool, active, K=1)
-            # Vectorized greedy when all active sequences are greedy
-            if all(s.temp <= 0.0 for s in active):
-                idxs = np.asarray(mx.argmax(ord_l[:, 0, :], axis=-1))
-                next_toks = [int(model.lm_head.order_np[int(i)]) for i in idxs]
-            else:
-                next_toks = [_sample_slot_token(model, ord_l[b, 0], s) for b, s in enumerate(active)]
+            next_toks = _decode_tokens(model, pool, active)
             for s, nt in zip(active, next_toks):
                 s.commit_tokens([s.last_token], register_prefix=False)
                 s.generated.append(nt)
@@ -2180,6 +2196,7 @@ class ContinuousBatchScheduler:
                 temp=job["temp"],
                 top_p=job["top_p"],
                 top_k=job["top_k"],
+                seed=job.get("seed"),
                 max_thinking_tokens=job.get("max_thinking_tokens"),
                 use_prefix_cache=bool(job.get("use_cache", True)),
             )
@@ -2321,13 +2338,7 @@ class ContinuousBatchScheduler:
                     self._decoding.remove(r)
                     self._finish_req(r)
         else:
-            step_toks = [s.last_token for s in seqs]
-            ord_l, _ = forward_batched(self.model, step_toks, self.pool, seqs, K=1)
-            if all(s.temp <= 0.0 for s in seqs):
-                idxs = np.asarray(mx.argmax(ord_l[:, 0, :], axis=-1))
-                next_toks = [int(self.model.lm_head.order_np[int(i)]) for i in idxs]
-            else:
-                next_toks = [_sample_slot_token(self.model, ord_l[b, 0], s) for b, s in enumerate(seqs)]
+            next_toks = _decode_tokens(self.model, self.pool, seqs)
             for r, s, nt in zip(reqs, seqs, next_toks):
                 s.commit_tokens([s.last_token], register_prefix=False)
                 s.generated.append(nt)

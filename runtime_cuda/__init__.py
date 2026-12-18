@@ -410,7 +410,7 @@ def load_drafter(model, spec, *, context, revision=None):
     return Drafter(path, model.target, context, model.device)
 
 
-def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature, seed, stats):
+def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature, seed, stats, *, top_p=1., top_k=0):
     context = len(ids) + limit - 1
     with ExitStack() as stack:
         stack.enter_context(model.target.dev.cuda.activate())
@@ -423,7 +423,7 @@ def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature,
         if temperature:
             from .inkling_cuda.drafter import TemperatureSampler
 
-            sampler = TemperatureSampler(session, model.device, temperature, seed)
+            sampler = TemperatureSampler(session, model.device, temperature, seed, top_p, top_k)
         else:
             sampler = None
         if drafter is not None:
@@ -441,7 +441,7 @@ def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature,
                 return
 
 
-def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None):
+def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None, *, top_p=1., top_k=0):
     from .inkling.generate import prefill_prompt, stream_serial
 
     if not temperature:
@@ -470,7 +470,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
     logits, reused = prefill_prompt(target, cache, ids, prompt_cache)
     stats["prompt_cached_tokens"] = reused
     for step in range(limit):
-        token, = sample_logits(logits, draws[step:step + 1], temperature, blocked)
+        token, = sample_logits(logits, draws[step:step + 1], temperature, blocked, top_p, top_k)
         yield token
         if token in eos or step + 1 == limit:
             break
@@ -602,8 +602,8 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Temperature must be in [0, 2]")
     if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
         raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
-    if not active and model.engine not in ("qwen4", "lamq_torch", "inkling_stacked") and (top_p != 1 or top_k):
-        raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
+    if top_p == 0 and not active:
+        temperature = 0.
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
         raise ValueError("Seed must be a 64-bit integer")
     if model.engine == "qwen4" and drafter is not None and (type(draft_block_size) is not int or draft_block_size < 1):
@@ -678,7 +678,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
-            temperature=temperature, seed=seed, stats_out=stats,
+            temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
             prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
         )
     elif model.engine == "qwen4":
@@ -709,10 +709,10 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         tokens = _flatten(chunks)
     elif model.engine == "native":
         tokens = _native_tokens(model, ids, max_tokens, eos, blocked_token, drafter, draft_block_size,
-                                temperature, seed, stats)
+                                temperature, seed, stats, top_p=top_p, top_k=top_k)
     else:
         tokens = _triton_tokens(model, ids, max_tokens, eos, blocked_token, temperature, seed, stats,
-                                prompt_cache=prompt_cache)
+                                prompt_cache=prompt_cache, top_p=top_p, top_k=top_k)
     start = vision_start if vision_start is not None else time.perf_counter()
     first = last = None
     count = 0

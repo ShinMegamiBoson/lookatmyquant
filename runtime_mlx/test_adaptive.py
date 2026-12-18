@@ -194,7 +194,9 @@ def test_cuda_capacity_respects_process_limit_and_reserved_cache(monkeypatch):
 @pytest.mark.parametrize("use_json", [True, False])
 def test_cli_exposes_only_selected_answer(mlx, capsys, use_json):
     assert cli.main(["generate", str(mlx.path), "--max-tokens", "2", "-p", "input", "--retry-full-context",
-                     "--global-kv", COMPACT_MODE, "--stats", *(["--json"] if use_json else [])]) == 0
+                     "--global-kv", COMPACT_MODE, "--seed", "-3", "--top-k", "5", "--stats",
+                     *(["--json"] if use_json else [])]) == 0
+    assert [(opts["seed"], opts["top_k"]) for _, opts in mlx.streams] == [(-3, 5), (-3, 5)]
     out, err = capsys.readouterr()
     assert "discarded" not in out + err
     if use_json:
@@ -207,7 +209,7 @@ def test_cli_exposes_only_selected_answer(mlx, capsys, use_json):
 
 
 @pytest.mark.parametrize("extra", [
-    ["--global-kv", "bounded"], ["--image", "photo"], ["--drafter", "other"], ["--seed", "3"],
+    ["--global-kv", "bounded"], ["--image", "photo"], ["--drafter", "other"], ["--revision", "other"],
     ["--automaton-profile", "auto"], ["--device", "cuda", "--engine", "native"],
 ])
 def test_cli_rejects_incompatible_options(mlx, capsys, extra):

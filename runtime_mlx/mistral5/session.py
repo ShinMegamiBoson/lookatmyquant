@@ -98,14 +98,17 @@ class NanoSession:
         messages = normalize_messages(req.get("messages"), images=images)
         tools, tool_names = request_tools(req)
         top_p = _number(req, "top_p", getattr(self.args, "top_p", 1.0), low=0, high=1)
-        if top_p == 0:
-            raise RequestError(400, "top_p must be positive")
+        temp = _number(req, "temperature", self.args.temp, low=0, high=2)
         top_k = _number(
             req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True
         )
         effort = req.get("reasoning_effort")
         if effort is None:
             effort = self.args.reasoning_effort
+        if isinstance(effort, dict):
+            effort = effort.get("effort")
+        if type(effort) in (float, int) and 0 <= effort <= 1:
+            effort = "low" if effort < 0.5 else "high" if effort < 0.85 else "max"
         if getattr(self.args, "no_thinking", False):
             effort = "low"
         try:
@@ -131,9 +134,9 @@ class NanoSession:
             "image": pixels,
             "tool_names": tool_names,
             "max_tokens": min(self.context - len(ids), limit),
-            "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
+            "temp": temp if top_p else 0.0,
             "min_p": _number(req, "min_p", self.args.min_p, low=0, high=1),
-            "top_p": top_p,
+            "top_p": top_p or 1.0,
             "top_k": top_k,
             "seed": _number(
                 req,
@@ -183,6 +186,8 @@ class NanoSession:
                 for kind, payload in parser.feed(token):
                     called |= kind == "tool"
                     emit(kind, payload)
+                if getattr(emit, "matched_stop", None):
+                    break
                 if token == self.tok.eos:
                     finish = "tool_calls" if called else "stop"
                     break

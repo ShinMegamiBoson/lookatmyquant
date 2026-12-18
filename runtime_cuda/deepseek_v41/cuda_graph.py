@@ -1026,7 +1026,7 @@ class FastSpecEngine(FastDecodeEngine):
         y = m._grouped_projection(name + ".wo_a", m.ops.fp8(y))
         return m._linear(name + ".wo_b", y.reshape(1, length, -1).to(x.dtype))
 
-    def _draft_stage(self, temperature, top_p):
+    def _draft_stage(self, temperature, top_p, top_k):
         m, c = self.model, self.c
         b = self.draft_inputs.buffers
         start, end = b["position"].split(1)
@@ -1060,7 +1060,7 @@ class FastSpecEngine(FastDecodeEngine):
             if temperature == 0:
                 out.append(logits[:, j].argmax(-1))
             else:
-                p = arch._probs(logits[:, j], temperature, top_p)
+                p = arch._probs(logits[:, j], temperature, top_p, top_k)
                 out.append(arch._draw(p, b["uniforms"][:, j]))
         confidence = m._linear(
             prefix + ".confidence_head.proj",
@@ -1077,6 +1077,7 @@ class FastSpecEngine(FastDecodeEngine):
         *,
         temperature=None,
         top_p=1.0,
+        top_k=0,
         uniforms=None,
     ):
         if (
@@ -1108,9 +1109,9 @@ class FastSpecEngine(FastDecodeEngine):
             )
             b.finish()
             self.main[:, : hidden.size(1)].copy_(hidden)
-            run = lambda: self._draft_stage(temp, top_p)
+            run = lambda: self._draft_stage(temp, top_p, top_k)
             if self.draft_capture:
-                result = self._replay(d, ("draft", temp, top_p, self.rope_version), run)
+                result = self._replay(d, ("draft", temp, top_p, top_k, self.rope_version), run)
                 result = tuple(t.clone() for t in result)
                 self.draft_replays += 1
             else:

@@ -42,9 +42,10 @@ def _parser(command, cuda):
     parser.add_argument(
         "--host-ram-cache", action=argparse.BooleanOptionalAction, default=None
     )
-    parser.add_argument("--max-tokens", "-n", type=int, default=512)
+    parser.add_argument("--max-tokens", "-n", type=int, default=8192 if command == "serve" else 512)
     parser.add_argument("--temp", "--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--reasoning-effort",
@@ -53,10 +54,13 @@ def _parser(command, cuda):
         help="0 disables thinking, 1–100 sets effort",
     )
     if command == "serve":
+        from runtime_mlx.server import DEFAULT_MAX_QUEUE
+
         parser.add_argument("--host", default="127.0.0.1")
         parser.add_argument("--port", type=int, default=8080)
         parser.add_argument("--model-id")
         parser.add_argument("--context", type=int)
+        parser.add_argument("--max-queue", type=int, default=DEFAULT_MAX_QUEUE)
         return parser
     parser.add_argument("text", nargs="?")
     parser.add_argument("-p", "--prompt")
@@ -86,15 +90,16 @@ def _run(args, command):
         return 0
     if (
         not 0 <= args.reasoning_effort <= 100
+        or getattr(args, "max_queue", 0) < 0
         or args.max_tokens < 1
         or getattr(args, "runs", 1) < 1
     ):
         raise ValueError(
-            "Effort must be 0–100 and token and run counts must be positive"
+            "Effort must be 0–100, queue size nonnegative and token and run counts positive"
         )
-    if not 0 <= args.temp <= 2 or not 0 < args.top_p <= 1 or args.seed < 0:
+    if not 0 <= args.temp <= 2 or not 0 <= args.top_p <= 1 or args.top_k < 0 or not -(1 << 63) <= args.seed < (1 << 64):
         raise ValueError(
-            "Expected temperature in [0, 2], top-p in (0, 1] and a nonnegative seed"
+            "Expected temperature in [0, 2], top-p in [0, 1], nonnegative top-k and a 64-bit seed"
         )
     if args.device == "mlx":
         from runtime_mlx.deepseek_v41 import load_deepseek_v41
@@ -135,6 +140,7 @@ def _run(args, command):
                 reasoning_effort=args.reasoning_effort,
                 temperature=args.temp,
                 top_p=args.top_p,
+                top_k=args.top_k,
                 seed=args.seed,
                 stats_out=stats,
             )

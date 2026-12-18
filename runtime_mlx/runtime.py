@@ -392,6 +392,28 @@ def _eos_ids(tokenizer, directory: Path | None = None) -> set[int]:
     return out
 
 
+def _mlx_sampler(temp, top_p, top_k, seed):
+    from mlx_lm.sample_utils import make_sampler
+
+    if seed is not None:
+        import mlx.core as mx
+
+        mx.random.seed(seed & ((1 << 64) - 1))
+    if top_p == 0:
+        temp = 0.0
+    sampler = make_sampler(temp=temp, top_p=top_p, top_k=top_k)
+    if not top_k:
+        return sampler
+
+    def sample(logits):
+        # mlx-lm rejects k >= vocabulary size. That case keeps every token.
+        if top_k >= logits.shape[-1]:
+            return make_sampler(temp=temp, top_p=top_p)(logits)
+        return sampler(logits)
+
+    return sample
+
+
 def _unwrap_ids(encoded) -> list[int]:
     if isinstance(encoded, dict) and "input_ids" in encoded:
         encoded = encoded["input_ids"]
@@ -841,8 +863,6 @@ class Runtime:
                 raise ValueError("--automaton-profile is incompatible with speculative decoding options")
             if max_thinking_tokens is not None and max_thinking_tokens < 0:
                 raise ValueError("max_thinking_tokens must be nonnegative")
-        elif self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
-            raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
@@ -864,7 +884,7 @@ class Runtime:
         native_stream = first_token_in_prefill or self.format == "inkling2-packed"
         drafting = use_drafter and self.drafter is not None and temp == 0.0
         if not native_stream and not drafting:
-            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk):
+            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk, top_k=top_k, seed=seed):
                 tid = int(resp.token)
                 token_ids = [] if (resp.finish_reason == "stop" and tid in eos) else [tid]
                 yield Chunk(
@@ -948,15 +968,14 @@ class Runtime:
             stats=stats,
         )
 
-    def _mlx_generate(self, ids, max_tokens, temp, top_p, prefill_chunk):
+    def _mlx_generate(self, ids, max_tokens, temp, top_p, prefill_chunk, top_k=0, seed=None):
         from mlx_lm import stream_generate
-        from mlx_lm.sample_utils import make_sampler
 
         options = {}
         if prefill_chunk is not None and prefill_chunk >= 0:
             options["prefill_step_size"] = prefill_chunk or len(ids)
         return stream_generate(self.model, self.tokenizer, ids, max_tokens=max_tokens,
-                               sampler=make_sampler(temp=temp, top_p=top_p), **options)
+                               sampler=_mlx_sampler(temp, top_p, top_k, seed), **options)
 
     def _token_batches(
         self, ids, *, max_tokens, temp, top_p, eos_ids, stats_out, prefill_chunk=None,
@@ -993,16 +1012,19 @@ class Runtime:
             from .automaton_mlx import stream_automaton
 
             return stream_automaton(self.model, self.tokenizer, ids, profile=profile, model_family=family, **common)
+        if top_p == 0:
+            common["temp"] = temp = 0.
         if self._bounded_cfg is not None:
             return self._bounded_stream_tokens(
-                ids, prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
+                ids, top_k=top_k, seed=seed, prefill_chunk=prefill_chunk, explicit_query_start=explicit_query_start,
                 explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip, **common
             )
         drafter = self.drafter if use_drafter else None
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4
 
-            return stream_turbo4(self.model, ids, mode=mode, use_drafter=use_drafter and adaptive, **common)
+            return stream_turbo4(self.model, ids, mode=mode, use_drafter=use_drafter and adaptive,
+                                 top_k=top_k, seed=seed, **common)
         if self.format == "qwen4-packed-1":
             from .qwen4 import stream_qwen4
 
@@ -1016,7 +1038,8 @@ class Runtime:
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
-            common.update(max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk)
+            common.update(max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
+                          top_k=top_k, seed=seed)
             if drafter is not None and temp >= 0:
                 return stream_dspark(self.model, drafter, ids, adaptive=adaptive, **common)
             return stream_serial(self.model, ids, **common)
@@ -1027,7 +1050,7 @@ class Runtime:
                           mode=mode, adaptive=adaptive, stats_out=stats_out)
 
         def plain_tokens():
-            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk):
+            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk, top_k=top_k, seed=seed):
                 if resp.prompt_tps:
                     stats_out["prompt_s"] = resp.prompt_tokens / resp.prompt_tps
                 yield [int(resp.token)]

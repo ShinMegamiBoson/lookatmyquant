@@ -937,6 +937,8 @@ class BoundedRecallSessionMLX(RecallSession):
         max_tokens,
         temp=0.0,
         top_p=1.0,
+        top_k=0,
+        seed=None,
         eos_ids=(),
         stats_out=None,
         explicit_query_start=None,
@@ -944,9 +946,9 @@ class BoundedRecallSessionMLX(RecallSession):
         query_prefix_skip=0,
         prefill_chunk=None,
     ):
-        from mlx_lm.sample_utils import make_sampler
+        from .runtime import _mlx_sampler
 
-        sample = make_sampler(temp=temp, top_p=top_p)
+        sample = _mlx_sampler(temp, top_p, top_k, seed)
         stats = {} if stats_out is None else stats_out
         if max_tokens <= 0:
             return

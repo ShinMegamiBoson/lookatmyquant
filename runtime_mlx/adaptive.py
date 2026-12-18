@@ -176,8 +176,8 @@ def generate_adaptive(
         raise ValueError("max_tokens must be positive")
     if prefill_chunk is not None and (type(prefill_chunk) is not int or prefill_chunk < -1):
         raise ValueError("prefill_chunk must be -1, 0 or a positive integer")
-    if mlx and (top_k or seed is not None or revision is not None):
-        raise ValueError("--top-k, --seed and --revision require CUDA with --retry-full-context")
+    if mlx and revision is not None:
+        raise ValueError("--revision requires CUDA with --retry-full-context")
     if not mlx and (adapter_q8 or not verify):
         raise ValueError("--adapter-q8 and --no-verify require MLX")
 

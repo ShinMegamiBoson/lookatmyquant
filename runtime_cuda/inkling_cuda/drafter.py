@@ -42,9 +42,10 @@ def rms(x, weight, eps):
 
 class TemperatureSampler:
     """Sample target logits with one reusable random draw per input position."""
-    def __init__(self, session, device, temperature, seed):
+    def __init__(self, session, device, temperature, seed, top_p=1., top_k=0):
         self.cuda = session.cuda
         self.temperature = temperature
+        self.top_p, self.top_k = top_p, top_k
         generator = torch.Generator(device=device)
         generator.seed() if seed is None else generator.manual_seed(seed)
         self.draws = torch.rand(session.context, generator=generator, device=device)
@@ -56,17 +57,24 @@ class TemperatureSampler:
         width = logits.shape[1]
         for index, pointer in enumerate(pointers):
             self.cuda.copy(offset(U64(logits.data_ptr()), index * width), pointer, 4 * width)
-        return sample_logits(logits, self.draws[position:position + count], self.temperature, blocked_token)
+        return sample_logits(logits, self.draws[position:position + count], self.temperature, blocked_token,
+                             self.top_p, self.top_k)
 
 
-def sample_logits(logits, draws, temperature, blocked_token=None):
+def sample_logits(logits, draws, temperature, blocked_token=None, top_p=1., top_k=0):
     """Draw from target logits using a uniform value for each absolute position."""
     # Filtered vocabulary entries have -inf logits. NaN and +inf are always invalid.
     valid = (logits < torch.inf).all(dim=1)
     if blocked_token is not None:
         logits[:, blocked_token] = -torch.inf
-    # Center prior to scaling to keep very low temperatures finite at the maximum.
-    weights = logits.sub_(logits.amax(dim=1, keepdim=True)).div_(temperature).exp_().cumsum(dim=1)
+    if top_p < 1 or top_k or not temperature:
+        from ..sampling import sampling_probs
+
+        valid &= logits.isfinite().any(dim=1)
+        weights = sampling_probs(logits, temperature, top_p, top_k).cumsum(dim=1)
+    else:
+        # Center prior to scaling to keep very low temperatures finite at the maximum.
+        weights = logits.sub_(logits.amax(dim=1, keepdim=True)).div_(temperature).exp_().cumsum(dim=1)
     total = weights[:, -1]
     valid &= total.isfinite() & (total > 0)
     threshold = torch.minimum(draws * total, torch.nextafter(total, torch.zeros_like(total)))

@@ -138,7 +138,8 @@ def test_tool_choice_controls_template_and_response_on_both_backends():
     cuda, mlx, ids = adapters(output)
     tools = [{"type": "function", "function": {"name": "add_numbers"}}]
     request = {"messages": [MESSAGE], "tools": tools}
-    for settings in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}):
+    for settings in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}, {"tool_choice": "required"},
+                     {"tool_choice": {"type": "function", "function": {"name": "add_numbers"}}}):
         events, _, finish, _ = assert_same_response(cuda, mlx, {**request, **settings}, ids)
         if settings.get("tool_choice") == "none":
             assert (events, finish) == ([("content", "28")], "stop")
@@ -150,16 +151,14 @@ def test_tool_choice_controls_template_and_response_on_both_backends():
             assert (tokenizer.apply_chat_template.call_args.kwargs.get("tools") or []) == expected_tools
 
     for settings in (
-        {"tool_choice": "required"},
-        {"tool_choice": {"type": "function", "function": {"name": "add_numbers"}}},
-        {"function_call": "none"},
+        {"tool_choice": {"type": "function", "function": {"name": "missing"}}},
         {"functions": [tools[0]["function"]]},
     ):
         for engine in (cuda, mlx):
             try:
                 engine.prepare({**request, **settings})
             except RequestError as error:
-                assert error.status == 400 and "tool_choice" in error.message
+                assert error.status == 400
             else:
                 raise AssertionError(f"unsupported tool selection was accepted: {settings}")
 

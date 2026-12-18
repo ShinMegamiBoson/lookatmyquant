@@ -1,0 +1,2 @@
+recursive-include tests/fixtures/deepseek_v41 *.json *.txt
+include runtime_cuda/tests/test_serve.py

@@ -264,24 +264,24 @@ def _tree_to_mx(tr: StaticTreeTopology) -> dict[str, Any]:
     return d
 
 
-def _sample_from_logits(logits_1d: mx.array, temp: float, top_p: float) -> int:
-    if temp <= 0.0:
-        tok = mx.argmax(logits_1d).astype(mx.int32)
-        mx.eval(tok)
-        return int(tok.item())
-    scaled = logits_1d.astype(mx.float32) / float(temp)
-    if 0.0 < top_p < 1.0:
-        probs = mx.softmax(scaled, axis=-1)
-        idx = mx.argsort(-probs)
-        sorted_probs = probs[idx]
-        cum = mx.cumsum(sorted_probs)
-        keep = cum - sorted_probs < float(top_p)
-        filtered = mx.where(keep, sorted_probs, mx.zeros_like(sorted_probs))
-        filtered = filtered / mx.maximum(mx.sum(filtered), 1e-12)
-        pick = mx.random.categorical(mx.log(mx.maximum(filtered, 1e-30)))
-        tok = idx[pick].astype(mx.int32)
-    else:
-        tok = mx.random.categorical(scaled).astype(mx.int32)
+def _sample_from_logits(logits_1d: mx.array, temp: float, top_p: float, top_k: int = 0) -> int:
+    if temp <= 0.0 or top_p == 0 or top_k == 1:
+        return int(mx.argmax(logits_1d).item())
+    scores = logits_1d.astype(mx.float32)
+    scaled = (scores - mx.max(scores)) / max(float(temp), 2.0**-126)
+    indices = None
+    if 0 < top_k < scaled.size:
+        indices = mx.argpartition(-scaled, top_k - 1)[:top_k]
+        scaled = scaled[indices]
+    if top_p < 1:
+        order = mx.argsort(-scaled)
+        scaled = scaled[order]
+        indices = order if indices is None else indices[order]
+        probs = mx.softmax(scaled)
+        scaled = mx.where(mx.cumsum(probs) - probs < top_p, scaled, -mx.inf)
+    tok = mx.random.categorical(scaled)
+    if indices is not None:
+        tok = indices[tok]
     mx.eval(tok)
     return int(tok.item())
 
@@ -1093,6 +1093,8 @@ class Turbo4MLXEngine:
         top4_logp: bool = False,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         return_logits: bool = False,
     ) -> tuple[int, mx.array | None, mx.array | None] | mx.array:
         if return_logits and sync_mtp:
@@ -1125,7 +1127,9 @@ class Turbo4MLXEngine:
         if return_logits:
             return self._lm_logits_1d(last_out)
         if temp > 0.0:
-            curr_tok = _sample_from_logits(self._lm_logits_1d(last_out), temp, top_p)
+            if seed is not None:
+                mx.random.seed(seed & ((1 << 64) - 1))
+            curr_tok = _sample_from_logits(self._lm_logits_1d(last_out), temp, top_p, top_k)
         else:
             curr_tok = int(last_out[0].item())
 
@@ -1200,6 +1204,8 @@ class Turbo4MLXEngine:
         use_drafter: bool = True,
         temp: float = 0.0,
         top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int | None = None,
         stats_out: dict[str, Any] | None = None,
     ) -> Iterator[list[int]]:
         """Stream generated token ID chunks live (greedy speculative modes are 100% bit-exact)."""
@@ -1218,7 +1224,7 @@ class Turbo4MLXEngine:
 
         t_prompt0 = time.perf_counter()
         if resolved == "dense":
-            curr_tok, _, _ = self.prefill(ids, sync_mtp=False, temp=temp, top_p=top_p)
+            curr_tok, _, _ = self.prefill(ids, sync_mtp=False, temp=temp, top_p=top_p, top_k=top_k, seed=seed)
             prompt_s = time.perf_counter() - t_prompt0
             yield [curr_tok]
             emitted = 1
@@ -1230,7 +1236,7 @@ class Turbo4MLXEngine:
             while emitted < max_tokens:
                 if temp > 0.0:
                     h_lm, _ = self._target_t1_step(mx.array([curr_tok], dtype=mx.int32), return_h_lm=True)
-                    curr_tok = _sample_from_logits(self._lm_logits_1d(h_lm), temp, top_p)
+                    curr_tok = _sample_from_logits(self._lm_logits_1d(h_lm), temp, top_p, top_k)
                 else:
                     arg, _ = self._target_t1_step(mx.array([curr_tok], dtype=mx.int32))
                     mx.eval(arg)
@@ -1723,6 +1729,8 @@ def stream_turbo4(
     use_drafter: bool = True,
     temp: float = 0.0,
     top_p: float = 1.0,
+    top_k: int = 0,
+    seed: int | None = None,
     stats_out: dict[str, Any] | None = None,
 ) -> Iterator[list[int]]:
     """Stream token ID chunks from a loaded `Turbo4MLXEngine`."""
@@ -1734,5 +1742,7 @@ def stream_turbo4(
         use_drafter=use_drafter,
         temp=temp,
         top_p=top_p,
+        top_k=top_k,
+        seed=seed,
         stats_out=stats_out,
     )

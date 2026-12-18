@@ -620,15 +620,18 @@ class MLXRuntime(runtime.BundleRuntime, arch.DeepSeekCore):
             out.append(int(mx.argmax(logits[:, j] + correction)))
         return out
 
-    def _stream_ids(self, ids, count, temperature, top_p, seed, verify_k, visual):
-        rng = np.random.default_rng(seed)
+    def _stream_ids(self, ids, count, temperature, top_p, seed, verify_k, visual, top_k=0):
+        rng = np.random.default_rng(seed & ((1 << 64) - 1))
 
         def sample(row):
-            if not temperature:
+            if not temperature or not top_p or top_k == 1:
                 return int(mx.argmax(row))
-            p = np.asarray(
-                mx.softmax(row.astype(mx.float32).reshape(-1) / temperature)
-            ).astype(np.float64)
+            logits = row.astype(mx.float32).reshape(-1)
+            if 0 < top_k < logits.size:
+                indices = mx.argpartition(-logits, top_k - 1)[:top_k]
+                logits = mx.put_along_axis(mx.full(logits.shape, -mx.inf), indices, logits[indices], axis=-1)
+            scaled = (logits - mx.max(logits)) / max(temperature, 2.0**-126)
+            p = np.asarray(mx.softmax(scaled)).astype(np.float64)
             if top_p < 1:
                 order = np.argsort(-p)
                 p[order[np.cumsum(p[order]) - p[order] >= top_p]] = 0

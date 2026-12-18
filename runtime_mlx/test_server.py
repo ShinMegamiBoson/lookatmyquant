@@ -5,6 +5,7 @@ import http.client
 import json
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,7 +72,7 @@ def test_output_parser() -> None:
     r, c, t, f = parse('<|message_model|><|content_thinking|>Read it.<|end_message|><|message_model|>read<|content_invoke_tool_json|>'
                        '{"name":"read","args":{"path":"a b/ü.py"}}<|end_message|><|message_model|>bash<|content_invoke_tool_json|>{}', {"read"})
     assert r == "Read it." and c == "" and f == "tool_calls"
-    assert t == [{"name": "read", "arguments": '{"path": "a b/ü.py"}'}], "stops after the first tool call"
+    assert t == [{"name": "read", "arguments": '{"path": "a b/ü.py"}'}]
 
     assert parse("bare text, no header<|content_model_end_sampling|>")[1] == "bare text, no header"
     assert parse("<|message_model|><|content_text|>hi<|end_message|><|message_user|>imagined turn")[1] == "hi"
@@ -235,6 +236,63 @@ def _call(port, method, path, body=None, headers=None):
         c.close()
 
 
+@contextmanager
+def running_server(engine, **options):
+    handler = make_handler(engine, "test", **options)
+    with BoundedHTTPServer(("127.0.0.1", 0), handler) as srv:
+        thread = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            yield srv.server_port
+        finally:
+            srv.shutdown()
+            thread.join()
+
+
+def test_http_queue_order_and_overflow(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from runtime_mlx.server import _Admission
+
+    entered, release = threading.Event(), threading.Event()
+    waiting = [threading.Event() for _ in range(2)]
+    order = []
+    acquire = _Admission.acquire
+
+    def observe(self, gone):
+        def check():
+            waiting[len(self.waiting) - 1].set()
+            return gone()
+        return acquire(self, check)
+
+    monkeypatch.setattr(_Admission, "acquire", observe)
+
+    class Serial(FakeEngine):
+        def prepare(self, req):
+            order.append(req["n"])
+            return super().prepare(req)
+
+        def run(self, job, emit, gone):
+            entered.set()
+            assert release.wait(5)
+            return super().run(job, emit, gone)
+
+    with running_server(Serial(), max_queue=2) as port, ThreadPoolExecutor(3) as pool:
+        def post(n):
+            return _call(port, "POST", "/v1/chat/completions", {"n": n})[0]
+
+        jobs = [pool.submit(post, 0)]
+        try:
+            assert entered.wait(3)
+            for i in range(2):
+                jobs.append(pool.submit(post, i + 1))
+                assert waiting[i].wait(3)
+            assert post(3) == 503
+        finally:
+            release.set()
+        assert [j.result() for j in jobs] == [200] * 3
+        assert order == [0, 1, 2]
+
+
 def test_network_auth_and_generation_admission():
     entered, release = threading.Event(), threading.Event()
 
@@ -253,7 +311,7 @@ def test_network_auth_and_generation_admission():
     else:
         raise AssertionError("network listener must require a key")
 
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, "test", api_key="test-key", loopback=False))
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, "test", api_key="test-key", loopback=False, max_queue=0))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_port
     auth = {"Authorization": "Bearer test-key"}
@@ -675,7 +733,7 @@ def test_continuous_batch_server_wiring() -> None:
 
     srv = BoundedHTTPServer(
         ("127.0.0.1", 0),
-        make_handler(ConcurrentFakeEngine(), "inkling-batch"),
+        make_handler(ConcurrentFakeEngine(), "inkling-batch", max_queue=0),
         max_connections=24,
     )
     threading.Thread(target=srv.serve_forever, daemon=True).start()

@@ -1083,11 +1083,14 @@ class Turbo4CUDAEngine:
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
 
-    def _sample_token(self, logits_1: torch.Tensor, temperature: float, gen: torch.Generator | None) -> int:
-        if temperature <= 0.0:
-            return int(torch.argmax(logits_1[0]).item())
-        probs = torch.softmax(logits_1[0].float() / float(temperature), dim=-1)
-        return int(torch.multinomial(probs, num_samples=1, generator=gen).item())
+    def _sample_token(self, logits_1: torch.Tensor, temperature: float, gen: torch.Generator | None,
+                      top_p: float = 1., top_k: int = 0) -> int:
+        from ..sampling import sampling_probs
+
+        if temperature == 0 or top_p == 0 or top_k == 1:
+            return int(logits_1[0].argmax().item())
+        probs = sampling_probs(logits_1[0], temperature, top_p, top_k)
+        return int(torch.multinomial(probs, 1, generator=gen).item())
 
     def _prefill_target_chunk(self, tokens, start, depths, anc3, *, final, save_taps):
         k = self._k
@@ -1217,6 +1220,8 @@ class Turbo4CUDAEngine:
         *,
         sync_mtp: bool = True,
         temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
         gen: torch.Generator | None = None,
         prefill_chunk: int | None = None,
         return_logits: bool = False,
@@ -1242,7 +1247,8 @@ class Turbo4CUDAEngine:
         self.reset_caches()
         sync_mtp = sync_mtp and self.mtp_variant != "none"
         if T == 1 or chunk == 1:
-            return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen, return_logits=return_logits)
+            return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen, top_p, top_k,
+                                            return_logits=return_logits)
 
         depths = torch.arange(min(chunk, T), dtype=torch.int32, device=self.device)
         # One path owns each head. Each step reads the three live convolution slots
@@ -1265,7 +1271,7 @@ class Turbo4CUDAEngine:
                 if return_logits:
                     return logits[0]
                 if temperature > 0.0:
-                    curr_tok = self._sample_token(logits, temperature, gen)
+                    curr_tok = self._sample_token(logits, temperature, gen, top_p, top_k)
                 else:
                     self._k["argmax_bf16"](logits, self.argmax_buf[:1])
                     curr_tok = int(self.argmax_buf[0].item())
@@ -1278,7 +1284,8 @@ class Turbo4CUDAEngine:
             self.draft_tok_buf[0] = curr_tok
         return curr_tok
 
-    def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen, *, return_logits=False) -> int | torch.Tensor:
+    def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen, top_p=1., top_k=0,
+                            *, return_logits=False) -> int | torch.Tensor:
         T = len(prompt_ids)
         block_size = 16
         if sync_mtp:
@@ -1308,7 +1315,7 @@ class Turbo4CUDAEngine:
             if s1 == T:
                 if return_logits:
                     return last_lg[0]
-                curr_tok = (self._sample_token(last_lg, temperature, gen) if last_lg is not None
+                curr_tok = (self._sample_token(last_lg, temperature, gen, top_p, top_k) if last_lg is not None
                             else int(self.argmax_buf[0].item()))
             if sync_mtp:
                 cnt = s1 - s0
@@ -1344,6 +1351,8 @@ class Turbo4CUDAEngine:
         eos_ids: set[int] | None = None,
         mode: str = "autospec32",
         temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
         seed: int | None = None,
         stats_out: dict[str, Any] | None = None,
         prefill_chunk: int | None = None,
@@ -1365,7 +1374,8 @@ class Turbo4CUDAEngine:
 
         torch.cuda.synchronize(self.device)
         t_p0 = time.perf_counter()
-        curr_tok = self.prefill(ids, sync_mtp=use_spec, temperature=temperature, gen=gen, prefill_chunk=prefill_chunk)
+        curr_tok = self.prefill(ids, sync_mtp=use_spec, temperature=temperature, gen=gen,
+                                top_p=top_p, top_k=top_k, prefill_chunk=prefill_chunk)
         torch.cuda.synchronize(self.device)
         prefill_s = time.perf_counter() - t_p0
         if stats_out is not None:
@@ -1405,7 +1415,7 @@ class Turbo4CUDAEngine:
                     self.draft_tok_buf[0] = curr_tok
                     if temperature > 0.0:
                         lg = self._forward_target_body(1, tree_name=None, return_logits=True)
-                        curr_tok = self._sample_token(lg, temperature, gen)
+                        curr_tok = self._sample_token(lg, temperature, gen, top_p, top_k)
                     else:
                         assert self.dense_graph is not None
                         self.dense_graph.replay()

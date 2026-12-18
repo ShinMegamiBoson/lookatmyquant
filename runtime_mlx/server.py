@@ -37,11 +37,13 @@ import logging
 import math
 import os
 import re
+import select
 import socket
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
@@ -75,8 +77,9 @@ from .runtime import chat_query_start, opening_query_options
 
 logger = logging.getLogger(__name__)
 
-MAX_REQUEST_BYTES = 1 << 20
-MAX_CONNECTIONS = 8
+MAX_REQUEST_BYTES = 16 << 20
+MAX_CONNECTIONS = 32
+DEFAULT_MAX_QUEUE = 8
 REQUEST_TIMEOUT = 15
 UI_PAGE = Path(__file__).with_name("chat.html")
 UI_HEADERS = {
@@ -190,11 +193,20 @@ class RequestError(Exception):
 # --------------------------------------------------------------------------- request -> template
 
 
-def request_tools(req: dict, *, allow_selection: bool = True) -> tuple[list, set[str]]:
-    """Select the tools shown to the model and the names accepted in its response."""
-    if req.get("functions") is not None or req.get("function_call") is not None:
-        raise RequestError(400, "use tools and tool_choice for function calls")
+def request_tools(req: dict, *, messages: list | None = None, allow_selection: bool = True) -> tuple[list, set[str]]:
+    """Select declared functions and optionally guide a non-native chat template."""
     tools = req.get("tools")
+    choice = req.get("tool_choice")
+    functions = req.get("functions")
+    if functions is not None:
+        if tools is not None or not isinstance(functions, list):
+            raise RequestError(400, "functions must be an array and cannot be combined with tools")
+        tools = [{"type": "function", "function": fn} for fn in functions]
+    legacy = req.get("function_call")
+    if legacy is not None:
+        if choice is not None or (not isinstance(legacy, dict) and legacy not in ("auto", "none")):
+            raise RequestError(400, "invalid or conflicting function_call")
+        choice = {"type": "function", "function": legacy} if isinstance(legacy, dict) else legacy
     if tools is not None and not isinstance(tools, list):
         raise RequestError(400, "tools must be an array")
     tool_names: set[str] = set()
@@ -204,21 +216,34 @@ def request_tools(req: dict, *, allow_selection: bool = True) -> tuple[list, set
         if not isinstance(name, str) or not name:
             raise RequestError(400, "each tool must declare a named function")
         tool_names.add(name)
-    choice = req.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("auto", "none", "any"):
+        choice = choice["type"]
     if choice == "none":
         return [], set()
-    if choice in (None, "auto") or (allow_selection and choice == "required"):
+    if choice in (None, "auto"):
         return tools or [], tool_names
     if not allow_selection:
         raise RequestError(400, "this model supports tool_choice 'auto' and 'none'")
-    if isinstance(choice, dict) and choice.get("type") == "function":
-        # Responses uses a flat name, Chat Completions nests it under function.
+    if choice in ("required", "any"):
+        if not tools:
+            raise RequestError(400, "required tool_choice needs at least one tool")
+        guidance = "Call at least one of the available tools in your next reply."
+    elif isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
         fn = choice.get("function", choice)
         name = fn.get("name") if isinstance(fn, dict) else None
         if not isinstance(name, str) or name not in tool_names:
             raise RequestError(400, "tool_choice must name a declared function")
-        return [tool for tool in tools if tool["function"]["name"] == name], {name}
-    raise RequestError(400, "tool_choice must be 'auto', 'none', 'required' or a named function")
+        tools = [next(t for t in tools if t["function"]["name"] == name)]
+        tool_names = {name}
+        guidance = f"Call the {name} tool in your next reply."
+    else:
+        raise RequestError(400, "tool_choice must be 'auto', 'none', 'required' or a named function")
+    if messages is not None:
+        if messages and messages[0]["role"] == "system" and isinstance(messages[0]["content"], str):
+            messages[0] = dict(messages[0], content=messages[0]["content"] + "\n\n" + guidance)
+        else:
+            messages.insert(0, {"role": "system", "content": guidance})
+    return tools, tool_names
 
 
 def _image_source(part):
@@ -259,7 +284,11 @@ def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
     for m in msgs:
         if not isinstance(m, dict):
             raise RequestError(400, "each message must be an object")
-        role = "system" if m.get("role") == "developer" else m.get("role")
+        role = m.get("role")
+        if role == "developer":
+            role = "system"
+        elif role == "function":
+            role = "tool"
         if role not in ("system", "user", "assistant", "tool"):
             raise RequestError(400, f"unsupported role: {m.get('role')!r}")
         content = m.get("content")
@@ -268,7 +297,7 @@ def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
             for p in content:
                 if isinstance(p, str):
                     parts.append(p)
-                elif isinstance(p, dict) and p.get("type") in (None, "text", "input_text"):
+                elif isinstance(p, dict) and p.get("type") in (None, "text", "input_text", "output_text"):
                     part = p.get("text")
                     if not isinstance(part, str):
                         raise RequestError(400, "text content parts require a string")
@@ -292,6 +321,8 @@ def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
                 nm["reasoning_content"] = rc
             calls = []
             raw_calls = m.get("tool_calls")
+            if raw_calls is None and m.get("function_call") is not None:
+                raw_calls = [{"function": m["function_call"]}]
             if raw_calls is not None and not isinstance(raw_calls, list):
                 raise RequestError(400, "tool_calls must be an array")
             for tc in raw_calls or []:
@@ -512,6 +543,9 @@ def anthropic_to_openai(req: dict) -> dict:
     if "cache_prompt" in req:
         oai["cache_prompt"] = req["cache_prompt"]
 
+    if "stop_sequences" in req:
+        oai["stop"] = req["stop_sequences"]
+
     # Map Anthropic thinking / output_config.effort -> reasoning_effort
     effort = req.get("reasoning_effort")
     if effort is None and isinstance(req.get("output_config"), dict):
@@ -609,18 +643,14 @@ def responses_to_openai(req: dict) -> dict:
                     "type": "function",
                     "function": {"name": name, "arguments": item.get("arguments", "{}")},
                 }
-                if out_msgs and out_msgs[-1]["role"] == "assistant" and not out_msgs[-1].get("tool_calls"):
-                    out_msgs[-1]["tool_calls"] = [call]
-                    if pending_reasoning:
-                        prev = out_msgs[-1].get("reasoning_content", "")
-                        out_msgs[-1]["reasoning_content"] = "\n\n".join(x for x in [prev, *pending_reasoning] if x)
-                        pending_reasoning = []
-                else:
-                    am: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": [call]}
-                    if pending_reasoning:
-                        am["reasoning_content"] = "\n\n".join(pending_reasoning)
-                        pending_reasoning = []
-                    out_msgs.append(am)
+                if not out_msgs or out_msgs[-1]["role"] != "assistant":
+                    out_msgs.append({"role": "assistant", "content": ""})
+                assistant = out_msgs[-1]
+                assistant.setdefault("tool_calls", []).append(call)
+                if pending_reasoning:
+                    prev = assistant.get("reasoning_content", "")
+                    assistant["reasoning_content"] = "\n\n".join(x for x in [prev, *pending_reasoning] if x)
+                    pending_reasoning = []
             elif itype == "function_call_output":
                 out_val = item.get("output", "")
                 # Preserve multimodal results, but serialize arbitrary JSON arrays as before.
@@ -664,7 +694,7 @@ def responses_to_openai(req: dict) -> dict:
         oai["max_tokens"] = req["max_output_tokens"]
     elif req.get("max_tokens") is not None:
         oai["max_tokens"] = req["max_tokens"]
-    for k in ("temperature", "top_p", "top_k", "stream", "cache_prompt", "seed"):
+    for k in ("temperature", "top_p", "top_k", "stream", "cache_prompt", "seed", "stop", "functions", "function_call"):
         if k in req:
             oai[k] = req[k]
     if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
@@ -784,7 +814,7 @@ class OutputParser:
             return
         out.append(("tool", {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                              "function": {"name": name, "arguments": arguments}}))
-        self.done, self.finish = True, "tool_calls"
+        self.finish = "tool_calls"
 
     def feed(self, t: int) -> list:
         I, out, st = self.I, [], self.state
@@ -1068,19 +1098,26 @@ class Qwen4OutputParser:
 # --------------------------------------------------------------------------- engine
 
 
-def _stacked_prompt_cache(args):
+def _prompt_cache_size(args):
     if (getattr(args, "no_prefix_cache", False) or os.environ.get("LAMQ_API_KEY")
             or not _is_loopback(getattr(args, "host", "127.0.0.1"))):
+        return 0
+    count = getattr(args, "prompt_cache", None)
+    return 2 if count is None else count
+
+
+def _stacked_prompt_cache(args):
+    count = _prompt_cache_size(args)
+    if not count or (getattr(args, "prompt_cache", None) is None
+                     and getattr(args, "global_kv", None) not in (None, "fp16", "auto")):
         return None
     if getattr(args, "prompt_cache_dir", None) is not None or getattr(args, "prompt_cache_gb", None) is not None:
         raise ValueError("Stacked MLX supports in-memory --prompt-cache only. "
                          "Remove --prompt-cache-dir and --prompt-cache-gb.")
-    if not args.prompt_cache:
-        return None
     from .inkling.stacked import StackedPromptCache
 
     StackedPromptCache.validate_mode(getattr(args, "global_kv", None))
-    return StackedPromptCache(max_entries=args.prompt_cache)
+    return StackedPromptCache(max_entries=count)
 
 
 class Engine:
@@ -1146,8 +1183,6 @@ class Engine:
         from .inkling.batch import supports_batching
         from .inkling.generate import _unwrap_model
         automaton = automaton_options(args)
-        if not automaton and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
-            raise ValueError("--seed on MLX requires a packed Qwen4 or stacked Inkling model")
         if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
             raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
         if fmt != "qwen4-packed-1" and args.prefill_chunk < -1:
@@ -1209,7 +1244,8 @@ class Engine:
                         eos.add(tid)
             self.eos_ids = eos
             self.scheduler = None
-            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache) if args.prompt_cache else None
+            count = _prompt_cache_size(args)
+            self.prompt_cache = Qwen4PromptCache(max_entries=count) if count else None
             self.max_concurrent = 1
             mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
             log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}, single-stream) in "
@@ -1226,7 +1262,8 @@ class Engine:
             log(f"loaded {args.model} (stacked Inkling, single-stream) in {time.perf_counter() - t:.1f}s, "
                 f"{mx.get_active_memory() / 1e9:.2f} GB")
             return
-        cache_dir = getattr(args, "prompt_cache_dir", None)
+        cache_count = _prompt_cache_size(args)
+        cache_dir = getattr(args, "prompt_cache_dir", None) if cache_count else None
         req_max_batch = 1 if automaton else max(1, int(getattr(args, "max_batch", 32)))
         kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
         kv_single_only = kv_mode_active not in ("fp16", "fp8", "q4", "nested")
@@ -1236,11 +1273,6 @@ class Engine:
             req_max_batch = 1
         if req_max_batch > 1 and supports_batching(self.m):
             self.prompt_cache = None
-            allow_pfx = (
-                not getattr(args, "no_prefix_cache", False)
-                and _is_loopback(getattr(args, "host", "127.0.0.1"))
-                and not os.environ.get("LAMQ_API_KEY")
-            )
             self.scheduler = ContinuousBatchScheduler(
                 self.m,
                 drafter=self.drafter,
@@ -1248,7 +1280,7 @@ class Engine:
                 max_batch=req_max_batch,
                 prefill_step=max(64, int(getattr(args, "prefill_step", 512))),
                 dspark_max_batch=max(0, int(getattr(args, "dspark_max_batch", 4))),
-                enable_prefix_cache=allow_pfx,
+                enable_prefix_cache=bool(cache_count),
                 auto_start=False,
             )
             self.max_concurrent = req_max_batch * 2
@@ -1260,11 +1292,11 @@ class Engine:
 
                 self.prompt_cache = DiskPromptCache(
                     cache_dir,
-                    max_entries=max(1, int(args.prompt_cache or 2)),
+                    max_entries=cache_count,
                     max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
                 )
-            elif args.prompt_cache:
-                self.prompt_cache = PromptCache(max_entries=args.prompt_cache)
+            elif cache_count:
+                self.prompt_cache = PromptCache(max_entries=cache_count)
             else:
                 self.prompt_cache = None
         batch_note = f", max_batch={req_max_batch}" if self.scheduler is not None else ", single-stream"
@@ -1282,7 +1314,7 @@ class Engine:
         messages = normalize_messages(req.get("messages"), images=images)
         if guard and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
-        tools, tool_names = request_tools(req, allow_selection=False)
+        tools, tool_names = request_tools(req, messages=messages)
         effort = req.get("reasoning_effort")
         if isinstance(effort, dict):
             effort = effort.get("effort")
@@ -1291,11 +1323,14 @@ class Engine:
             if effort not in EFFORTS:
                 raise RequestError(400, "unknown reasoning_effort")
         else:
-            effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
+            effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=1)
         if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             effort = _qwen4_effort(effort)
         elif effort == "off":
             effort = "none"
+        elif (getattr(self, "fmt", "inkling2-packed") in ("inkling2-packed", "inkling-stacked-mac-v1")
+              and isinstance(effort, (float, int))):
+            effort = min(effort, 0.99)  # Inkling's template caps numeric budgets.
         add_prompt = req.get("add_generation_prompt", True)
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
@@ -1363,16 +1398,16 @@ class Engine:
             top_k = min(top_k, self.m.lm_head.rows)
         elif fmt == "inkling2-packed":
             top_k = min(top_k, self.m.lm_head.order_mx.size)
-        elif not automaton_options(self.args) and (top_k or seed is not None):
-            raise RequestError(400, "top_k and seed are unavailable for this MLX model")
+        temperature = _number(req, "temperature", self.args.temp, low=0, high=2)
+        top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
         return {
             "ids": ids,
             **query_options,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, ctx - len(ids)),
-            "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
-            "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
+            "temp": temperature if top_p or automaton_options(self.args) else 0.,
+            "top_p": top_p,
             "top_k": top_k,
             "seed": seed,
             "starts_in_think": starts_in_think,
@@ -1436,12 +1471,12 @@ class Engine:
                 n_gen += 1
                 for ev in parser.feed(int(payload)):
                     emit(*ev)
-                if parser.done or n_gen >= job["max_tokens"]:
+                if parser.done or getattr(emit, "matched_stop", None) or n_gen >= job["max_tokens"]:
                     aborted.set()
                     break
             for ev in parser.close():
                 emit(*ev)
-            finish = parser.finish if parser.done else "length"
+            finish = parser.finish if parser.done or parser.finish == "tool_calls" else "length"
         finally:
             aborted.set()
             elapsed = time.perf_counter() - t0
@@ -1515,7 +1550,7 @@ class Engine:
 
             common = {
                 "max_tokens": job["max_tokens"], "eos_ids": {self.ids["eos"]}, "temp": job["temp"], "top_p": job["top_p"],
-                "top_k": job["top_k"], "stats_out": stats, "prefill_chunk": self.args.prefill_chunk,
+                "top_k": job["top_k"], "seed": job.get("seed"), "stats_out": stats, "prefill_chunk": self.args.prefill_chunk,
                 "prompt_cache": self.prompt_cache if job["use_cache"] else None,
             }
             if self.drafter is not None:
@@ -1527,6 +1562,7 @@ class Engine:
             runtime = _recall_runtime(self.rt, job, self.args) if getattr(self.rt, "_bounded_cfg", None) else self.rt
             gen = runtime._token_batches(
                 ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
+                top_k=job.get("top_k", 0), seed=job.get("seed"),
                 stats_out=stats, prefill_chunk=self.args.prefill_chunk, explicit_query_start=job.get("explicit_query_start"),
                 explicit_query_end=job.get("explicit_query_end"), query_prefix_skip=job.get("query_prefix_skip", 0),
             )
@@ -1538,9 +1574,9 @@ class Engine:
                     n_gen += 1
                     for ev in parser.feed(int(t)):
                         emit(*ev)
-                    if parser.done or n_gen >= job["max_tokens"]:
+                    if parser.done or getattr(emit, "matched_stop", None) or n_gen >= job["max_tokens"]:
                         break
-                if parser.done or n_gen >= job["max_tokens"]:
+                if parser.done or getattr(emit, "matched_stop", None) or n_gen >= job["max_tokens"]:
                     break
                 if time.perf_counter() - last_check > 2.0:
                     last_check = time.perf_counter()
@@ -1548,7 +1584,7 @@ class Engine:
                         raise ClientGone()
             for ev in parser.close():
                 emit(*ev)
-            finish = parser.finish if parser.done else "length"
+            finish = parser.finish if parser.done or parser.finish == "tool_calls" else "length"
         finally:
             gen.close()
             elapsed = time.perf_counter() - t0
@@ -1577,11 +1613,145 @@ class Engine:
 # --------------------------------------------------------------------------- HTTP
 
 
+class StopSequenceFilter:
+    """Buffer only assistant text. A matched stop also cancels the decoder."""
+
+    def __init__(self, stop):
+        if stop is None:
+            stop = []
+        if isinstance(stop, str):
+            stop = [stop]
+        if not isinstance(stop, list) or len(stop) > 16 or any(not isinstance(s, str) or not s for s in stop):
+            raise RequestError(400, "stop must contain at most 16 nonempty strings")
+        self.stops = stop
+        self.hold = max(map(len, stop), default=1) - 1
+        self.pending = ""
+        self.matched_stop = None
+
+    def flush(self):
+        if self.pending:
+            self.emit("content", self.pending)
+            self.pending = ""
+
+    def __call__(self, kind, payload):
+        if self.matched_stop:
+            return
+        if kind != "content":
+            if kind == "tool":
+                self.flush()
+            self.emit(kind, payload)
+            return
+        text = self.pending + payload
+        end = len(text)
+        for stop in self.stops:
+            pos = text.find(stop)
+            if 0 <= pos < end:
+                end, self.matched_stop = pos, stop
+        if self.matched_stop:
+            self.pending = ""
+        else:
+            # Retain at most the longest possible partial match. Most
+            # ordinary chunks contain no candidate prefix and can go out now.
+            start = max(0, end - self.hold)
+            for stop in self.stops:
+                pos = text.find(stop[0], start, end)
+                if pos >= 0:
+                    end = pos
+            self.pending = text[end:]
+        if end:
+            self.emit("content", text[:end])
+
+    def anthropic_reason(self, finish):
+        if self.matched_stop:
+            return "stop_sequence"
+        return {"tool_calls": "tool_use", "length": "max_tokens"}.get(finish, "end_turn")
+
+    def run(self, engine, job, emit, gone):
+        if not self.stops:
+            return engine.run(job, emit, gone)
+        self.emit = emit
+        usage, finish = engine.run(job, self, lambda: self.matched_stop is not None or gone())
+        self.flush()
+        return usage, "stop" if self.matched_stop else finish
+
+
+class _Admission:
+    """Reserve generation slots in arrival order, including during handoff."""
+
+    def __init__(self, concurrency, max_queue):
+        self.max_queue = max_queue
+        self.free = concurrency
+        self.waiting = deque()
+        self.changed = threading.Condition()
+
+    def acquire(self, gone):
+        with self.changed:
+            if self.free and not self.waiting:
+                self.free -= 1
+                return True
+            if len(self.waiting) >= self.max_queue + self.free:
+                return False
+            ticket = object()
+            self.waiting.append(ticket)
+            try:
+                while True:
+                    if gone():
+                        raise ClientGone()
+                    if self.free and self.waiting[0] is ticket:
+                        self.free -= 1
+                        return True
+                    self.changed.wait(0.05)
+            finally:
+                self.waiting.remove(ticket)
+                self.changed.notify_all()
+
+    def release(self):
+        with self.changed:
+            self.free += 1
+            self.changed.notify_all()
+
+
+# RFC 9112 chunk extensions use token names and token or quoted-string values.
+_TOKEN = rb"[!#$%&'*+\-.^_\x60|~0-9a-zA-Z]+"
+_QUOTED = rb'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t !-~\x80-\xff])*"'
+_CHUNK_LINE = re.compile(
+    rb"([0-9a-fA-F]+)(?:[ \t]*;[ \t]*" + _TOKEN +
+    rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?)*\r\n"
+)
+_TRAILER = re.compile(_TOKEN + rb":[\t -~\x80-\xff]*\r\n")
+
+
+def _read_chunked(stream, limit):
+    body = bytearray()
+    while True:
+        match = _CHUNK_LINE.fullmatch(stream.readline(8192))
+        if not match:
+            raise RequestError(400, "invalid chunk size or extension")
+        size = int(match[1], 16)
+        if size > limit - len(body):
+            raise RequestError(413, "request body is too large")
+        if not size:
+            break
+        data = stream.read(size)
+        if len(data) != size or stream.read(2) != b"\r\n":
+            raise RequestError(400, "invalid chunk framing")
+        body.extend(data)
+    remaining = 65536
+    while True:
+        line = stream.readline(min(remaining, 8192))
+        if line == b"\r\n":
+            return body
+        if not _TRAILER.fullmatch(line) or line.lower().startswith((b"content-length:", b"transfer-encoding:")):
+            raise RequestError(400, "invalid chunk trailer")
+        remaining -= len(line)
+
+
 class BoundedHTTPServer(ThreadingHTTPServer):
     """Bound the number of HTTP worker threads, including connections still sending headers."""
 
     def __init__(self, address, handler, *, max_connections: int = MAX_CONNECTIONS):
-        self._connections = threading.BoundedSemaphore(max(MAX_CONNECTIONS, int(max_connections)))
+        self.request_queue_size = max(MAX_CONNECTIONS, int(max_connections), getattr(handler, "connection_floor", 0))
+        self._connections = threading.BoundedSemaphore(self.request_queue_size)
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -1603,7 +1773,8 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._connections.release()
 
 
-def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback: bool = True, ui: bool = False):
+def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback: bool = True, ui: bool = False,
+                 max_queue: int | None = None):
     """Bind HTTP transport to an engine with `prepare`, `run` and `args.context`.
 
     `ui` serves the chat page at `GET /` and admits that page's same-origin requests.
@@ -1612,15 +1783,21 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
         raise ValueError("network listening requires an API key")
     page = UI_PAGE.read_bytes() if ui else b""
     max_concurrent = max(1, int(getattr(engine, "max_concurrent", 1)))
-    generation = threading.BoundedSemaphore(max_concurrent)
+    if max_queue is None:
+        max_queue = getattr(getattr(engine, "args", None), "max_queue", DEFAULT_MAX_QUEUE)
+    if type(max_queue) is not int or max_queue < 0:
+        raise ValueError("max_queue must be a nonnegative integer")
+    generation = _Admission(max_concurrent, max_queue)
     expected_auth = f"Bearer {api_key}".encode() if api_key else None
     expected_xkey = api_key.encode() if api_key else None
     max_body = MAX_REQUEST_BYTES
-    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", *NANO_FORMATS):
+    if (getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", *NANO_FORMATS)
+            or getattr(engine, "supports_vision", False) or getattr(getattr(engine, "model", None), "vision", None) is not None):
         from .vision_common import MAX_IMAGE_BYTES
         max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 
     class Handler(BaseHTTPRequestHandler):
+        connection_floor = max_concurrent + max_queue + 16
         protocol_version = "HTTP/1.1"
         server_version = "lamq-serve"
         timeout = REQUEST_TIMEOUT
@@ -1639,6 +1816,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             deadline.start()
             try:
                 self.handle_one_request()
+            except ConnectionError:
+                # A deadline or peer reset may close the socket mid-read or mid-reply.
+                pass
             finally:
                 deadline.cancel()
                 self.close_connection = True
@@ -1705,10 +1885,14 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 self._error(417, "Expect is not supported")
             return False
 
-        def _gone(self) -> bool:
+        def _gone(self, *, waiting=False) -> bool:
             # A read-side FIN still permits a complete response. SO_ERROR reports
             # resets, and the streaming writer detects broken response channels.
             try:
+                # Queued clients can close normally without a reset. Peek only
+                # while waiting, preserving half-closed active HTTP clients.
+                if waiting and select.select([self.connection], [], [], 0)[0]:
+                    return not self.connection.recv(1, socket.MSG_PEEK)
                 return bool(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
             except OSError:
                 return True
@@ -1774,29 +1958,31 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 self._error(404, "endpoint not found")
                 return
             lengths = self.headers.get_all("Content-Length", [])
-            if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
-                self._error(400, "one Content-Length header is required")
-                return
+            encodings = self.headers.get_all("Transfer-Encoding", [])
+            limit = MAX_REQUEST_BYTES if utility is not None else max_body
             try:
-                length = int(lengths[0])
-            except ValueError:
-                length = 0
-            if length <= 0 or not lengths[0].isascii() or not lengths[0].isdigit():
-                self._error(400, "invalid Content-Length")
-                return
-            if length > (MAX_REQUEST_BYTES if utility is not None else max_body):
-                self._error(413, "request body is too large")
-                return
-            if self.headers.get_content_type() != "application/json":
-                self._error(415, "Content-Type must be application/json")
-                return
-            try:
-                raw = self.rfile.read(length)
-                if len(raw) != length:
-                    raise ValueError("incomplete request body")
+                if encodings:
+                    if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+                        raise RequestError(400, "invalid or ambiguous Transfer-Encoding")
+                else:
+                    if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+                        raise RequestError(400, "one valid Content-Length header is required")
+                    length = int(lengths[0])
+                    if length > limit:
+                        raise RequestError(413, "request body is too large")
+                    if not length:
+                        raise RequestError(400, "empty request body")
+                if self.headers.get_content_type() != "application/json":
+                    raise RequestError(415, "Content-Type must be application/json")
+                raw = _read_chunked(self.rfile, limit) if encodings else self.rfile.read(length)
+                if not encodings and len(raw) != length:
+                    raise RequestError(400, "incomplete request body")
                 req = json.loads(raw)
                 if not isinstance(req, dict):
                     raise TypeError("request body must be a JSON object")
+            except RequestError as e:
+                self._error(e.status, e.message, e.etype)
+                return
             except (TypeError, ValueError, RecursionError):
                 self._error(400, "invalid JSON request body")
                 return
@@ -1807,7 +1993,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             if utility is None and self.headers.get("Origin") and req.get("model", model_id) != model_id:
                 self._error(409, "the served model has changed", "model_changed")
                 return
-            if not generation.acquire(blocking=False):
+            del raw
+            try:
+                admitted = generation.acquire(lambda: self._gone(waiting=True))
+            except ClientGone:
+                return
+            if not admitted:
                 self._error(503, "model is busy", "server_overloaded")
                 return
             try:
@@ -1847,6 +2038,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     oai_req = anthropic_to_openai(req)
                 else:
                     oai_req = responses_to_openai(req)
+                self.stop = StopSequenceFilter(oai_req.get("stop"))
                 job = engine.prepare(self._request_policy(oai_req))
             except RequestError as e:
                 self._error(e.status, e.message, e.etype)
@@ -1871,7 +2063,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 (calls if kind == "tool" else text[kind]).append(payload)
 
             try:
-                usage, finish = engine.run(job, emit, self._gone)
+                usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
                 return
             except Exception:
@@ -1895,7 +2087,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 (calls if kind == "tool" else text[kind]).append(payload)
 
             try:
-                usage, finish = engine.run(job, emit, self._gone)
+                usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
                 return
             except Exception:
@@ -1915,7 +2107,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 except ValueError:
                     inp = {}
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": inp})
-            stop_reason = {"tool_calls": "tool_use", "length": "max_tokens"}.get(finish, "end_turn")
+            stop_reason = self.stop.anthropic_reason(finish)
             cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
             self._json(200, {
                 "id": "msg_" + uuid.uuid4().hex[:24],
@@ -1924,7 +2116,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 "model": model_id,
                 "content": blocks,
                 "stop_reason": stop_reason,
-                "stop_sequence": None,
+                "stop_sequence": self.stop.matched_stop,
                 "usage": {
                     "input_tokens": int(usage.get("prompt_tokens", 0)),
                     "output_tokens": int(usage.get("completion_tokens", 0)),
@@ -1941,7 +2133,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 (calls if kind == "tool" else text[kind]).append(payload)
 
             try:
-                usage, finish = engine.run(job, emit, self._gone)
+                usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
                 return
             except Exception:
@@ -2046,7 +2238,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             try:
                 chunk({"role": "assistant", "content": ""})
                 ka.start()
-                usage, finish = engine.run(job, emit, lambda: broken.is_set() or self._gone())
+                usage, finish = self.stop.run(engine, job, emit, lambda: broken.is_set() or self._gone())
                 started.set()
                 ka.join()
                 chunk({}, finish)
@@ -2129,15 +2321,15 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     },
                 })
                 ka.start()
-                usage, finish = engine.run(job, emit, lambda: broken.is_set() or self._gone())
+                usage, finish = self.stop.run(engine, job, emit, lambda: broken.is_set() or self._gone())
                 started.set()
                 ka.join()
                 close_block()
-                stop_reason = {"tool_calls": "tool_use", "length": "max_tokens"}.get(finish, "end_turn")
+                stop_reason = self.stop.anthropic_reason(finish)
                 cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
                 send_ev("message_delta", {
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": self.stop.matched_stop},
                     "usage": {
                         "input_tokens": int(usage.get("prompt_tokens", 0)),
                         "output_tokens": int(usage.get("completion_tokens", 0)),
@@ -2251,7 +2443,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 send_ev("response.created", {"response": base_resp})
                 send_ev("response.in_progress", {"response": base_resp})
                 ka.start()
-                usage, finish = engine.run(job, emit, lambda: broken.is_set() or self._gone())
+                usage, finish = self.stop.run(engine, job, emit, lambda: broken.is_set() or self._gone())
                 started.set()
                 ka.join()
                 status = "incomplete" if finish == "length" else "completed"
@@ -2319,9 +2511,10 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--temp", "--temperature", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
-    p.add_argument("--seed", type=int, help="default sampling seed for Nano, Qwen4, stacked Inkling or CUDA")
+    p.add_argument("--seed", type=int, help="default sampling seed")
+    p.add_argument("--max-queue", type=int, default=DEFAULT_MAX_QUEUE, help="waiting requests beyond active slots (0 rejects immediately)")
     p.add_argument("--prompt-cache", type=int,
-                   help="local single-user prompt snapshots kept (Nano defaults to 4, others 0). Stacked MLX requires FP16 and stores snapshots in memory")
+                   help="local single-user prompt snapshots kept (Nano defaults to 4, other supported models to 2). Stacked MLX requires FP16 and stores snapshots in memory")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=argparse.SUPPRESS,
                    help="Nano memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
@@ -2339,7 +2532,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dspark-max-batch", type=int, default=4,
                    help="load-adaptive DSpark cutoff in batched mode: use DSpark up to B active requests (default 4)")
     p.add_argument("--no-prefix-cache", action="store_true",
-                   help="disable shared-prefix reuse in batched mode and stacked MLX prompt snapshots")
+                   help="disable prompt caching and shared-prefix reuse")
     p.add_argument("--no-verify", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--ui", action="store_true",
@@ -2357,7 +2550,7 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
-    if not (0 <= (args.prompt_cache or 0) <= 8 and args.context >= 2 and args.max_tokens > 0
+    if not (getattr(args, "max_queue", 0) >= 0 and 0 <= (args.prompt_cache or 0) <= 8 and args.context >= 2 and args.max_tokens > 0
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "top_k", 0) >= 0
             and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
             and getattr(args, "prompt_cache_gb", 20.0) >= 0
@@ -2373,7 +2566,7 @@ def serve(args: argparse.Namespace) -> int:
         engine_class = CudaEngine
     else:
         raise SystemExit("--device must be mlx, cuda, or cuda:N")
-    if not loopback or api_key:
+    if not _prompt_cache_size(args):
         args.prompt_cache = 0
         args.prompt_cache_dir = None
     elif getattr(args, "adapter", None) and getattr(args, "prompt_cache_dir", None):
@@ -2384,8 +2577,7 @@ def serve(args: argparse.Namespace) -> int:
     model_id = args.model_id or str(args.model).rstrip("/").split("/")[-1]
     with closing(engine_class(args)) as engine:
         handler = make_handler(engine, model_id, api_key=api_key, loopback=loopback, ui=args.ui)
-        max_conns = max(MAX_CONNECTIONS, int(getattr(engine, "max_concurrent", 1)) + 16)
-        with BoundedHTTPServer((args.host, args.port), handler, max_connections=max_conns) as srv:
+        with BoundedHTTPServer((args.host, args.port), handler) as srv:
             if not args.no_warmup:
                 engine.warmup()
             address = f"[{args.host}]" if ":" in args.host else args.host

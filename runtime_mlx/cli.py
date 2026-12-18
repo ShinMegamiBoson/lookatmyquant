@@ -59,7 +59,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
     parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for Nano, Qwen4, stacked Inkling, automaton or CUDA sampling")
+    parser.add_argument("--seed", type=int, help="random seed for sampling")
     add_drafter_args(parser)
     add_nano_args(parser)
     parser.add_argument("--reasoning-effort", "--effort", default="low", help="Nano reasoning effort (low, high, max)")

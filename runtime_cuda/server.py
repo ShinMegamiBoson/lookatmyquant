@@ -16,6 +16,7 @@ from runtime_mlx.server import (
     _completion_limit,
     _number,
     _prepare_vision,
+    _prompt_cache_size,
     _qwen4_effort,
     _recall_options,
     _recall_runtime,
@@ -51,9 +52,7 @@ class Engine:
                 self.model.warn_native_kv_pressure(args.context)
             self.is_qwen4 = engine == "qwen4"
             self.is_inkling = engine not in ("qwen4", "lamq_torch", "turbo4")
-            self.supports_sampling_filters = bool(automaton_options(args)) or engine in ("qwen4", "lamq_torch", "inkling_stacked")
-            if not self.supports_sampling_filters and (args.top_p != 1 or getattr(args, "top_k", 0)):
-                raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
+            self.supports_sampling_filters = True
             self.supports_prefill_chunk = not self.is_inkling or engine == "inkling_stacked"
             chunk = getattr(args, "prefill_chunk", -1)
             if engine == "inkling_stacked" and chunk is not None and chunk < -1:
@@ -79,13 +78,13 @@ class Engine:
             if not self.is_qwen4 and args.drafter:
                 self.drafter = load_drafter(self.model, args.drafter, context=args.context)
             self.draft_block_size = getattr(args, "draft_block_size", None)
-            cache_n = int(getattr(args, "prompt_cache", 0) or 0)
+            cache_n = _prompt_cache_size(args)
             cache_dir = getattr(args, "prompt_cache_dir", None)
-            if (cache_n > 0 or cache_dir) and getattr(self.model, "engine", None) in ("triton", "qwen4"):
+            if cache_n and getattr(self.model, "engine", None) in ("triton", "qwen4"):
                 from runtime_mlx.prompt_cache_disk import CudaPromptCache
 
                 self.prompt_cache = CudaPromptCache(
-                    max_entries=max(1, cache_n or 2),
+                    max_entries=cache_n,
                     cache_dir=cache_dir,
                     max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
                 )
@@ -113,7 +112,7 @@ class Engine:
         messages = normalize_messages(req.get("messages"), images=images)
         if generation and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
-        tools, tool_names = request_tools(req, allow_selection=False)
+        tools, tool_names = request_tools(req, messages=messages)
         add_generation_prompt = req.get("add_generation_prompt", True)
         if type(add_generation_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
@@ -137,12 +136,14 @@ class Engine:
             effort = effort.strip().lower()
             if effort not in EFFORTS:
                 raise RequestError(400, "Unknown reasoning effort")
-        elif type(effort) not in (float, int) or not 0 <= effort <= 0.99:
-            raise RequestError(400, "Reasoning effort must be in [0, 0.99]")
+        elif type(effort) not in (float, int) or not 0 <= effort <= 1:
+            raise RequestError(400, "Reasoning effort must be in [0, 1]")
         if getattr(self, "is_qwen4", False):
             effort = _qwen4_effort(effort)
         elif effort == "off":
             effort = "none"
+        elif self.is_inkling and isinstance(effort, (int, float)):
+            effort = min(effort, 0.99)
         options = {}
         if not self.is_inkling and not self.is_qwen4:
             options["enable_thinking"] = effort != "none"
@@ -192,8 +193,6 @@ class Engine:
             raise RequestError(400, "Temperature must be in [0, 2]")
         top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
         top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
-        if not self.supports_sampling_filters and (top_p != 1 or top_k):
-            raise RequestError(400, "top_p and top_k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
             **query_options,
@@ -255,11 +254,11 @@ class Engine:
                     fed = self.ids["eos"] if self.is_inkling and token in self.eos else token
                     for event in parser.feed(fed):
                         emit(*event)
-                    if parser.done or count >= job["max_tokens"]:
+                    if parser.done or getattr(emit, "matched_stop", None) or count >= job["max_tokens"]:
                         break
             for event in parser.close():
                 emit(*event)
-            if parser.done:
+            if parser.done or parser.finish == "tool_calls":
                 finish = parser.finish
         cached = int(stats.get("prompt_cached_tokens", 0) or 0)
         return {"prompt_tokens": len(ids), "completion_tokens": count, "total_tokens": len(ids) + count,

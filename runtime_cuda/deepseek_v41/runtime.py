@@ -576,7 +576,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         return super().forward(input_ids, start_pos, **kwargs)
 
     @torch.inference_mode()
-    def _stream_ids(self, ids, count, temperature, top_p, seed, verify_k, visual):
+    def _stream_ids(self, ids, count, temperature, top_p, seed, verify_k, visual, top_k=0):
         spec = (
             self.has_drafter
             and count > 2
@@ -594,6 +594,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             temperature,
             top_p,
             seed,
+            top_k=top_k,
             verify_k=min(verify_k, self.config.dspark_block_size),
         )
 

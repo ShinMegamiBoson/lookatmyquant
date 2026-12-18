@@ -332,13 +332,14 @@ def _sample_ordered_gpu(
     temp: float,
     top_p: float = 1.0,
     top_k: int = 0,
+    key: mx.array | None = None,
 ) -> mx.array:
     """Sample one vocab token ID on GPU directly from bucket-ordered pre-softcap logits (no 200K `inv_order` gather)."""
     if temp <= 0.0:
         return order_mx[mx.argmax(ordered_logits_1d)].astype(mx.int32)
     probs = logits_to_probs(softcap(ordered_logits_1d, cap), temp=temp, top_p=top_p, top_k=top_k)
     logp = mx.where(probs > 0.0, mx.log(mx.maximum(probs, 1e-38)), -float("inf"))
-    return order_mx[mx.random.categorical(logp)].astype(mx.int32)
+    return order_mx[mx.random.categorical(logp, key=key)].astype(mx.int32)
 
 
 class NgramDraftIndex:
@@ -706,6 +707,10 @@ def stream_serial(
             stats_out=stats_out, prefill=prefill, forward=forward,
         )
         return
+    if seed is not None:
+        mx.random.seed(seed & ((1 << 64) - 1))
+    if top_p == 0:
+        temp = 0.0
     th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     greedy = temp <= 0.0
     old_wire = mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
@@ -1165,6 +1170,7 @@ def stream_dspark(
     temp: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 0,
+    seed: int | None = None,
     max_logit_gap: float = 0.0,
     min_prob_ratio: float | None = None,
     ngram: bool = False,
@@ -1182,6 +1188,10 @@ def stream_dspark(
     """
     if temp < 0.0:
         raise ValueError(f"temp must be >= 0, got {temp}")
+    if seed is not None:
+        mx.random.seed(seed & ((1 << 64) - 1))
+    if top_p == 0:
+        temp = 0.0
     th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     eff_margin = _compile_margin(max_logit_gap, min_prob_ratio)
     all_tree_topos = {**TREE_TOPOLOGIES, **DYNBEAM_TOPOLOGIES}
