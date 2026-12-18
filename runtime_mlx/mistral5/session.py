@@ -40,9 +40,11 @@ class NanoSession:
         self.clear()
         self.model.close()
 
-    def encode(self, messages, effort, sources=(), *, public_only=False, gone=None):
+    def encode(
+        self, messages, effort, sources=(), *, tools=None, public_only=False, gone=None
+    ):
         if not sources:
-            return self.tok.chat(messages, effort), None
+            return self.tok.chat(messages, effort, tools=tools), None
         from PIL import Image
 
         from ..server import ClientGone
@@ -53,24 +55,23 @@ class NanoSession:
             raise ValueError(
                 "image input requires a Pixtral companion (--vision auto or a local path)"
             )
-        # Tokenize once with one sentinel per image. Each image needs at least
-        # one patch and an end marker. Reserve one token for the completion.
-        sources = list(sources)
-        layout = self.tok.chat(messages, effort, image_tokens=[(None,)] * len(sources))
-        spare = self.context - 1 - len(layout) - len(sources)
+        # Keep sources attached to their results if v15 reorders parallel
+        # calls. Reserve at least one patch and end marker per image.
+        markers = [(source,) for source in sources]
+        layout = self.tok.chat(messages, effort, image_tokens=markers, tools=tools)
+        spare = self.context - 1 - len(layout) - len(markers)
         if spare < 0:
             raise VisionContextError("images exceed the available context")
         pixel_budget = Image.MAX_IMAGE_PIXELS
         ids, pixels = [], []
-        images = iter(sources)
         for token in layout:
-            if token is not None:
+            if isinstance(token, int):
                 ids.append(token)
                 continue
             if gone is not None and gone():
                 raise ClientGone()
             grid, image = prepare_image(
-                next(images),
+                token,
                 self.vision_config,
                 public_only=public_only,
                 visual_budget=spare + 2,
@@ -84,19 +85,24 @@ class NanoSession:
         return ids, pixels
 
     def prepare(self, req, *, gone=None):
-        from ..server import RequestError, _number, normalize_messages
+        from ..server import (
+            RequestError,
+            _completion_limit,
+            _number,
+            normalize_messages,
+            request_tools,
+        )
         from ..vision_common import VisionContextError
 
         images = []
         messages = normalize_messages(req.get("messages"), images=images)
-        if req.get("tools") or any(m.get("tool_calls") for m in messages):
-            raise RequestError(
-                400, "Nano supports system, user and assistant text or image turns"
-            )
-        if _number(req, "top_p", 1.0, low=0, high=1) != 1 or _number(
-            req, "top_k", 0, low=0, integer=True
-        ):
-            raise RequestError(400, "Nano supports temperature and min_p sampling")
+        tools, tool_names = request_tools(req)
+        top_p = _number(req, "top_p", getattr(self.args, "top_p", 1.0), low=0, high=1)
+        if top_p == 0:
+            raise RequestError(400, "top_p must be positive")
+        top_k = _number(
+            req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True
+        )
         effort = req.get("reasoning_effort")
         if effort is None:
             effort = self.args.reasoning_effort
@@ -107,6 +113,7 @@ class NanoSession:
                 messages,
                 effort,
                 images,
+                tools=tools or None,
                 public_only=req.get("_remote_image_client", False),
                 gone=gone,
             )
@@ -118,17 +125,16 @@ class NanoSession:
             raise RequestError(
                 400, "request exceeds context", "exceed_context_size_error"
             )
-        limit = _number(req, "max_completion_tokens", None, low=1, integer=True)
-        if limit is None:
-            limit = _number(
-                req, "max_tokens", self.args.max_tokens, low=1, integer=True
-            )
+        limit = _completion_limit(req, self.args.max_tokens)
         return {
             "ids": ids,
             "image": pixels,
+            "tool_names": tool_names,
             "max_tokens": min(self.context - len(ids), limit),
             "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
             "min_p": _number(req, "min_p", self.args.min_p, low=0, high=1),
+            "top_p": top_p,
+            "top_k": top_k,
             "seed": _number(
                 req,
                 "seed",
@@ -154,6 +160,8 @@ class NanoSession:
 
         if gone():
             raise ClientGone()
+        job = job.copy()
+        parser = OutputParser(self.tok, tool_names=job.pop("tool_names", None))
         if job.get("image") is not None:
             # HTTP handlers supply the disconnect check at run time. Stop
             # between vision forwards even if preparation had no callback.
@@ -165,19 +173,20 @@ class NanoSession:
                         raise ClientGone()
                     yield image
 
-            job = {**job, "image": live_images()}
-        parser = OutputParser(self.tok)
+            job["image"] = live_images()
+        called = False
         count, finish = 0, "length"
         with closing(self.tokens(**job)) as tokens:
             for count, token in enumerate(tokens, 1):
                 if gone():
                     raise ClientGone()
-                for event in parser.feed(token):
-                    emit(*event)
+                for kind, payload in parser.feed(token):
+                    called |= kind == "tool"
+                    emit(kind, payload)
                 if token == self.tok.eos:
-                    finish = "stop"
+                    finish = "tool_calls" if called else "stop"
                     break
-        for event in parser.feed(self.tok.eos):
+        for event in parser.flush():
             emit(*event)
         n = len(job["ids"])
         return {
@@ -224,6 +233,8 @@ class NanoSession:
                 max_tokens=args.max_tokens,
                 temp=args.temp,
                 min_p=args.min_p,
+                top_p=args.top_p,
+                top_k=args.top_k,
                 seed=args.seed,
             )
         ) as tokens:
@@ -266,6 +277,8 @@ class NanoSession:
                 max_tokens=min(args.max_tokens, self.context - len(ids)),
                 temp=args.temp,
                 min_p=args.min_p,
+                top_p=args.top_p,
+                top_k=args.top_k,
                 seed=args.seed,
             )
         ) as tokens:

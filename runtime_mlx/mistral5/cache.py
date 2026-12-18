@@ -77,13 +77,13 @@ def prefill_window(chunk_size):
 def prompt_spans(ids, start=0, chunk_size=512):
     """Keep matrix shapes identical on cold and resumed V15 chat prefills.
 
-    Each user turn ends in Tekken control ID 4. A cold prefill traverses
-    the same boundaries, even when no cache is installed.
+    Each user or tool turn ends in Tekken [/INST] (4) or [/TOOL_RESULTS] (8).
+    A cold prefill traverses the same boundaries even without a cache.
     """
     if chunk_size < 1:
         raise ValueError("invalid prefill chunk size")
     for end in range(start + 1, len(ids) + 1):
-        if ids[end - 1] == 4 or end - start == chunk_size or end == len(ids):
+        if ids[end - 1] in (4, 8) or end - start == chunk_size or end == len(ids):
             yield start, end
             start = end
 

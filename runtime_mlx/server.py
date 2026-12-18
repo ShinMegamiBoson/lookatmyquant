@@ -190,7 +190,7 @@ class RequestError(Exception):
 # --------------------------------------------------------------------------- request -> template
 
 
-def request_tools(req: dict) -> tuple[list, set[str]]:
+def request_tools(req: dict, *, allow_selection: bool = True) -> tuple[list, set[str]]:
     """Select the tools shown to the model and the names accepted in its response."""
     if req.get("functions") is not None or req.get("function_call") is not None:
         raise RequestError(400, "use tools and tool_choice for function calls")
@@ -207,9 +207,18 @@ def request_tools(req: dict) -> tuple[list, set[str]]:
     choice = req.get("tool_choice")
     if choice == "none":
         return [], set()
-    if choice is not None and choice != "auto":
-        raise RequestError(400, "supported tool_choice values are 'auto' and 'none'")
-    return tools or [], tool_names
+    if choice in (None, "auto") or (allow_selection and choice == "required"):
+        return tools or [], tool_names
+    if not allow_selection:
+        raise RequestError(400, "this model supports tool_choice 'auto' and 'none'")
+    if isinstance(choice, dict) and choice.get("type") == "function":
+        # Responses uses a flat name, Chat Completions nests it under function.
+        fn = choice.get("function", choice)
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or name not in tool_names:
+            raise RequestError(400, "tool_choice must name a declared function")
+        return [tool for tool in tools if tool["function"]["name"] == name], {name}
+    raise RequestError(400, "tool_choice must be 'auto', 'none', 'required' or a named function")
 
 
 def _image_source(part):
@@ -289,7 +298,7 @@ def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
                 if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
                     raise RequestError(400, "each tool call requires a function object")
                 fn = tc["function"]
-                args = fn.get("arguments")
+                args = fn.get("arguments", {})
                 if isinstance(args, str):
                     try:
                         args = json.loads(args) if args.strip() else {}
@@ -297,10 +306,14 @@ def normalize_messages(msgs: Any, *, images: list | None = None) -> list[dict]:
                         args = {"input": args}
                 if not isinstance(args, dict):
                     args = {"input": args}
+                if tc.get("id") is not None and not isinstance(tc["id"], str):
+                    raise RequestError(400, "tool call id must be a string")
                 calls.append({"id": tc.get("id"), "type": "function", "function": {"name": fn.get("name", ""), "arguments": args}})
             if calls:
                 nm["tool_calls"] = calls
         elif role == "tool":
+            if m.get("tool_call_id") is not None and not isinstance(m["tool_call_id"], str):
+                raise RequestError(400, "tool_call_id must be a string")
             if m.get("tool_call_id"):
                 nm["tool_call_id"] = m["tool_call_id"]
             if m.get("name"):
@@ -545,10 +558,14 @@ def anthropic_to_openai(req: dict) -> dict:
             ttype = tc.get("type")
             if ttype in ("auto", "none"):
                 oai["tool_choice"] = ttype
+            elif ttype == "any":
+                oai["tool_choice"] = "required"
+            elif ttype == "tool":
+                oai["tool_choice"] = {"type": "function", "function": {"name": tc.get("name")}}
             else:
-                raise RequestError(400, "supported tool_choice values are 'auto' and 'none'")
+                raise RequestError(400, "unsupported Anthropic tool_choice type")
         else:
-            raise RequestError(400, "supported tool_choice values are 'auto' and 'none'")
+            raise RequestError(400, "tool_choice must be a string or object")
     return oai
 
 
@@ -606,7 +623,12 @@ def responses_to_openai(req: dict) -> dict:
                     out_msgs.append(am)
             elif itype == "function_call_output":
                 out_val = item.get("output", "")
-                if not isinstance(out_val, str):
+                # Preserve multimodal results, but serialize arbitrary JSON arrays as before.
+                blocks = isinstance(out_val, list) and all(
+                    isinstance(p, dict) and p.get("type") in ("text", "input_text", "image", "image_url", "input_image")
+                    for p in out_val
+                )
+                if not isinstance(out_val, str) and not blocks:
                     out_val = json.dumps(out_val, ensure_ascii=False)
                 out_msgs.append({
                     "role": "tool",
@@ -1260,7 +1282,7 @@ class Engine:
         messages = normalize_messages(req.get("messages"), images=images)
         if guard and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
-        tools, tool_names = request_tools(req)
+        tools, tool_names = request_tools(req, allow_selection=False)
         effort = req.get("reasoning_effort")
         if isinstance(effort, dict):
             effort = effort.get("effort")

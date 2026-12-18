@@ -1361,20 +1361,39 @@ class VisionEncoder:
         return x
 
 
-def probabilities(logits, temp, min_p):
-    """Filter relative to the largest probability, then normalize in FP32."""
-    if temp <= 0 or not 0 <= min_p <= 1:
-        raise ValueError("sampling needs positive temperature and 0 <= min_p <= 1")
+def probabilities(logits, temp, min_p, top_p=1.0, top_k=0):
+    """Restrict the vocabulary, then apply nucleus and relative cutoffs."""
+    if temp <= 0 or not 0 <= min_p <= 1 or not 0 < top_p <= 1 or top_k < 0:
+        raise ValueError("invalid sampling parameters")
     z = (logits.astype(mx.float32) - mx.max(logits, axis=-1, keepdims=True)) / temp
+    indices = None
+    if 0 < top_k < z.shape[-1]:
+        indices = mx.argpartition(-z, top_k - 1, axis=-1)[..., :top_k]
+        z = mx.take_along_axis(z, indices, axis=-1)
+    if top_p < 1:
+        order = mx.argsort(-z, axis=-1)
+        z = mx.take_along_axis(z, order, axis=-1)
+        indices = (
+            order if indices is None else mx.take_along_axis(indices, order, axis=-1)
+        )
+        prior = mx.cumsum(
+            mx.softmax(z, axis=-1, precise=True), axis=-1, inclusive=False
+        )
+        z = mx.where(prior < top_p, z, -mx.inf)
     if min_p:
         z = mx.where(z >= math.log(min_p), z, -mx.inf)
-    return mx.softmax(z, axis=-1, precise=True)
+    probs = mx.softmax(z, axis=-1, precise=True)
+    if indices is None:
+        return probs
+    return mx.put_along_axis(
+        mx.zeros(logits.shape, dtype=probs.dtype), indices, probs, axis=-1
+    )
 
 
-def _pick(logits, temp, min_p):
+def _pick(logits, temp, min_p, top_p=1.0, top_k=0):
     if not temp:
         return mx.argmax(logits, axis=-1), None
-    probs = probabilities(logits, temp, min_p)
+    probs = probabilities(logits, temp, min_p, top_p, top_k)
     return mx.random.categorical(mx.log(probs)), probs
 
 
@@ -1657,6 +1676,8 @@ class M5RuntimeMLX:
         image=None,
         temp=0.0,
         min_p=0.005,
+        top_p=1.0,
+        top_k=0,
         speculative=None,
         seed=None,
         prompt_cache=None,
@@ -1665,6 +1686,8 @@ class M5RuntimeMLX:
         """Yield generated IDs. Greedy and sampled verification share the same state cursor."""
         if temp < 0 or not math.isfinite(temp) or not 0 <= min_p <= 1:
             raise ValueError("expected finite temperature >= 0 and 0 <= min_p <= 1")
+        if not 0 < top_p <= 1 or type(top_k) is not int or top_k < 0:
+            raise ValueError("expected 0 < top_p <= 1 and nonnegative integer top_k")
         use_mtp = self.mtp is not None if speculative is None else speculative
         if use_mtp and self.mtp is None:
             raise ValueError("no MTP companion loaded")
@@ -1685,7 +1708,7 @@ class M5RuntimeMLX:
             image=image,
             chunk_size=chunk_size,
         )
-        root, _ = _pick(self.logits(h), temp, min_p)
+        root, _ = _pick(self.logits(h), temp, min_p, top_p, top_k)
         mx.eval(root, draft_state.cache)
         token = int(root.item())
         stats.prefill_seconds = time.perf_counter() - start
@@ -1697,7 +1720,7 @@ class M5RuntimeMLX:
             if not use_mtp or remaining == 1:
                 # Single fence after the selected token AND the updated cache.
                 h = self.target.run(self.embed([[token]]), state)
-                choice, _ = _pick(self.logits(h), temp, min_p)
+                choice, _ = _pick(self.logits(h), temp, min_p, top_p, top_k)
                 mx.eval(choice, state.cache)
                 produced = [int(choice.item())]
             else:
@@ -1708,7 +1731,7 @@ class M5RuntimeMLX:
                 for _ in range(depth):
                     previous = guesses[-1] if guesses else token
                     z = self.mtp.draft_step(self.embed([[previous]]), z, draft_state)
-                    choice, dist = _pick(self.logits(z)[0, 0], temp, min_p)
+                    choice, dist = _pick(self.logits(z)[0, 0], temp, min_p, top_p, top_k)
                     mx.eval(choice, draft_state.cache)
                     guesses.append(int(choice.item()))
                     if temp:
@@ -1729,7 +1752,7 @@ class M5RuntimeMLX:
                     bonus = predictions[accepted]
                 else:
                     count, choice = verify_proposals(
-                        probabilities(logits, temp, min_p),
+                        probabilities(logits, temp, min_p, top_p, top_k),
                         mx.stack(proposal),
                         guesses,
                         mx.random.uniform(shape=(depth,)),

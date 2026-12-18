@@ -128,12 +128,16 @@ class M5RuntimeCUDA:
         image=None,
         temp=0.0,
         min_p=0.005,
+        top_p=1.0,
+        top_k=0,
         seed=None,
         prompt_cache=None,
         chunk_size=512,
     ):
         if temp < 0 or not math.isfinite(temp) or not 0 <= min_p <= 1:
             raise ValueError("invalid temperature or min_p")
+        if not 0 < top_p <= 1 or type(top_k) is not int or top_k < 0:
+            raise ValueError("expected 0 < top_p <= 1 and nonnegative integer top_k")
         capacity = len(prompt) + max_tokens
         if max_tokens <= 0 or capacity > self.config.max_position_embeddings:
             raise ValueError("invalid generation length")
@@ -146,7 +150,15 @@ class M5RuntimeCUDA:
             self.stats = stats = GenerationStats(prompt_tokens=len(prompt))
             engine = FastDecodeEngine(self.model, capacity)
             spec = (
-                SpecDecoder(engine, self.mtp, temperature=temp, min_p=min_p, seed=seed)
+                SpecDecoder(
+                    engine,
+                    self.mtp,
+                    temperature=temp,
+                    min_p=min_p,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                )
                 if self.mtp is not None
                 else None
             )
@@ -160,7 +172,9 @@ class M5RuntimeCUDA:
             )
             rng = spec.rng if spec else Random(seed)
             token = int(
-                sample_logits(self.model.logits(h)[:, 0], [rng], temp, min_p).item()
+                sample_logits(
+                    self.model.logits(h)[:, 0], [rng], temp, min_p, top_p, top_k
+                ).item()
             )
             if spec:
                 spec.root, spec.hidden = token, h
@@ -180,7 +194,12 @@ class M5RuntimeCUDA:
                     if token != eos_id and stats.generated + 1 < max_tokens:
                         token = int(
                             sample_logits(
-                                engine._forward([[token]])[0][:, 0], [rng], temp, min_p
+                                engine._forward([[token]])[0][:, 0],
+                                [rng],
+                                temp,
+                                min_p,
+                                top_p,
+                                top_k,
                             ).item()
                         )
                 stats.decode_seconds += time.perf_counter() - start

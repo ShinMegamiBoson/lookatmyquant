@@ -113,7 +113,7 @@ class Engine:
         messages = normalize_messages(req.get("messages"), images=images)
         if generation and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
-        tools, tool_names = request_tools(req)
+        tools, tool_names = request_tools(req, allow_selection=False)
         add_generation_prompt = req.get("add_generation_prompt", True)
         if type(add_generation_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")

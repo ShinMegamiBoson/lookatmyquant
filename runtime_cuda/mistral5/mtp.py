@@ -28,18 +28,30 @@ def probabilities(
     temperature=1.0,
     top_p=1.0,
     min_p=0.005,
+    top_k=0,
 ):
-    """Threshold relative to the largest probability, then renormalize."""
-    if top_p != 1.0 or temperature < 0 or not 0 <= min_p <= 1:
-        raise ValueError("expected top_p=1, nonnegative temperature and min_p in [0,1]")
+    """Restrict the vocabulary, then apply nucleus and relative cutoffs."""
+    if not 0 < top_p <= 1 or top_k < 0 or temperature < 0 or not 0 <= min_p <= 1:
+        raise ValueError("invalid sampling parameters")
     if temperature == 0:
         return torch.zeros_like(logits, dtype=torch.float64).scatter_(
             -1, logits.argmax(-1, keepdim=True), 1.0
         )
     x = logits.double()
     p = ((x - x.amax(-1, keepdim=True)) / temperature).exp()
+    indices = None
+    if 0 < top_k < p.size(-1):
+        p, indices = p.topk(top_k, dim=-1, sorted=top_p < 1)
+    if top_p < 1:
+        if indices is None:
+            p, indices = p.sort(dim=-1, descending=True)
+        cdf = p.cumsum(-1)
+        p[..., 1:].masked_fill_(cdf[..., :-1] >= top_p * cdf[..., -1:], 0)
     p.masked_fill_(p < min_p, 0)
-    return p / p.sum(-1, keepdim=True)
+    p = p / p.sum(-1, keepdim=True)
+    if indices is None:
+        return p
+    return torch.zeros_like(x).scatter_(-1, indices, p)
 
 
 def categorical(p, uniforms):
@@ -55,11 +67,12 @@ def categorical(p, uniforms):
     )
 
 
-def sample_logits(logits, rngs, temperature=1.0, min_p=0.005):
+def sample_logits(logits, rngs, temperature=1.0, min_p=0.005, top_p=1.0, top_k=0):
     if temperature == 0:
         return logits.argmax(-1)
     return categorical(
-        probabilities(logits, temperature, min_p=min_p), [r.random() for r in rngs]
+        probabilities(logits, temperature, top_p, min_p, top_k),
+        [r.random() for r in rngs],
     )
 
 
@@ -71,7 +84,9 @@ def acceptance(target, proposal):
     return ratio, torch.where(mass > 0, residual / mass, target)
 
 
-def reject_sample(target, proposal, drafts, rng, *, temperature=1.0, min_p=0.005):
+def reject_sample(
+    target, proposal, drafts, rng, *, temperature=1.0, min_p=0.005, top_p=1.0, top_k=0
+):
     """Rejection sampling. Return the accepted prefix followed by one fresh token.
 
     Inputs are logits. Apply exactly the same sampling law used to draw drafts.
@@ -90,7 +105,9 @@ def reject_sample(target, proposal, drafts, rng, *, temperature=1.0, min_p=0.005
             if token != best[j]:
                 return best[: j + 1]
         return best
-    p, q = (probabilities(z, temperature, min_p=min_p) for z in (target, proposal))
+    p, q = (
+        probabilities(z, temperature, top_p, min_p, top_k) for z in (target, proposal)
+    )
     ratios, residuals = acceptance(p[:-1], q)
     ids = torch.as_tensor(drafts, device=q.device).view(-1, 1)
     selected = ratios.gather(1, ids).flatten()
@@ -235,13 +252,30 @@ class SpecDecoder:
     """One target token plus three proposals per static verification grid."""
 
     def __init__(
-        self, target, head, *, temperature=1.0, min_p=0.005, seed=0, verify_k=VERIFY_K
+        self,
+        target,
+        head,
+        *,
+        temperature=1.0,
+        min_p=0.005,
+        top_p=1.0,
+        top_k=0,
+        seed=0,
+        verify_k=VERIFY_K,
     ):
         if verify_k != 3:
             raise ValueError("Nano verifies three proposals")
         self.target, self.draft = target, DraftEngine(target, head)
         self.temperature, self.rng, self.min_p = temperature, Random(seed), min_p
+        self.top_p, self.top_k = top_p, top_k
         self.accepted = self.proposed = self.blocks = 0
+
+    def _sample(self, logits):
+        return int(
+            sample_logits(
+                logits, [self.rng], self.temperature, self.min_p, self.top_p, self.top_k
+            ).item()
+        )
 
     @torch.no_grad()
     def start(self, prompt):
@@ -249,9 +283,7 @@ class SpecDecoder:
         self.draft.seek(0)
         self.draft.align(prompt[1:], hidden[0][:, :-1])
         self.hidden = hidden[0][:, -1:].clone()
-        self.root = int(
-            sample_logits(logits, [self.rng], self.temperature, self.min_p).item()
-        )
+        self.root = self._sample(logits)
 
     @torch.no_grad()
     def block(self, *, remaining=VERIFY_K + 1, eos_id=None):
@@ -272,9 +304,7 @@ class SpecDecoder:
             draft.align([root], self.hidden)
             p, h = target._forward([[root]])
             self.hidden = h.clone()
-            self.root = int(
-                sample_logits(p[:, 0], [self.rng], self.temperature, self.min_p).item()
-            )
+            self.root = self._sample(p[:, 0])
             return [root]
         snapshot = target.checkpoint(width)
         mark = draft.state.position
@@ -284,13 +314,7 @@ class SpecDecoder:
             q, h = draft._step(proposals[-1], h)
             # Graph output storage is reused at the next draft step.
             logits.append(q.clone())
-            proposals.append(
-                int(
-                    sample_logits(
-                        q[None], [self.rng], self.temperature, self.min_p
-                    ).item()
-                )
-            )
+            proposals.append(self._sample(q[None]))
             if proposals[-1] == eos_id:
                 break
         p, verified = target._forward([proposals])
@@ -301,6 +325,8 @@ class SpecDecoder:
             self.rng,
             temperature=self.temperature,
             min_p=self.min_p,
+            top_p=self.top_p,
+            top_k=self.top_k,
         )
         count = len(decision)
         if count < len(proposals):

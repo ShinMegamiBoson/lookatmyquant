@@ -160,8 +160,8 @@ def load_model(path, args):
         raise ValueError(
             "Nano does not support adapters, custom KV, codecs or automaton profiles"
         )
-    if args.top_p != 1 or args.top_k:
-        raise ValueError("Nano supports temperature and min_p sampling")
+    if not 0 < args.top_p <= 1 or args.top_k < 0:
+        raise ValueError("--top-p must be in (0, 1] and --top-k must be nonnegative")
     if not 0 <= args.min_p <= 1 or not 0 <= args.temp <= 2 or args.max_tokens <= 0:
         raise ValueError("invalid sampling defaults or completion length")
     if args.prefill_chunk is not None and args.prefill_chunk < -1:
