@@ -63,6 +63,7 @@ from .kernels import rht_apply_out
 from .model import (
     Inkling2Config,
     Inkling2LoopPackedMLX,
+    PackedMoE,
     _msg_1x_compiled,
     _msg_3x_shared_h_compiled,
     _msg_3x_split_h_compiled,
@@ -78,6 +79,12 @@ from .nested_kv_kernels import (
 _MAX_SLIDING_BLOCKS = 18
 
 
+def supports_batching(model: Inkling2LoopPackedMLX) -> bool:
+    """Batched projections only implement the unified, unadapted Metal layers."""
+    return (model.cfg.use_fast_metal and getattr(model, "split", None) is None
+            and all(isinstance(layer.moe, PackedMoE) and not layer.user_loras for layer in model.layers))
+
+
 def _block_hash(parent_hash: bytes, block_tokens: tuple[int, ...]) -> bytes:
     h = hashlib.blake2b(digest_size=16)
     h.update(parent_hash)
@@ -90,7 +97,7 @@ class _CachedBlockNode:
     block_hash: bytes
     parent_hash: bytes
     g_blk: int
-    s_blk: int
+    s_blk: int | None
     conv_snap: list[list[mx.array]] | None  # [48][4] float32[3, C] at end of this block
     children: set[bytes] = field(default_factory=set)
     lru_tick: int = 0
@@ -367,14 +374,14 @@ class PagedInklingPool:
         self.s_ref.extend([0] * (target - old_n))
         self.n_s_blocks = target
 
-    def _evict_one_prefix_leaf(self, need_global: bool = False, need_sliding: bool = False) -> bool:
+    def _evict_one_prefix_leaf(self) -> bool:
         """Evict the least-recently-used unreferenced leaf node from the prefix cache."""
         best_h: bytes | None = None
         best_tick = 1 << 62
         for h, node in self._prefix_nodes.items():
             if node.children:
                 continue
-            if self.g_ref[node.g_blk] > 0 or self.s_ref[node.s_blk] > 0:
+            if self.g_ref[node.g_blk] > 0 or (node.s_blk is not None and self.s_ref[node.s_blk] > 0):
                 continue
             if node.lru_tick < best_tick:
                 best_tick = node.lru_tick
@@ -387,9 +394,10 @@ class PagedInklingPool:
         if parent is not None:
             parent.children.discard(best_h)
         self._g_to_node.pop(node.g_blk, None)
-        self._s_to_node.pop(node.s_blk, None)
+        if node.s_blk is not None:
+            self._s_to_node.pop(node.s_blk, None)
+            self.s_free.append(node.s_blk)
         self._free_global_block_slot(node.g_blk)
-        self.s_free.append(node.s_blk)
         return True
 
     def _free_global_block_slot(self, blk: int) -> None:
@@ -419,7 +427,7 @@ class PagedInklingPool:
                     self._grow_p2(nxt)
                 else:
                     self._grow_p3(nxt)
-            elif allow_evict and self._evict_one_prefix_leaf(need_global=True):
+            elif allow_evict and self._evict_one_prefix_leaf():
                 continue
             else:
                 raise MemoryError(f"PagedInklingPool out of nested {which} blocks")
@@ -427,7 +435,7 @@ class PagedInklingPool:
 
     def alloc_global_block(self) -> int:
         if not self.g_free:
-            if not self._evict_one_prefix_leaf(need_global=True):
+            if not self._evict_one_prefix_leaf():
                 if self.n_g_blocks < self.max_global_blocks:
                     self._grow_global(min(self.max_global_blocks, max(self.n_g_blocks * 2, self.n_g_blocks + 128)))
                 else:
@@ -452,11 +460,15 @@ class PagedInklingPool:
 
     def alloc_sliding_block(self) -> int:
         if not self.s_free:
-            if not self._evict_one_prefix_leaf(need_sliding=True):
-                if self.n_s_blocks < self.max_sliding_blocks:
-                    self._grow_sliding(min(self.max_sliding_blocks, max(self.n_s_blocks * 2, self.n_s_blocks + 64)))
-                else:
-                    raise MemoryError("PagedInklingPool out of sliding KV blocks")
+            # Global ancestors can remain live long after their sliding rows expire.
+            victim = min((b for b in self._s_to_node if not self.s_ref[b]),
+                         key=lambda b: self._prefix_nodes[self._s_to_node[b]].lru_tick, default=None)
+            if victim is not None:
+                self._free_sliding_block(victim)
+            elif self.n_s_blocks < self.max_sliding_blocks:
+                self._grow_sliding(min(self.max_sliding_blocks, max(self.n_s_blocks * 2, self.n_s_blocks + 64)))
+            else:
+                raise MemoryError("PagedInklingPool out of sliding KV blocks")
         blk = self.s_free.pop()
         self.s_ref[blk] = 1
         return blk
@@ -663,11 +675,19 @@ class PagedInklingPool:
             "p3_free_blocks": len(self.p3_free),
         }
 
-    def release_sliding_block(self, blk: int) -> None:
+    def _free_sliding_block(self, blk: int) -> None:
+        block_hash = self._s_to_node.pop(blk, None)
+        if block_hash is not None:
+            node = self._prefix_nodes[block_hash]
+            node.s_blk = None
+            node.conv_snap = node.drafter_snap = None
+        self.s_free.append(blk)
+
+    def release_sliding_block(self, blk: int, *, expired: bool = False) -> None:
         self.s_ref[blk] -= 1
         assert self.s_ref[blk] >= 0
-        if self.s_ref[blk] == 0 and blk not in self._s_to_node:
-            self.s_free.append(blk)
+        if self.s_ref[blk] == 0 and (expired or blk not in self._s_to_node):
+            self._free_sliding_block(blk)
 
     def match_prefix(self, token_ids: Sequence[int]) -> tuple[list[int], list[int], int, list[list[mx.array]] | None, bytes]:
         """Match longest full-block prefix in cache (always leaving >= 1 token to run forward).
@@ -679,6 +699,7 @@ class PagedInklingPool:
         max_full = (len(token_ids) - 1) // self.block_size
         cur_hash = b""
         matched: list[_CachedBlockNode] = []
+        resident = best = 0
         self._lru_clock += 1
         for bi in range(max_full):
             btok = tuple(int(x) for x in token_ids[bi * self.block_size : (bi + 1) * self.block_size])
@@ -689,13 +710,13 @@ class PagedInklingPool:
             node.lru_tick = self._lru_clock
             matched.append(node)
             cur_hash = nh
-        if not matched:
+            # A missing old block invalidates only hits whose trailing window includes it.
+            resident = 0 if node.s_blk is None else resident + 1
+            if node.conv_snap is not None and resident >= min(len(matched), _MAX_SLIDING_BLOCKS):
+                best = len(matched)
+        if not best:
             return [], [], 0, None, b""
-        # Find the deepest matched node that has a valid conv_snap
-        while matched and matched[-1].conv_snap is None:
-            matched.pop()
-        if not matched:
-            return [], [], 0, None, b""
+        del matched[best:]
         g_blks = [n.g_blk for n in matched]
         for gb in g_blks:
             self.g_ref[gb] += 1
@@ -733,7 +754,11 @@ class PagedInklingPool:
                 existing.conv_snap = [[mx.array(a) for a in row] for row in conv_snap]
                 mx.eval(*[a for row in existing.conv_snap for a in row])
             self.g_ref[existing.g_blk] += 1
-            self.s_ref[existing.s_blk] += 1
+            if existing.s_blk is None:
+                existing.s_blk = s_blk
+                self._s_to_node[s_blk] = nh
+            else:
+                self.s_ref[existing.s_blk] += 1
             return nh, existing.g_blk, existing.s_blk
         # Only register if neither physical block is already mapped to another hash
         if g_blk in self._g_to_node or s_blk in self._s_to_node:
@@ -1025,6 +1050,14 @@ class BatchSequence:
         # Allocate one contiguous GPU conv slot in `pool.conv_pools` (eliminates O(48*4*B) Python stack/slice overhead!)
         self.conv_slot: int = pool.alloc_conv_slot(conv_snap)
 
+    def prefill_end(self, step: int, reserved_blocks: int) -> int:
+        # A chunk needs its entire write span plus the live window until attention completes.
+        room = (self.pool.max_sliding_blocks - reserved_blocks) * self.pool.block_size
+        room -= self.seq_len - self.sliding_start
+        if room <= 0:
+            raise MemoryError("No sliding KV space for prefill")
+        return min(self.prefill_pos + min(step, room), len(self.prompt_ids))
+
     def ensure_capacity_for(self, k_tokens: int) -> None:
         """Allocate new private tail blocks so `seq_len + k_tokens` fits in both global & sliding block lists."""
         bs = self.pool.block_size
@@ -1071,7 +1104,7 @@ class BatchSequence:
         # O(1) sliding-window block eviction (never keeps > _MAX_SLIDING_BLOCKS = 1,152 tokens)
         while len(self.s_blocks) > _MAX_SLIDING_BLOCKS:
             old_sb = self.s_blocks.pop(0)
-            self.pool.release_sliding_block(old_sb)
+            self.pool.release_sliding_block(old_sb, expired=True)
             self.sliding_start += bs
 
         if self.pool.global_kv_mode == "nested" and self.pool.nested_hot_blocks is not None and full_blocks > 0:
@@ -1277,6 +1310,8 @@ def forward_batched(
       - `ordered_logits`: `float32[B, 1, V]` if `last_only`, `float32[B, K, V]` if not `last_only`, or `None` if `skip_logits`.
       - `taps`: `float32[T, len(tap_visits), H]` if `tap_visits` is non-empty, else `None`.
     """
+    if not supports_batching(model):
+        raise ValueError("Batched Inkling requires unified Metal layers without adapters")
     cfg = model.cfg
     B = len(seqs)
     T = B * K
@@ -1764,6 +1799,13 @@ def generate_batch(
     stats_out: dict[str, Any] | None = None,
 ) -> list[list[int]]:
     """Generate completions for `len(prompts)` prompts concurrently on one `Inkling2LoopPackedMLX`."""
+    if not supports_batching(model):
+        from .generate import generate_serial
+
+        return [generate_serial(
+            model, prompt, max_tokens=max_tokens, eos_ids=eos_ids, temp=temp, top_p=top_p, top_k=top_k,
+            prefill_chunk=prefill_step, max_thinking_tokens=max_thinking_tokens,
+        )[0] for prompt in prompts]
     own_pool = pool is None
     if pool is None:
         pool = PagedInklingPool(model.cfg)
@@ -1817,7 +1859,8 @@ def generate_batch(
 
         n = len(s.prompt_ids)
         while s.prefill_pos < n:
-            end = min(s.prefill_pos + prefill_step, n)
+            reserved = sum(len(other.s_blocks) for other in seqs if other is not s)
+            end = s.prefill_end(prefill_step, reserved)
             is_last = end >= n
             chunk = s.prompt_ids[s.prefill_pos : end]
             ord_l, taps = forward_batched(
@@ -1994,6 +2037,8 @@ class ContinuousBatchScheduler:
         enable_prefix_cache: bool = True,
         auto_start: bool = True,
     ):
+        if not supports_batching(model):
+            raise ValueError("Continuous batching requires unified Metal layers without adapters")
         self.model = model
         self.drafter = drafter
         self.eos_id = int(eos_id)
@@ -2070,14 +2115,45 @@ class ContinuousBatchScheduler:
             meta = {"prompt_cached_tokens": 0, "generated_tokens": 0, "finish_reason": finish_reason or "stop", "prefill_s": 0.0}
         r.token_queue.put(("done", meta))
 
+    def _reservation(self, job: dict) -> tuple[int, int]:
+        """Worst-case global length and live sliding blocks, including the last verify step."""
+        bs = self.pool.block_size
+        extra = 0
+        if job["max_tokens"] > 1:
+            if self.dspark_max_batch and job["temp"] <= 0:
+                extra = self.dspark_draft_len
+            if job.get("max_thinking_tokens") is not None:
+                extra = max(extra, len(THINK_CLOSE_IDS))
+        total = len(job["ids"]) + job["max_tokens"] - 1 + extra
+        global_blocks = (total + bs - 1) // bs
+        sliding = min(global_blocks, _MAX_SLIDING_BLOCKS + 1 + extra // bs)
+        return global_blocks, sliding
+
     def _admit_pending(self) -> None:
         with self._lock:
+            if not self._pending:
+                return
+            free_g, free_s = self.pool.max_global_blocks, self.pool.max_sliding_blocks
+            for active in (*self._prefilling, *self._decoding):
+                g, s = self._reservation(active.job)
+                free_g -= g
+                free_s -= s
             while self._pending and (len(self._prefilling) + len(self._decoding)) < self.max_batch:
-                r = self._pending.pop(0)
+                r = self._pending[0]
                 if r.gone():
+                    self._pending.pop(0)
                     r.token_queue.put(("done", {"aborted": True}))
                     continue
-                self._prefilling.append(r)
+                g, s = self._reservation(r.job)
+                if g > self.pool.max_global_blocks or s > self.pool.max_sliding_blocks:
+                    self._pending.pop(0)
+                    r.token_queue.put(("err", MemoryError("Request exceeds the batched KV pool capacity")))
+                    continue
+                if g > free_g or s > free_s:
+                    break
+                free_g -= g
+                free_s -= s
+                self._prefilling.append(self._pending.pop(0))
 
     def _prune_disconnected(self) -> None:
         for lst in (self._prefilling, self._decoding):
@@ -2124,7 +2200,10 @@ class ContinuousBatchScheduler:
 
         s = r.seq
         n = len(s.prompt_ids)
-        end = min(s.prefill_pos + self.prefill_step, n)
+        # Prefill one sequence at a time without borrowing another request's decode slots.
+        reserved = sum(self._reservation(other.job)[1] for other in (*self._decoding, *self._prefilling)
+                       if other is not r)
+        end = s.prefill_end(self.prefill_step, reserved)
         is_last = end >= n
         chunk = s.prompt_ids[s.prefill_pos : end]
         tap_visits = self.drafter.target_layer_ids if s.drafter_state is not None else ()

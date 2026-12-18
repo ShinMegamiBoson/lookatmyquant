@@ -17,7 +17,8 @@ import time
 import weakref
 import zipfile
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -270,24 +271,44 @@ class _Arena:
         self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
         self.capacity, self.slots = capacity, slots
         self.hot = OrderedDict()
+        self.staged = OrderedDict()
+        self.jobs = []
         self.used = self.hits = self.misses = self.transferred = self.reads = 0
 
     def prefetch(self, layer, fd, size, sequence):
+        # The staged tail is newer than every hot entry. Keep it separate
+        # until all reads succeed, including when a route repeats an expert.
+        if self.jobs:
+            self.join()
         active, pending = {}, []
+        staged = OrderedDict()
+        can_cache = self.capacity >= size and self.slots != 0
         for e in sequence:
             key = layer, e
+            if key in staged:
+                self.hits += 1
+                staged.move_to_end(key)
+                continue
             if key in self.hot:
                 self.hits += 1
-                self.hot.move_to_end(key)
-                active[e] = self.hot[key]
+                if staged:
+                    active[e] = staged[key] = self.hot.pop(key)
+                    self.used -= size
+                else:
+                    self.hot.move_to_end(key)
+                    active[e] = self.hot[key]
                 continue
             self.misses += 1
-            can_cache = self.capacity >= size and self.slots != 0
             spare = None
             while can_cache and (
-                self.used + size > self.capacity
-                or (self.slots is not None and len(self.hot) >= self.slots)
+                self.used + (len(staged) + 1) * size > self.capacity
+                or (
+                    self.slots is not None and len(self.hot) + len(staged) >= self.slots
+                )
             ):
+                if not self.hot:
+                    staged.popitem(last=False)
+                    continue
                 victim, buf = self.hot.popitem(last=False)
                 self.used -= buf.nbytes
                 if buf.nbytes == size and (
@@ -299,15 +320,38 @@ class _Arena:
                 active[e] = buf
                 pending.append((e, buf))
             if can_cache:
-                self.hot[key] = active[e]
-                self.used += size
+                staged[key] = active[e]
         # Materialize the buffers before the workers acquire their addresses.
         if pending:
             mx.eval([buf for _, buf in pending])
+        self.staged = staged
         self.reads += len(pending)
         self.transferred += size * len(pending)
-        jobs = [self.pool.submit(_read_into, fd, e * size, buf) for e, buf in pending]
-        return active, jobs
+        try:
+            for e, buf in pending:
+                self.jobs.append(self.pool.submit(_read_into, fd, e * size, buf))
+        except BaseException:
+            self.abort()
+            raise
+        return active, self.jobs
+
+    def abort(self):
+        if self.jobs:
+            wait(self.jobs)
+            self.jobs.clear()
+        self.staged.clear()
+
+    def join(self):
+        try:
+            for job in self.jobs:
+                job.result()
+        except BaseException:
+            self.abort()
+            raise
+        self.jobs.clear()
+        self.hot.update(self.staged)
+        self.used += sum(buf.nbytes for buf in self.staged.values())
+        self.staged.clear()
 
     def stats(self):
         return {
@@ -358,6 +402,10 @@ class ModelState:
     cache: dict = field(default_factory=dict)
     journal: dict | None = None
     cursor: mx.array | None = None
+
+    def check_batch(self, batch):
+        if self.cache and next(iter(self.cache.values())).shape[0] != batch:
+            raise ValueError("batch size does not match decoder state")
 
     def snapshot(self):
         # Cache writes replace immutable arrays. A shallow fork also rolls
@@ -609,8 +657,7 @@ class _Decoder(_Linears):
         # Commit the independent mixer and shared branch before joining I/O.
         if jobs:
             mx.async_eval(shared, latent, weights)
-            for job in jobs:
-                job.result()
+            self.bank.cache.join()
         rate = self.bank.rates[i]
         outputs = metal.moe(
             latent,
@@ -629,9 +676,15 @@ class _Decoder(_Linears):
 
     def run(self, x, state):
         t = x.shape[1]
+        if self.bank.cache is not None:
+            try:
+                return self._layers(x, state)
+            except BaseException:
+                # The mixer can fail between route submission and the I/O join.
+                self.bank.cache.abort()
+                raise
         if (
-            self.bank.cache is not None
-            or t > 4
+            t > 4
             or not state.cache
             or state.position + t > self.c.index_topk
             or any(
@@ -695,6 +748,7 @@ class _Decoder(_Linears):
         return self._read_norm(streams, "wide_residual_readout", "norm")
 
     def draft_step(self, embeddings, hidden, state):
+        state.check_batch(embeddings.shape[0])
         pair = mx.concatenate(
             [self.norm(embeddings, "mtp_norm_e"), self.norm(hidden, "mtp_norm_h")],
             axis=-1,
@@ -791,7 +845,10 @@ class VisionEncoder:
             return self._encode(image, weight)
 
     def _encode(self, image, weight):
+        from .vision import validate_image
+
         c = self.info["config"]
+        validate_image(image, c)
 
         def norm(x, name):
             return _norm(x, weight(name), c.get("norm_eps", 1e-5))
@@ -824,7 +881,7 @@ class VisionEncoder:
         grid = norm(x, "pre_mm_projector_norm").reshape(batch, h, w, d)
         s = c["spatial_merge_size"]
         nh, nw = h // s, w // s
-        grid = grid[:, : nh * s, : nw * s].reshape(batch, nh, s, nw, s, d)
+        grid = grid.reshape(batch, nh, s, nw, s, d)
         x = grid.transpose(0, 1, 3, 5, 2, 4).reshape(batch, nh * nw, d * s * s)
         x = linear(x, "patch_merger.merging_layer")
         x = linear(x, "vision_language_adapter.w_in")
@@ -936,23 +993,26 @@ class M5RuntimeMLX:
             )
             self._resources = stack.pop_all()
 
+    def _embedding_row(self, token):
+        width = self.config.dim * 2
+        raw = os.pread(self.fd, width, token * width)
+        if len(raw) != width:
+            raise EOFError(f"incomplete embedding row {token}")
+        return raw
+
     def embed(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
         if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
-            width = self.config.dim * 2
-            raw = os.pread(self.fd, width, int(ids.item()) * width)
+            raw = self._embedding_row(int(ids.item()))
             return (
                 mx.array(np.frombuffer(raw, np.uint16))
                 .view(mx.bfloat16)
-                .reshape(*ids.shape, -1)
+                .reshape(*ids.shape, self.config.dim)
             )
         unique, inverse = np.unique(ids, return_inverse=True)
         if not unique.size or unique[0] < 0 or unique[-1] >= self.config.vocab_size:
             raise ValueError("invalid token IDs")
-        width = self.config.dim * 2
-        raw = b"".join(os.pread(self.fd, width, int(i) * width) for i in unique)
-        if len(raw) != width * len(unique):
-            raise EOFError("incomplete embedding row")
+        raw = b"".join(self._embedding_row(int(i)) for i in unique)
         data = (
             mx.array(np.frombuffer(raw, np.uint16))
             .view(mx.bfloat16)
@@ -971,7 +1031,7 @@ class M5RuntimeMLX:
         positions = np.flatnonzero(ids[0] == self.config.image_token_id)
         features = (
             mx.concatenate([self.vision(item) for item in image], axis=1)
-            if isinstance(image, list)
+            if isinstance(image, (list, Iterator))
             else self.vision(image)
         )
         if features.shape != (1, len(positions), self.config.dim):
@@ -998,6 +1058,7 @@ class M5RuntimeMLX:
             )
         )
         state = state or ModelState()
+        state.check_batch(len(ids))
         if state.position + ids.shape[1] > self.config.max_position_embeddings:
             raise ValueError("context capacity exceeded")
         chunks = []
@@ -1123,6 +1184,8 @@ class M5RuntimeMLX:
         if use_mtp and self.mtp is None:
             raise ValueError("no MTP companion loaded")
         prompt = np.asarray(prompt, dtype=np.int64).reshape(-1)
+        if len(prompt) > self.config.max_position_embeddings:
+            raise ValueError("prompt exceeds context capacity")
         self.stats = stats = GenerationStats(prompt_tokens=len(prompt))
         remaining = min(max_tokens, self.config.max_position_embeddings - len(prompt))
         if remaining <= 0:
@@ -1165,6 +1228,9 @@ class M5RuntimeMLX:
                     guesses.append(int(choice.item()))
                     if temp:
                         proposal.append(dist)
+                    if guesses[-1] == eos_id:
+                        break
+                depth = len(guesses)
                 candidates = [token, *guesses]
                 check, work = self._verify(candidates, state)
                 logits = self.logits(check)[0]

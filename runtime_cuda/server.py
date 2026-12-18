@@ -13,10 +13,12 @@ from runtime_mlx.server import (
     OutputParser,
     Qwen4OutputParser,
     RequestError,
+    _completion_limit,
     _number,
     _prepare_vision,
     _qwen4_effort,
     _recall_options,
+    _recall_runtime,
     apply_repetition_guard,
     normalize_messages,
     request_tools,
@@ -182,11 +184,7 @@ class Engine:
         remaining = self.args.context - len(ids)
         if not ids or remaining < 1:
             raise RequestError(400, "The request exceeds the available context size", "exceed_context_size_error")
-        limit = req.get("max_completion_tokens", req.get("max_tokens"))
-        if limit is None:
-            limit = self.args.max_tokens
-        if type(limit) is not int or limit < 1:
-            raise RequestError(400, "Completion limit must be a positive integer")
+        limit = _completion_limit(req, self.args.max_tokens)
         temperature = req.get("temperature")
         if temperature is None:
             temperature = self.args.temp
@@ -242,14 +240,14 @@ class Engine:
         with self.lock:
             if gone():
                 raise ClientGone()
+            model = self.model
             if getattr(self, "bounded", False):
-                if not job.get("use_cache", True):
-                    self.model.reset_bounded_session()
+                model = _recall_runtime(model, job, self.args)
                 stream_kw.update(
                     explicit_query_start=job.get("explicit_query_start"), explicit_query_end=job.get("explicit_query_end"),
                     query_prefix_skip=job.get("query_prefix_skip", 0), stats_out=stats,
                 )
-            with closing(stream_tokens(self.model, ids, **stream_kw)) as tokens:
+            with closing(stream_tokens(model, ids, **stream_kw)) as tokens:
                 for count, token in enumerate(tokens, 1):
                     if gone():
                         raise ClientGone()

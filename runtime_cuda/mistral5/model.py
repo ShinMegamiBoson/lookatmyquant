@@ -160,17 +160,20 @@ class M5RuntimeCUDA:
             stats.prefill_seconds = time.perf_counter() - start
             while stats.generated < max_tokens:
                 start = time.perf_counter()
-                if spec and engine.state.position + VERIFY_K + 1 <= capacity:
-                    produced = spec.block()
+                # Keep the short tail on the ordinary decode path. A terminal
+                # root needs no new graph capture, draft or target projection.
+                remaining = max_tokens - stats.generated
+                if spec and remaining > VERIFY_K and token != eos_id:
+                    produced = spec.block(remaining=remaining, eos_id=eos_id)
                     token = spec.root
                     stats.blocks, stats.accepted = spec.blocks, spec.accepted
-                    stats.proposed = spec.blocks * VERIFY_K
+                    stats.proposed = spec.proposed
                 else:
                     produced = [token]
                     if token != eos_id and stats.generated + 1 < max_tokens:
                         token = int(
                             sample_logits(
-                                engine.step([token]), [rng], temp, min_p
+                                engine._forward([[token]])[0][:, 0], [rng], temp, min_p
                             ).item()
                         )
                 stats.decode_seconds += time.perf_counter() - start

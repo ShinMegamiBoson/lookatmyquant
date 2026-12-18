@@ -1,18 +1,33 @@
 """Pixtral image patch layout and RGB preprocessing for either decoder."""
 
 import numpy as np
-from PIL import Image
 
-from ..vision_common import load_image
+from ..vision_common import VisionContextError, load_image
 
 
-def prepare_image(source, config, *, public_only=False):
+def validate_image(image, config):
+    stride = config["patch_size"] * config["spatial_merge_size"]
+    if len(image.shape) != 4 or any(n <= 0 or n % stride for n in image.shape[-2:]):
+        raise ValueError(
+            f"image height and width must contain whole {stride}-pixel patch groups"
+        )
+
+
+def prepare_image(
+    source, config, *, public_only=False, visual_budget=None, pixel_budget=None
+):
+    from PIL import Image
+
     image = load_image(source, public_only=public_only)
     stride = config["patch_size"] * config["spatial_merge_size"]
     scale = max(1, max(image.size) / config["max_image_size"])
     width, height = (
         (max(1, round(n / scale)) + stride - 1) // stride for n in image.size
     )
+    if visual_budget is not None and (width + 1) * height > visual_budget:
+        raise VisionContextError("images exceed the available context")
+    if pixel_budget is not None and width * height * stride**2 > pixel_budget:
+        raise ValueError("images exceed the aggregate decoded pixel limit")
     ids = (
         [config["image_token_id"]] * width + [config["image_break_token_id"]]
     ) * height

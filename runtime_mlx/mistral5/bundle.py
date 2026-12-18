@@ -89,6 +89,18 @@ def _variant_path(source, variant, filename):
         if str(source).count("/") != 1 or str(source).startswith((".", "/", "~")):
             raise FileNotFoundError(f"missing companion {source}")
         path = _download(str(source), allow_patterns=["manifest.json", f"{variant}/*"])
+        manifest = path / "manifest.json"
+        if (
+            not (path / variant / filename).is_file()
+            and manifest.is_file()
+            and "variants" not in json.loads(manifest.read_bytes())
+        ):
+            # Hub snapshot directories are named by commit. Fetch a standalone
+            # companion's payload at the exact revision of its root manifest.
+            files = ["manifest.json", filename]
+            if filename == "dense.safetensors":
+                files.extend(["experts.bin", "codebooks.pt"])
+            path = _download(str(source), revision=path.name, allow_patterns=files)
     for candidate in (path / variant, path):
         if (candidate / filename).is_file() and (candidate / "manifest.json").is_file():
             return candidate

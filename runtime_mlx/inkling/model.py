@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import mlx.core as mx
 import numpy as np
@@ -443,6 +444,7 @@ class Inkling2Cache:
         self.l18_state: L18State | None = None
         self.router_mode: str | None = None
         self._spec_recording: bool = False
+        self._spec_l18: list[L18State] = []
         self._spec_base_seq: int = 0
         self._spec_base_kv_len: list[int] = [0] * n_slots
         self._spec_kv_full: list[tuple[mx.array, mx.array, bool] | None] = [None] * n_slots
@@ -481,6 +483,7 @@ class Inkling2Cache:
         new.kv_is_sliding = list(self.kv_is_sliding)
         new.conv_states = [[cp(a) for a in row] for row in self.conv_states]
         new.l18_state = None if self.l18_state is None else self.l18_state.clone()
+        new._spec_l18 = []
         new._spec_base_kv_len = list(self._spec_base_kv_len)
         new._spec_kv_full = [None] * n_slots
         new._spec_conv_full = [[None, None, None, None] for _ in range(n_slots)]
@@ -490,6 +493,7 @@ class Inkling2Cache:
 
     def begin_spec_verify(self):
         self._spec_recording = True
+        self._spec_l18.clear()
         self._spec_base_seq = self.seq_len
         if self._fast:
             self._spec_base_kv_len = list(self.kv_len)
@@ -519,9 +523,16 @@ class Inkling2Cache:
             if self.kv_is_sliding[slot]:
                 self._compact_sliding_slot(slot, self.kv_len[slot], shrink=True)
 
+    def _commit_l18(self, last_node: int):
+        if self._spec_l18:
+            if last_node >= 0:
+                self.l18_state = self._spec_l18[last_node]
+            self._spec_l18.clear()
+
     def commit_spec_verify(self, k_accept: int, block_len: int):
         """Roll back KV & conv states after verifying `block_len` tokens and accepting the first `k_accept` (`1..block_len`)."""
         self._spec_recording = False
+        self._commit_l18(k_accept - 1)
         drop = block_len - k_accept
         self.seq_len = self._spec_base_seq + k_accept
         W = self.cfg.sliding_window_size
@@ -569,6 +580,7 @@ class Inkling2Cache:
             self.commit_spec_verify(k_accept, block_len)
             return
         self._spec_recording = False
+        self._commit_l18(accepted_path[-1])
         self.seq_len = self._spec_base_seq + k_accept
         idx_mx = mx.array(np.array(accepted_path, dtype=np.int32))
         idx_last3 = mx.array(np.array(accepted_path[-3:], dtype=np.int32))
@@ -2514,6 +2526,7 @@ class Inkling2LoopPackedMLX:
     """Complete standalone Inkling-2-Mini text model running directly from packed artifacts on Apple Silicon."""
 
     _cache_loop_weights = True
+    _adapter_id: str | None = None
 
     def __init__(
         self,
@@ -2575,6 +2588,7 @@ class Inkling2LoopPackedMLX:
             self.set_router_mode("effort0")
 
     def clear_adapters(self):
+        self._adapter_id = None
         for layer in self.layers:
             layer.user_loras.clear()
             if not layer._fast:
@@ -2588,6 +2602,7 @@ class Inkling2LoopPackedMLX:
             name: layer.lora_shapes[attr] for name, (layer, attr) in targets.items()
         })
         self.clear_adapters()
+        self._adapter_id = uuid4().hex
         for name, entries in grouped.items():
             layer, attr = targets[name]
             factors = _factors([e for e in entries if e[2] and np.any(e[1])])
@@ -2778,7 +2793,7 @@ class Inkling2LoopPackedMLX:
             L = self.layers[i]
             new_h = L.forward_fast(h, blocks_cat, n_blocks, q_pos0, T, cache, i, messages=None, tree_spec=tree_spec)
             if self._use_l18_memory() and i == self.l18_memory.layer_idx:
-                new_h = self.l18_memory(new_h, input_ids, cache)
+                new_h = self.l18_memory(new_h, input_ids, cache, tree_spec=tree_spec)
             if L.is_block_boundary:
                 blocks_cat = h[None, :, :] if n_blocks == 0 else mx.concatenate([blocks_cat, h[None, :, :]], axis=0)
                 n_blocks += 1
@@ -2901,7 +2916,7 @@ class Inkling2LoopPackedMLX:
             L = self.layers[i]
             new_h = L(h, block_states, position_ids, cache, i, messages=None)
             if self._use_l18_memory() and i == self.l18_memory.layer_idx:
-                new_h = self.l18_memory(new_h, input_ids, cache)
+                new_h = self.l18_memory(new_h, input_ids, cache, tree_spec=tree_spec)
             if L.is_block_boundary:
                 block_states = block_states + [h.astype(mx.float32)]
             h = new_h

@@ -71,6 +71,24 @@ class GreedyDecodeGraph:
         self.step.add_(1)
 
 
+def prefill_prompt(model, cache, ids, prompt_cache):
+    """Restore a shared prefix, leaving the last token for fresh logits."""
+    reused = 0
+    if prompt_cache is not None and len(ids) > 1:
+        key = (f"{model.packed_dir.resolve()}|kv={cache.global_kv_mode}"
+               f"|plan={cache.global_kv_plan_str}|shared={cache.shared_loop_kv}|adapter={cache.adapter_id}")
+        hit = prompt_cache.match(ids, model_key=key)
+        if hit is not None:
+            saved_toks, snap = hit
+            cache.restore_from_snapshot(snap)
+            reused = len(saved_toks)
+        if reused < len(ids) - 1:
+            model.prefill(ids[reused:-1], cache)
+            prompt_cache.store(ids[:-1], cache.snapshot_cpu(), model_key=key)
+            return model.prefill(ids[-1:], cache), reused
+    return model.prefill(ids[reused:], cache), reused
+
+
 def stream_serial(
     model: Inkling2LoopPacked,
     prompt_ids: Sequence[int],
@@ -120,24 +138,7 @@ def stream_serial(
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
     t0 = time.perf_counter()
-    reused = 0
-    if prompt_cache is not None and len(ids) > 1:
-        mkey = f"{model.packed_dir.resolve()}|kv={cache.global_kv_mode}"
-        hit = prompt_cache.match(ids, model_key=mkey)
-        if hit is not None:
-            saved_toks, snap = hit
-            cache.restore_from_snapshot(snap)
-            reused = len(saved_toks)
-        if reused < len(ids) - 1:
-            p_chunk = 2048 if cache.uses_two_tier_kv else 1024
-            model.prefill(ids[reused : len(ids) - 1], cache, chunk=p_chunk)
-            prompt_cache.store(ids[: len(ids) - 1], cache.snapshot_cpu(), model_key=mkey)
-            logits = model.prefill(ids[len(ids) - 1 :], cache, chunk=p_chunk)
-        else:
-            logits = model.prefill(ids[reused:], cache)
-    else:
-        p_chunk = 2048 if cache.uses_two_tier_kv else 1024
-        logits = model.prefill(ids, cache, chunk=p_chunk)
+    logits, reused = prefill_prompt(model, cache, ids, prompt_cache)
     if controller is not None:
         def feed(token):
             with torch.no_grad():

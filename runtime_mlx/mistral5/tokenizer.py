@@ -174,11 +174,22 @@ class Tekken:
         finished = self.eos in ids
         if finished:
             ids = ids[: ids.index(self.eos)]
-        parser = OutputParser(
-            self,
-            bool(len(prompt) and prompt[-1] == self.begin)
-            or (self.end in ids and self.begin not in ids),
+        # Only the last control marker of the current assistant turn counts.
+        # Without a prefix, a closing marker can still identify a continuation.
+        thinking = self.end in ids and self.begin not in ids
+        boundaries = (
+            self.bos,
+            self.eos,
+            self.special.get("[INST]"),
+            self.special.get("[/INST]"),
         )
+        for token in reversed(prompt):
+            if token in boundaries:
+                break
+            if token in (self.begin, self.end):
+                thinking = token == self.begin
+                break
+        parser = OutputParser(self, thinking)
         text = {"reasoning": [], "content": []}
         for token in ids + [self.eos]:
             for kind, piece in parser.feed(token):

@@ -40,25 +40,52 @@ class NanoSession:
         self.clear()
         self.model.close()
 
-    def encode(self, messages, effort, sources=(), *, public_only=False):
-        grids, pixels = [], []
-        if sources:
-            from .vision import prepare_image
+    def encode(self, messages, effort, sources=(), *, public_only=False, gone=None):
+        if not sources:
+            return self.tok.chat(messages, effort), None
+        from PIL import Image
 
-            if self.model.vision is None or self.vision_config is None:
-                raise ValueError(
-                    "image input requires a Pixtral companion (--vision auto or a local path)"
-                )
-            for source in sources:
-                ids, image = prepare_image(
-                    source, self.vision_config, public_only=public_only
-                )
-                grids.append(ids)
-                pixels.append(image)
-        return self.tok.chat(messages, effort, image_tokens=grids), pixels or None
+        from ..server import ClientGone
+        from ..vision_common import VisionContextError
+        from .vision import prepare_image
 
-    def prepare(self, req):
+        if self.model.vision is None or self.vision_config is None:
+            raise ValueError(
+                "image input requires a Pixtral companion (--vision auto or a local path)"
+            )
+        # Tokenize once with one sentinel per image. Each image needs at least
+        # one patch and an end marker. Reserve one token for the completion.
+        sources = list(sources)
+        layout = self.tok.chat(messages, effort, image_tokens=[(None,)] * len(sources))
+        spare = self.context - 1 - len(layout) - len(sources)
+        if spare < 0:
+            raise VisionContextError("images exceed the available context")
+        pixel_budget = Image.MAX_IMAGE_PIXELS
+        ids, pixels = [], []
+        images = iter(sources)
+        for token in layout:
+            if token is not None:
+                ids.append(token)
+                continue
+            if gone is not None and gone():
+                raise ClientGone()
+            grid, image = prepare_image(
+                next(images),
+                self.vision_config,
+                public_only=public_only,
+                visual_budget=spare + 2,
+                pixel_budget=pixel_budget,
+            )
+            spare -= len(grid) - 2
+            if pixel_budget is not None:
+                pixel_budget -= image.shape[-2] * image.shape[-1]
+            ids.extend(grid)
+            pixels.append(image)
+        return ids, pixels
+
+    def prepare(self, req, *, gone=None):
         from ..server import RequestError, _number, normalize_messages
+        from ..vision_common import VisionContextError
 
         images = []
         messages = normalize_messages(req.get("messages"), images=images)
@@ -81,7 +108,10 @@ class NanoSession:
                 effort,
                 images,
                 public_only=req.get("_remote_image_client", False),
+                gone=gone,
             )
+        except VisionContextError as exc:
+            raise RequestError(400, str(exc), "exceed_context_size_error") from exc
         except (ValueError, OSError) as exc:
             raise RequestError(400, str(exc)) from exc
         if len(ids) >= self.context:
@@ -124,6 +154,18 @@ class NanoSession:
 
         if gone():
             raise ClientGone()
+        if job.get("image") is not None:
+            # HTTP handlers supply the disconnect check at run time. Stop
+            # between vision forwards even if preparation had no callback.
+            images = job["image"]
+
+            def live_images():
+                for image in images:
+                    if gone():
+                        raise ClientGone()
+                    yield image
+
+            job = {**job, "image": live_images()}
         parser = OutputParser(self.tok)
         count, finish = 0, "length"
         with closing(self.tokens(**job)) as tokens:

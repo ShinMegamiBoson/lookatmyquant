@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from runtime_mlx.mistral5.cache import prompt_spans
 
 from . import triton_kernels as kernels
-from .arch import DSA, fp8_round
+from .arch import DSA
 from .packed_runtime import ExpertBank, M5PackedRuntime
 
 
@@ -36,7 +36,7 @@ class BatchState:
         self.position = 0
         self.visible = None
 
-    def columns(self, t):
+    def columns(self, t, device=None):
         return self.cursor[:, None] + torch.arange(t, device=self.cursor.device)
 
     def append(self, key, x):
@@ -92,10 +92,15 @@ class BatchState:
                 saved[k] = v.gather(1, columns[..., None].expand(-1, -1, v.size(-1)))
             else:
                 saved[k] = v.clone()
-        return self.position, self.cursor.clone(), columns, saved
+        # Each new batch or select() allocates a new cursor, even on a
+        # same-size permutation. Its identity binds this stripe to its rows.
+        return self.cursor, self.position, self.cursor.clone(), columns, saved
 
     def restore(self, snapshot):
-        self.position, cursor, columns, saved = snapshot
+        owner, position, cursor, columns, saved = snapshot
+        if owner is not self.cursor:
+            raise ValueError("checkpoint belongs to a different batch")
+        self.position = position
         self.cursor.copy_(cursor)
         for key, value in saved.items():
             if key in self.kv:
@@ -132,32 +137,8 @@ class BatchState:
         self.position = trial.position
 
 
-class BatchDSA(DSA):
-    """The checkpoint indexer already broadcasts a [batch,time,keys] mask."""
-
-    def forward(self, x, state, previous=None):
-        if not isinstance(state, BatchState):
-            return super().forward(x, state, previous)
-        w, p, c = self.w, self.p, self.c
-        b, t, _ = x.shape
-        q = w.linear(x, p + "wq").reshape(b, t * c.heads, c.head_dim)
-        k, v = (w.linear(x, p + name) for name in ("wk", "wv"))
-        if c.fp8_kv:
-            k, v = fp8_round(k, 128), fp8_round(v, 128)
-        k, v = state.append(p + "k", k), state.append(p + "v", v)
-        n = k.size(1)
-        indices = self.indexer(x, state) if self.indexer is not None else previous
-        allowed = state.causal(t, n, x.device)
-        if self.mode != "off" and indices is not None:
-            allowed = allowed & torch.zeros_like(allowed).scatter_(-1, indices, True)
-        scores = torch.bmm(q.float(), k.float().transpose(1, 2)).view(b, t, c.heads, n)
-        probs = (
-            (scores * c.head_dim**-0.5)
-            .masked_fill_(~allowed[:, :, None, :], -torch.inf)
-            .softmax(-1)
-        )
-        out = torch.bmm(probs.flatten(1, 2), v.float()).view(b, t, -1)
-        return w.linear(out.to(x.dtype), p + "wo"), indices
+# Both state layouts use the same tiled attention and indexer.
+BatchDSA = DSA
 
 
 def packed_linear(weights, dense, tables, x, name):
@@ -165,7 +146,7 @@ def packed_linear(weights, dense, tables, x, name):
     if key not in dense:
         return F.linear(x, weights[key].to(x.dtype))
     p = dense[key]
-    return kernels.dense(x, p, tables[p["rate"]], head=name == "output")
+    return kernels.dense(x, p, tables.get(p["rate"]), head=name == "output")
 
 
 class _Hot(OrderedDict):
@@ -240,21 +221,31 @@ class StreamingSlots:
             torch.cuda.stream(self.stream) if self.stream is not None else nullcontext()
         ):
             self.live = {}
-            for e in host:
-                key = i, e
-                if not miss and key not in self.cache.hot:
-                    raise RuntimeError("stale expert address")
-                self.live[e] = self.cache.access(key)
-            if miss:
-                self.fills += 1
-                # A tiny cache can evict an earlier member of the same block.
-                # Pin its allocation until the projection has been enqueued.
-                self.transient = any((i, e) not in self.cache.hot for e in self.live)
-                mirror = self.mirror.clone() if self.transient else self.mirror
-                if self.transient:
-                    for e, v in self.live.items():
-                        mirror[self.layers[i], e] = v.data_ptr()
-                self._publish(mirror)
+            try:
+                for e in host:
+                    key = i, e
+                    if not miss and key not in self.cache.hot:
+                        raise RuntimeError("stale expert address")
+                    self.live[e] = self.cache.access(key)
+                if miss:
+                    # A tiny cache can evict an earlier member of the same block.
+                    # Pin its allocation until the projection has been enqueued.
+                    self.transient = any(
+                        (i, e) not in self.cache.hot for e in self.live
+                    )
+                    mirror = self.mirror.clone() if self.transient else self.mirror
+                    if self.transient:
+                        for e, v in self.live.items():
+                            mirror[self.layers[i], e] = v.data_ptr()
+                    self._publish(mirror)
+                    self.fills += 1
+            except BaseException:
+                # Evictions may have invalidated addresses before a later
+                # allocation failed. Restore synchronously without pinning.
+                self.slot_addr.copy_(self.mirror)
+                self.transient = False
+                self.live.clear()
+                raise
 
     def _publish(self, mirror):
         # A distinct pinned snapshot keeps subsequent CPU edits out of the DMA.
@@ -286,6 +277,13 @@ class FastBank:
         self.slots = StreamingSlots(bank) if bank.cache is not None else None
         self.recording = False
         self.cut = None
+
+    def close(self):
+        self.bank.close()
+        if self.slots is not None:
+            self.slots.live.clear()
+            self.slots.history.clear()
+            self.slots = None
 
     def routed(self, prefix, ids, weights):
         i = int(prefix.split(".")[1])
@@ -334,10 +332,6 @@ def prepare_fast(model):
     """Install the same kernels on the eager path and the captured path."""
     if getattr(model, "_fast_nano", False):
         return model
-    for block in model.blocks:
-        m = block.mixer
-        if isinstance(m, DSA) and not isinstance(m, BatchDSA):
-            block.mixer = BatchDSA(m.w, block.p, m.mode, m.c)
     w = model.w
     if isinstance(w.experts, ExpertBank):
         w.experts = FastBank(w.experts)
@@ -517,7 +511,8 @@ class FastDecodeEngine:
         return graph, static, result
 
     @torch.no_grad()
-    def forward(self, ids):
+    def _forward(self, ids):
+        """Borrow graph buffers until the next replay on this engine."""
         ids = torch.as_tensor(ids, dtype=torch.long)
         if ids.ndim != 2 or len(ids) != len(self.active) or not 1 <= ids.size(1) <= 4:
             raise ValueError("expected one to four decode columns for each live row")
@@ -540,18 +535,27 @@ class FastDecodeEngine:
         self.state.position = max(a.position for a in self.active)
         return result
 
+    def forward(self, ids):
+        logits, hidden = self._forward(ids)
+        return (logits.clone(), hidden.clone()) if self.capture else (logits, hidden)
+
     def step(self, tokens):
-        return self.forward(torch.as_tensor(tokens).reshape(-1, 1))[0][:, 0]
+        logits = self._forward(torch.as_tensor(tokens).reshape(-1, 1))[0][:, 0]
+        return logits.clone() if self.capture else logits
 
     def checkpoint(self, width):
         if self.state.position + width > self.capacity:
             raise ValueError("insufficient capacity")
-        return self.state.checkpoint(width), [a.position for a in self.active]
+        return self.state.checkpoint(width), [(a, a.position) for a in self.active]
 
     def restore(self, saved):
         state, positions = saved
+        if len(positions) != len(self.active) or any(
+            a is not owner for a, (owner, _) in zip(self.active, positions)
+        ):
+            raise ValueError("checkpoint belongs to a different batch")
         self.state.restore(state)
-        for a, pos in zip(self.active, positions, strict=True):
+        for a, pos in positions:
             a.position = pos
 
     @torch.no_grad()

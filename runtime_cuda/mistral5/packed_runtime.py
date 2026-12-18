@@ -54,17 +54,20 @@ class ExpertCache:
         if self.slots == 0 or data.nbytes > self.capacity:
             return data.to(self.device, non_blocking=True)
         while not self._fits(data.nbytes):
-            victim, x = self.hot.popitem(last=False)
-            self.used -= x.nbytes
+            victim = next(iter(self.hot))
+            x = self.hot[victim]
             host = torch.empty_like(x, device="cpu", pin_memory=x.is_cuda)
             host.copy_(x, non_blocking=True)
             if x.is_cuda:
                 x.record_stream(torch.cuda.current_stream(x.device))
+            self.hot.popitem(last=False)
+            self.used -= x.nbytes
             self.cold[victim] = host
         # A miss can follow a same-batch eviction. Both copies run in the same
         # transfer stream, and the pinned allocator retains the source until done.
-        value = self.cold.pop(key).to(self.device, non_blocking=True)
+        value = data.to(self.device, non_blocking=True)
         self.hot[key] = value
+        del self.cold[key]
         self.used += value.nbytes
         return value
 
@@ -111,6 +114,17 @@ class ExpertBank:
             else:
                 for e, record in enumerate(host):
                     cache.seed((i, e), record)
+
+    def close(self):
+        if self.transfer is not None:
+            self.transfer.synchronize()
+        self.pending.clear()
+        self.slabs.clear()
+        if self.cache is not None:
+            self.cache.hot.clear()
+            self.cache.cold.clear()
+            self.cache.used = 0
+            self.cache = None
 
     def prefetch(self, prefix, ids, weights):
         """The shortcut router runs before the GDP/DSA mixer, so its IDs are final."""
@@ -265,18 +279,19 @@ class M5PackedRuntime(Mistral5NanoModel):
         if key not in self.dense:
             return F.linear(x, self.w[key].to(x.dtype))
         p = self.dense[key]
-        table = self.tables[p["rate"]]
-        if x.is_cuda:
-            return kernels.dense(x, p, table, head=key == "output.weight")
-        return F.linear(x, codec.decode_dense_matrix(p, table=table, dtype=x.dtype))
+        return kernels.dense(
+            x, p, self.tables.get(p["rate"]), head=key == "output.weight"
+        )
 
     def logits(self, hidden):
         return self._linear(hidden.float(), "output")
 
     def close(self):
         self.embed_store.close()
-        self.w.on_route = None
+        self.w.on_route = self.w.on_mixer = None
         self.w.linear = None
+        if self.w.experts is not None:
+            self.w.experts.close()
         self.w.experts = None
         self.w.base.clear()
         self.cache = None

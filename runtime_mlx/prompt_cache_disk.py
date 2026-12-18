@@ -20,9 +20,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -35,7 +37,7 @@ except ImportError:  # Linux CUDA host without Apple MLX installed
             self.min_tokens = min_tokens
             self._entries: list = []
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 MAX_DELTA_CHAIN = 4
 
 
@@ -59,6 +61,8 @@ def _model_fingerprint(model: Any, drafter: Any = None) -> str:
         cfg = getattr(model, "cfg", None)
         h.update(repr(cfg).encode())
     cfg = getattr(model, "cfg", None)
+    if adapter_id := getattr(model, "_adapter_id", None):
+        h.update(f"|adapter={adapter_id}".encode())
     kv_mode = getattr(cfg, "global_kv_mode", "fp16")
     kv_plan = getattr(cfg, "global_kv_plan", None)
     plan_str = _format_kv_plan_tag(kv_plan)
@@ -71,18 +75,66 @@ def _model_fingerprint(model: Any, drafter: Any = None) -> str:
 
 def _atomic_write_json(path: Path, obj: dict) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(obj, separators=(",", ":")))
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(obj, separators=(",", ":")))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def _atomic_save_mlx(path: Path, tensors: dict) -> int:
-    import mlx.core as mx
+@contextmanager
+def _snapshot_lock(directory: Path, *, cleanup: bool = False):
+    """Allow concurrent writers but never reconcile a live, partially written snapshot."""
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
 
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp.safetensors")
-    mx.save_safetensors(str(tmp), tensors)
-    size = tmp.stat().st_size
-    os.replace(tmp, path)
-    return size
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if cleanup else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save_snapshot(path: Path, meta: dict, write_tensors) -> None:
+    # The metadata rename is the commit point. The entry ID belongs to this writer.
+    tmp = path.with_name(f".{path.name}.tmp.safetensors")
+    with _snapshot_lock(path.parent):
+        committed = False
+        try:
+            write_tensors(str(tmp))
+            meta["bytes"] = tmp.stat().st_size
+            os.replace(tmp, path)
+            _atomic_write_json(path.with_suffix(".meta.json"), meta)
+            committed = True
+        finally:
+            if not committed:
+                path.unlink(missing_ok=True)
+                tmp.unlink(missing_ok=True)
+
+
+def _reconcile_snapshots(directory: Path, prefix: str) -> None:
+    """Reclaim failed writes and incompatible entries, leaving unrelated files alone."""
+    entry = rf"{prefix}_[0-9]+_[0-9a-f]{{8}}"
+    temporary = re.compile(
+        rf"\.{entry}\.(?:safetensors(?:\.[0-9a-f]{{8}})?\.tmp(?:\.safetensors)?|meta\.json\.[0-9a-f]{{8}}\.tmp)"
+    )
+    with _snapshot_lock(directory, cleanup=True):
+        for path in directory.iterdir():
+            if temporary.fullmatch(path.name):
+                path.unlink(missing_ok=True)
+            elif re.fullmatch(rf"{entry}\.safetensors", path.name):
+                mp = path.with_suffix(".meta.json")
+                try:
+                    meta = json.loads(mp.read_text())
+                except (FileNotFoundError, ValueError):
+                    meta = {}
+                if (not isinstance(meta, dict) or meta.get("id") != path.stem
+                        or not isinstance(meta.get("version"), int) or meta["version"] < CACHE_FORMAT_VERSION):
+                    path.unlink(missing_ok=True)
+                    mp.unlink(missing_ok=True)
 
 
 def _serialize_mlx_snapshot(
@@ -152,6 +204,20 @@ def _serialize_mlx_snapshot(
             if arr is not None:
                 tensors[f"conv.{s}.{c_idx}"] = mx.contiguous(arr)
 
+    l18 = getattr(cache, "l18_state", None)
+    l18_meta = None
+    if l18 is not None:
+        import numpy as np
+
+        # MLX would downcast this float64 accumulator. Preserve its exact bytes.
+        tensors["l18.prompt_h_sum"] = mx.array(l18.prompt_h_sum.view(np.uint8))
+        if l18.cached_prompt_e is not None:
+            tensors["l18.cached_prompt_e"] = mx.array(l18.cached_prompt_e)
+        l18_meta = {
+            "seen_model": l18.seen_model, "in_thinking": l18.in_thinking,
+            "prompt_h_count": l18.prompt_h_count, "has_embedding": l18.cached_prompt_e is not None,
+        }
+
     drafter_meta = None
     if drafter_state is not None:
         p_cur = (
@@ -163,7 +229,9 @@ def _serialize_mlx_snapshot(
         for i, (ck, cv) in enumerate(zip(drafter_state["ctx_k"], drafter_state["ctx_v"])):
             cur = int(drafter_state["_ctx_cur"][i])
             prev = int(p_cur[i]) if i < len(p_cur) else 0
-            if prev > cur or prev < 0:
+            # After compaction, local rows have a new absolute start even if the
+            # cursor grew. Only append a delta when both buffers start at the same token.
+            if prev and parent_meta["drafter"]["ctx_len"] - prev != drafter_state["ctx_len"] - cur:
                 prev = 0
             d_starts.append(prev)
             if ck is not None and cur > prev:
@@ -196,6 +264,8 @@ def _serialize_mlx_snapshot(
         "kv_v_bits": [int(x) for x in getattr(cache, "kv_v_bits", [0] * n_slots)] if fast else None,
         "delta_starts": delta_starts,
         "drafter": drafter_meta,
+        "l18": l18_meta,
+        "router_mode": getattr(cache, "router_mode", None),
     }
     return tensors, meta
 
@@ -216,6 +286,20 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
 
     loaded = [mx.load(str(tpath)) for _, tpath in chain]
     leaf_tensors = loaded[-1]
+    cache.router_mode = leaf_meta.get("router_mode")
+    l18 = getattr(cache, "l18_state", None)
+    info = leaf_meta.get("l18")
+    if (l18 is None) != (info is None):
+        raise ValueError("Incompatible layer-18 prompt state")
+    if l18 is not None:
+        import numpy as np
+
+        l18.seen_model = info["seen_model"]
+        l18.in_thinking = info["in_thinking"]
+        l18.prompt_h_count = info["prompt_h_count"]
+        l18.prompt_h_sum[:] = np.asarray(leaf_tensors["l18.prompt_h_sum"]).view(np.float64)
+        if info["has_embedding"]:
+            l18.cached_prompt_e = np.array(leaf_tensors["l18.cached_prompt_e"])
 
     if fast:
         for s in range(n_slots):
@@ -331,7 +415,10 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
                     d_step = m_step.get("drafter")
                     if arr is not None and d_step is not None:
                         sample = arr
-                        parts.append((int(d_step["delta_starts"][i]), arr))
+                        start = int(d_step["delta_starts"][i])
+                        if start == 0:
+                            parts.clear()
+                        parts.append((start, arr))
                 if sample is not None:
                     buf = mx.zeros((*sample.shape[:2], cap, sample.shape[-1]), dtype=sample.dtype)
                     for start, arr in parts:
@@ -382,11 +469,12 @@ class DiskPromptCache(PromptCache):
 
     def _load_index(self) -> None:
         self._disk_index.clear()
-        for mp in sorted(self.cache_dir.glob("*.meta.json")):
+        _reconcile_snapshots(self.cache_dir, "slot")
+        for mp in sorted(self.cache_dir.glob("slot_*.meta.json")):
             try:
                 meta = json.loads(mp.read_text())
                 eid = meta["id"]
-                if meta.get("version") != CACHE_FORMAT_VERSION:
+                if mp.name != f"{eid}.meta.json" or meta.get("version") != CACHE_FORMAT_VERSION:
                     continue
                 if not self._tensor_path(eid).exists():
                     continue
@@ -500,7 +588,6 @@ class DiskPromptCache(PromptCache):
             d_state = drafter.context_state() if drafter is not None else None
             tensors, extra = _serialize_mlx_snapshot(cache, d_state, parent_meta=parent_meta)
             eid = f"slot_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-            n_bytes = _atomic_save_mlx(self._tensor_path(eid), tensors)
             meta = {
                 "version": CACHE_FORMAT_VERSION,
                 "id": eid,
@@ -509,11 +596,12 @@ class DiskPromptCache(PromptCache):
                 "parent_id": parent_meta["id"] if parent_meta is not None else None,
                 "chain_depth": chain_depth,
                 "tokens": [int(t) for t in tokens],
-                "bytes": int(n_bytes),
                 "used_at": time.time(),
                 **extra,
             }
-            _atomic_write_json(self._meta_path(eid), meta)
+            import mlx.core as mx
+
+            _save_snapshot(self._tensor_path(eid), meta, lambda path: mx.save_safetensors(path, tensors))
             self._disk_index[eid] = meta
             self._evict_disk()
         except Exception as e:
@@ -536,6 +624,7 @@ class CudaPromptCache:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+            _reconcile_snapshots(self.cache_dir, "cuda")
         self.max_disk_bytes = int(max(0.0, float(max_disk_gb)) * (1 << 30))
         self._entries: list[dict] = []
         self._clock = 0
@@ -586,19 +675,15 @@ class CudaPromptCache:
 
             eid = f"cuda_{int(time.time())}_{uuid.uuid4().hex[:8]}"
             tpath = self.cache_dir / f"{eid}.safetensors"
-            tmp = tpath.with_name(f".{tpath.name}.tmp")
-            save_file(state["tensors"], str(tmp))
-            os.replace(tmp, tpath)
             meta = {
                 "version": CACHE_FORMAT_VERSION,
                 "id": eid,
                 "model_key": model_key,
                 "tokens": toks,
                 "meta": state["meta"],
-                "bytes": tpath.stat().st_size,
                 "used_at": time.time(),
             }
-            _atomic_write_json(self.cache_dir / f"{eid}.meta.json", meta)
+            _save_snapshot(tpath, meta, lambda path: save_file(state["tensors"], path))
             self._evict_cuda_disk()
         except Exception as e:
             print(f"[CudaPromptCache] save skipped: {e}", file=sys.stderr, flush=True)

@@ -977,15 +977,22 @@ class L18FlashMemory:
             nbytes += leaf_bytes
         return out, nbytes
 
-    def apply_np(self, h_np: np.ndarray, input_ids: list[int], state: L18State) -> np.ndarray:
+    def apply_np(self, h_np: np.ndarray, input_ids: list[int], state: L18State, *,
+                 candidates: list[L18State] | None = None, parents: tuple[int, ...] | None = None) -> np.ndarray:
         t0 = time.perf_counter()
         T = int(h_np.shape[0])
         tok_mask = np.zeros((T, 1), dtype=np.float32)
-        gen_mask = np.zeros((T, 1), dtype=np.float32)
+        prompt_spans: list[tuple[int, int, np.ndarray]] = []
+        base = state
         think_mask = np.zeros((T, 1), dtype=np.float32)
         bytes_read = 0
 
         for j, tid in enumerate(input_ids):
+            if candidates is not None:
+                # Fork from the causal parent. Only the accepted tip becomes persistent.
+                parent = parents[j] if parents is not None else len(candidates) - 1
+                state = (base if parent < 0 else candidates[parent]).clone()
+                candidates.append(state)
             is_spec = tid in self.special_set
             tok_mask[j, 0] = 0.0 if is_spec else 1.0
             if not state.seen_model:
@@ -998,7 +1005,6 @@ class L18FlashMemory:
                         bytes_read += nb
                     else:
                         state.cached_prompt_e = np.zeros((self.emb_dim,), dtype=np.float32)
-                    gen_mask[j, 0] = 1.0
                 elif not is_spec:
                     state.prompt_h_sum += h_np[j].astype(np.float64)
                     state.prompt_h_count += 1
@@ -1010,13 +1016,18 @@ class L18FlashMemory:
                     state.prompt_h_count = 0
                     state.cached_prompt_e = None
                 else:
-                    gen_mask[j, 0] = 1.0
                     if tid == TOK_CONTENT_THINK:
                         state.in_thinking = True
                     elif tid in (TOK_END_MSG, TOK_CONTENT_TEXT):
                         state.in_thinking = False
                     if state.in_thinking and not is_spec:
                         think_mask[j, 0] = 1.0
+            if state.seen_model and state.cached_prompt_e is not None:
+                anchor = state.cached_prompt_e
+                if prompt_spans and prompt_spans[-1][2] is anchor:
+                    prompt_spans[-1] = (prompt_spans[-1][0], j + 1, anchor)
+                else:
+                    prompt_spans.append((j, j + 1, anchor))
 
         def _scalar(key: str) -> float:
             return float(np.asarray(self.ram[key], dtype=np.float32).reshape(-1)[0])
@@ -1038,16 +1049,16 @@ class L18FlashMemory:
         gamma = _scalar("pkm.film_scale") * np.tanh(e @ self.ram["pkm.w_gamma"].T)
         delta = (alpha_t * _scalar("pkm.out_scale")) * (v + gamma * h)
 
-        if state.cached_prompt_e is not None and float(gen_mask.sum()) > 0.0:
-            e_p = state.cached_prompt_e[None, :]
-            gp_q = self._rms_norm(h @ self.ram["pkm.w_gate_prompt"].T)
+        for start, end, anchor in prompt_spans:
+            e_p = anchor[None, :]
+            gp_q = self._rms_norm(h[start:end] @ self.ram["pkm.w_gate_prompt"].T)
             gp_k = self._rms_norm(e_p)
             g_pr = (gp_q * gp_k).sum(axis=-1, keepdims=True) / np.sqrt(float(self.emb_dim)) + _scalar("pkm.prompt_gate_bias")
             alpha_p = np.maximum(np.tanh(g_pr) - m_p, 0.0) / max(1e-4, 1.0 - m_p)
-            alpha_p = alpha_p * tok_mask * gen_mask
+            alpha_p = alpha_p * tok_mask[start:end]
             vp = e_p @ self.ram["pkm.w_v_prompt"].T
             gp = _scalar("pkm.prompt_film_scale") * np.tanh(e_p @ self.ram["pkm.w_gamma_prompt"].T)
-            delta = delta + (alpha_p * _scalar("pkm.prompt_out_scale")) * (vp + gp * h)
+            delta[start:end] += (alpha_p * _scalar("pkm.prompt_out_scale")) * (vp + gp * h[start:end])
 
         h1 = h + delta
 
@@ -1076,7 +1087,7 @@ class L18FlashMemory:
             self.store.stats["l18_seconds"] = float(self.store.stats["l18_seconds"]) + (time.perf_counter() - t0)
         return out
 
-    def __call__(self, h: mx.array, input_ids: list[int] | np.ndarray | mx.array, cache: Any) -> mx.array:
+    def __call__(self, h: mx.array, input_ids: list[int] | np.ndarray | mx.array, cache: Any, *, tree_spec=None) -> mx.array:
         ids_arr = np.array(input_ids, dtype=np.int64).reshape(-1) if isinstance(input_ids, mx.array) else np.asarray(input_ids, dtype=np.int64).reshape(-1)
         ids = [int(x) for x in ids_arr.tolist()]
         if getattr(cache, "l18_state", None) is None:
@@ -1084,6 +1095,10 @@ class L18FlashMemory:
         is_3d = h.ndim == 3
         h2 = h[0] if is_3d else h
         mx.eval(h2)
-        patched = self.apply_np(np.array(h2.astype(mx.float32)), ids, cache.l18_state)
+        patched = self.apply_np(
+            np.array(h2.astype(mx.float32)), ids, cache.l18_state,
+            candidates=cache._spec_l18 if getattr(cache, "_spec_recording", False) else None,
+            parents=tree_spec["parents"] if tree_spec is not None else None,
+        )
         out = mx.array(patched).astype(h.dtype)
         return out[None, :, :] if is_3d else out

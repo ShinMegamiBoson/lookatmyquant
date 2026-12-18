@@ -15,10 +15,10 @@ import torch.nn.functional as F
 from . import codecs as codec
 from .arch import clamped_relu2, dequant_mxfp4, fp8_round
 from .kernels import _group_ids
-from .packed_cuda import _offsets
 
 serial_rows = ContextVar("serial_rows", default=False)
 PREFILL_ROWS = 16
+_CUDA_RATES = frozenset((*codec.TRELLIS_RATES, "lm6", "lm8", "mxfp4"))
 
 
 def rotate(x, seed=0, block=0):
@@ -49,7 +49,7 @@ if torch.cuda.is_available():
 
     @triton.jit
     def _sylvester(X, Signs, Y, H: tl.constexpr, P: tl.constexpr, STAGES: tl.constexpr):
-        lane = tl.program_id(0)
+        lane = tl.program_id(0).to(tl.int64)
         col = lane % P + tl.arange(0, H) * P
         off = lane // P * (H * P) + col
         z = tl.load(X + off).to(tl.float32) * tl.load(Signs + col)
@@ -111,7 +111,7 @@ if torch.cuda.is_available():
         BN: tl.constexpr,
         BK: tl.constexpr,
     ):
-        rows = tl.program_id(0) * BN + tl.arange(0, BN)
+        rows = tl.program_id(0).to(tl.int64) * BN + tl.arange(0, BN)
         start = tl.program_id(1) * BK
         tile = _weights(W, Sc, Table, Bits, rows, start, K, ROW, FMT, BK)
         tl.store(Y + rows[:, None] * K + start + tl.arange(0, BK)[None, :], tile)
@@ -146,38 +146,43 @@ if torch.cuda.is_available():
         BN: tl.constexpr,
         BK: tl.constexpr,
     ):
-        tile = tl.program_id(0)
+        # Widen before multiplying by matrix, record or activation strides.
+        tile = tl.program_id(0).to(tl.int64)
         lanes = tl.arange(0, BM)
-        rows = tl.program_id(1) * BN + tl.arange(0, BN)
+        rows = tl.program_id(1).to(tl.int64) * BN + tl.arange(0, BN)
         if Ids is None:
             expert = 0
             slots = tile * BM + lanes
             live = slots < M
         elif BM == 1:
-            expert = tl.load(Ids + tile)
+            expert = tl.load(Ids + tile).to(tl.int64)
             slots = tile + lanes
             live = lanes == 0
         else:
-            expert = tl.load(Tiles + tile)
+            expert = tl.load(Tiles + tile).to(tl.int64)
             if expert >= E:
                 return
             start = tl.load(Bounds + expert)
             first = tl.load(Ends + expert)
             pos = start + (tile - first) * BM + lanes
             live = pos < tl.load(Bounds + expert + 1)
-            slots = tl.load(Order + pos, mask=live, other=0)
+            slots = tl.load(Order + pos, mask=live, other=0).to(tl.int64)
         dest = Y + slots[:, None] * N + rows[None, :]
         if Addr is not None:
-            ptr = tl.load(Addr + expert)
+            ptr = tl.load(Addr + expert).to(tl.int64)
             if ptr == 0:
                 # Warmup may have cold slots. A real launch follows the fill fence.
                 tl.store(dest, 0.0, mask=live[:, None])
                 return
-            if FMT == 4:
+            # WS and SS are byte offsets for streaming. Only trellis codes
+            # use word indices, and only MXFP4 stores byte exponents.
+            if FMT == 0:
+                w = (ptr + WS).to(tl.pointer_type(tl.int32))
+            else:
                 w = (ptr + WS).to(tl.pointer_type(tl.uint8))
+            if FMT == 4:
                 scale = (ptr + SS).to(tl.pointer_type(tl.uint8))
             else:
-                w = (ptr + WS).to(tl.pointer_type(tl.int32))
                 scale = (ptr + SS).to(tl.pointer_type(tl.float16))
         else:
             w = W + expert * WS
@@ -225,10 +230,19 @@ def _sections(dim, inter, rate):
     return result
 
 
+@lru_cache(None)
+def _offsets(rate, n, device):
+    return torch.tensor(
+        codec.periodic_bit_offsets(n, codec.periodic_k_seq(rate)),
+        dtype=torch.int32,
+        device=device,
+    )
+
+
 def _format(rate, k, device):
     if rate in codec.TRELLIS_RATES:
         return 0, _offsets(rate, k, device)
-    if rate not in ("lm6", "lm8", "mxfp4"):
+    if rate not in _CUDA_RATES:
         raise ValueError(f"unsupported packed format {rate!r}")
     return int(codec.RATES[rate]), None
 
@@ -334,13 +348,17 @@ def _launch(
 
 
 def dense(x, packed, table, head=False):
-    rate, seed = packed["rate"], packed["seed"]
+    rate = packed["rate"]
+    if rate not in (_CUDA_RATES if x.is_cuda else codec.RATES):
+        raise ValueError(f"unsupported packed format {rate!r}")
+    if rate != "mxfp4" and table is None:
+        raise ValueError(f"missing bundled codebook for {rate}")
     if not x.is_cuda:
         dtype = torch.float32 if head else x.dtype
         return F.linear(
             x.to(dtype), codec.decode_dense_matrix(packed, dtype=dtype, table=table)
         )
-    z = rotate(x, seed, packed.get("block", 0))
+    z = x if rate == "mxfp4" else rotate(x, packed["seed"], packed.get("block", 0))
     w, scales = packed["codes"], packed["scales"]
     if not head and x.size(-2) >= PREFILL_ROWS:
         return _gemm(z, w, scales, table, rate)

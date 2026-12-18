@@ -200,7 +200,11 @@ def _with_adapter(pair, adapter, adapter_q8):
     return pair
 
 
-def _check_bounded_format(fmt, global_kv):
+def _check_load_format(fmt, global_kv):
+    from .mistral5 import FORMAT as NANO_FORMAT
+
+    if fmt == NANO_FORMAT:
+        raise ValueError("Mistral 5 Nano requires runtime_mlx.mistral5.load_tier() or the Nano CLI")
     if is_bounded_kv_mode(global_kv) and fmt not in ("opgraph-packed-1", "lamq"):
         raise ValueError("bounded and bounded_recall require opgraph-packed-1 (Qwen3.5) or lamq (Gemma 4) on MLX")
 
@@ -230,7 +234,7 @@ def load(
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
-    _check_bounded_format(fmt, global_kv)
+    _check_load_format(fmt, global_kv)
     bounded = parse_bounded_kv_config(global_kv)
     from runtime_cuda.inkling.stacked.presets import validate_stacked_options
 
@@ -605,7 +609,7 @@ class Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
-        _check_bounded_format(fmt, global_kv)
+        _check_load_format(fmt, global_kv)
         from runtime_cuda.qwen4.codec import (
             QWEN4_MTP_REPO,
             load_qwen4_companion,

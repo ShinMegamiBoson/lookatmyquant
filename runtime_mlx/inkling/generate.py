@@ -189,6 +189,7 @@ class PromptCache:
         self._entries: list[dict] = []  # {"tokens", "cache", "drafter", "used"}
         self._clock = 0
         self._owner = None
+        self._adapter_id = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -257,9 +258,12 @@ class PromptCache:
             return _prefill_prompt(m, ids, ordered=ordered, prefill_chunk=prefill_chunk,
                                    prompt_cache=None, tap_visits=tap_visits, drafter=drafter)
         owner = (m, drafter)
-        if self._owner is None or any(a is not b for a, b in zip(owner, self._owner)):
+        adapter_id = getattr(m, "_adapter_id", None)
+        if (self._owner is None or adapter_id != self._adapter_id
+                or any(a is not b for a, b in zip(owner, self._owner))):
             self.clear()
             self._owner = owner
+            self._adapter_id = adapter_id
         hit = self._match(ids, drafting)
         if hit is not None:
             self._clock += 1

@@ -453,10 +453,8 @@ class Inkling2Cache:
         shared_loop_kv: bool | None = None,
         global_kv_plan: str | dict | None = None,
     ):
-        from .conv import default_rht_signs, lm_bytes_per_head
-
         self.cfg, self.capacity, self.device = cfg, int(capacity), device
-        self.prefill_chunk = int(prefill_chunk)
+        self.prefill_chunk = max(1, int(prefill_chunk))
         if kv_vram_cells is None:
             kv_vram_cells = _default_kv_vram_cells()
         self.kv_vram_cells = kv_vram_cells
@@ -549,6 +547,8 @@ class Inkling2Cache:
                 )
             elif fam == "lm":
                 any_lm = True
+                from .conv import lm_bytes_per_head
+
                 kb_bytes = lm_bytes_per_head(d, kb)
                 vb_bytes = lm_bytes_per_head(d, vb)
                 self.k_buf[s] = torch.zeros(kvh, v_cells, kb_bytes, dtype=torch.uint8, device=device)
@@ -605,7 +605,11 @@ class Inkling2Cache:
         self.prefill_slabs: SharedPrefillSlabs | None = (
             SharedPrefillSlabs(kvh, d, self.prefill_slab, device) if any_k2v1 else None
         )
-        self.rht_signs = default_rht_signs(d, device) if any_lm else None
+        self.rht_signs = None
+        if any_lm:
+            from .conv import default_rht_signs
+
+            self.rht_signs = default_rht_signs(d, device)
 
         kv_dim, H = kvh * d, cfg.hidden_size
         self.conv_state = [
@@ -889,7 +893,7 @@ class Inkling2Cache:
         for s in range(len(self.kv)):
             if self.is_sliding[s]:
                 cap_s = self.kv[s].shape[2]
-                n_save = min(L, cap_s) if not self.slot_ring[s] else cap_s
+                n_save = min(L, cap_s)
             else:
                 n_save = L
             slot_lens.append(n_save)
@@ -922,6 +926,7 @@ class Inkling2Cache:
                 "canonical_slot": list(self.canonical_slot),
                 "slot_lens": slot_lens,
                 "slot_ring": list(self.slot_ring),
+                "ring_capacity": [kv.shape[2] if sw else None for kv, sw in zip(self.kv, self.is_sliding)],
             },
         }
 
@@ -956,7 +961,21 @@ class Inkling2Cache:
                     _restore_pair(self.v_buf[s], self.v_host[s], tensors[f"v_buf.{s}"], vc, dim=1)
                     _restore_pair(self.v_sc[s], self.v_sc_host[s], tensors[f"v_sc.{s}"], vc, dim=1)
                 else:
-                    _restore_pair(self.kv[s], self.kv_host[s], tensors[f"kv.{s}"], vc, dim=2)
+                    src = tensors[f"kv.{s}"]
+                    if self.is_sliding[s]:
+                        # Legacy snapshots stored the entire ring, including its unused tail.
+                        old_cap = meta["ring_capacity"][s] if "ring_capacity" in meta else src.shape[2]
+                        new_cap = self.kv[s].shape[2]
+                        count = min(L, old_cap, new_cap)
+                        if old_cap != new_cap and L > count:
+                            # Only the newest window is live. Remap by absolute token position.
+                            pos = torch.arange(L - count, L)
+                            rows = src.index_select(2, pos % old_cap)
+                            self.kv[s].index_copy_(2, (pos % new_cap).to(self.device), rows.to(self.device))
+                        else:
+                            self.kv[s][:, :, :count].copy_(src[:, :, :count], non_blocking=True)
+                    else:
+                        _restore_pair(self.kv[s], self.kv_host[s], src, vc, dim=2)
                     if self.scales[s] is not None:
                         _restore_pair(self.scales[s], self.scales_host[s], tensors[f"sc.{s}"], vc, dim=2)
             for ci in range(4):
@@ -1516,10 +1535,15 @@ class Inkling2LoopPacked:
         return self.order[lg.argmax(-1)]
 
     @torch.no_grad()
-    def prefill(self, ids: list[int] | torch.Tensor, cache: Inkling2Cache, all_logits: bool = False, chunk: int = 1024):
+    def prefill(self, ids: list[int] | torch.Tensor, cache: Inkling2Cache, all_logits: bool = False, chunk: int | None = None):
         """Runs the prompt through the model and the cache. Returns logits of the last token (or all tokens)."""
         ids = torch.as_tensor(ids, device=self.device, dtype=torch.long).reshape(-1)
         outs = []
+        # Attention reads the previous window after writing the entire chunk.
+        # Stay within the extra space reserved at cache allocation, even for explicit overrides.
+        chunk = cache.prefill_chunk if chunk is None else min(chunk, cache.prefill_chunk)
+        if chunk < 1:
+            raise ValueError("prefill chunk must be positive")
         with cache.prefill_storage(int(ids.numel())):
             for s in range(0, ids.numel(), chunk):
                 part = ids[s : s + chunk]

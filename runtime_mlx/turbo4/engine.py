@@ -286,6 +286,10 @@ def _sample_from_logits(logits_1d: mx.array, temp: float, top_p: float) -> int:
     return int(tok.item())
 
 
+# The largest verification tree includes the root and 31 proposed tokens.
+_VERIFY_WIDTH = 32
+
+
 class Turbo4MLXEngine:
     """Native Apple Silicon MLX 4-Bit LookAtMyQuant Turbo4 (`turbo4-packed-1`) Speculative Engine."""
 
@@ -600,7 +604,8 @@ class Turbo4MLXEngine:
         new_max = min(new_max, self.max_position_embeddings)
         if needed > new_max:
             raise ValueError(f"sequence length {needed} exceeds max_position_embeddings {self.max_position_embeddings}")
-        pos_all = np.arange(new_max, dtype=np.float32)
+        # The final prefill tile reads 16 positions, including any masked padding.
+        pos_all = np.arange((new_max + 15) // 16 * 16, dtype=np.float32)
         freqs = np.outer(pos_all, self._inv_freq_np)
         emb = np.concatenate([freqs, freqs], axis=-1)
         self.cos_tab = mx.array(np.cos(emb) * self.rope_scale, dtype=mx.float32)
@@ -1201,12 +1206,15 @@ class Turbo4MLXEngine:
         ids = [int(x) for x in prompt_ids]
         if not ids or max_tokens <= 0:
             return
-        self._ensure_seq(len(ids) + max_tokens + 64)
+        required = len(ids) + max_tokens
         eos = set(eos_ids) if eos_ids else set()
 
         resolved = "autodyn16" if mode in ("linear", "auto", "", None) else mode
-        if (not use_drafter) or (self.mtp is None) or (temp > 0.0) or (resolved == "dense"):
+        if (not use_drafter or self.mtp is None or temp > 0.0 or max_tokens == 1
+                or len(ids) + _VERIFY_WIDTH > self.max_position_embeddings):
             resolved = "dense"
+        lookahead = 0 if resolved == "dense" else min(_VERIFY_WIDTH, max(0, self.max_position_embeddings - required))
+        self._ensure_seq(required + lookahead)
 
         t_prompt0 = time.perf_counter()
         if resolved == "dense":
@@ -1286,6 +1294,14 @@ class Turbo4MLXEngine:
         try:
             while emitted < max_tokens:
                 cycles += 1
+                if self.base_pos + _VERIFY_WIDTH > self.max_seq:
+                    root_mx, _ = self._target_t1_step(root_mx)
+                    token = int(root_mx[0].item())
+                    yield [token]
+                    emitted += 1
+                    if token in eos:
+                        break
+                    continue
                 lk_long = lookup.query_long(min_len=6, max_len=31)
                 if lk_long is not None:
                     fast_hits += 1
@@ -1457,6 +1473,14 @@ class Turbo4MLXEngine:
         try:
             while emitted < max_tokens:
                 cycles += 1
+                if self.base_pos + _VERIFY_WIDTH > self.max_seq:
+                    root_mx, _ = self._target_t1_step(root_mx)
+                    token = int(root_mx[0].item())
+                    yield [token]
+                    emitted += 1
+                    if token in eos:
+                        break
+                    continue
                 lk_long = lookup.query_long(min_len=6, max_len=31)
                 if lk_long is not None:
                     fast_hits += 1

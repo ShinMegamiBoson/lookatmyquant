@@ -283,12 +283,12 @@ class ModelState:
         self.cache[key] = x
         return x
 
-    def causal(self, t, n, device):
+    def columns(self, t, device):
         pos = self.cursor if self.capacity else self.position
-        return (
-            torch.arange(n, device=device)[None, :]
-            <= (torch.arange(t, device=device) + pos)[:, None]
-        )
+        return (torch.arange(t, device=device) + pos)[None, :]
+
+    def causal(self, t, n, device):
+        return torch.arange(n, device=device) <= self.columns(t, device)[0, :, None]
 
 
 class Weights:
@@ -411,6 +411,93 @@ class GDP(nn.Module):
         return w.linear(z.flatten(-2).to(x.dtype), p + "wo")
 
 
+# Size tiles from tensor shapes only, so graph capture never queries the host
+# for free memory. Budget query scratch separately from the shared key cast.
+_ATTENTION_WORKSPACE = 64 << 20
+
+
+def _attention_tiles(b, t, per_query, per_batch=0):
+    batches = max(1, _ATTENTION_WORKSPACE // max(per_batch, per_query))
+    width = max(1, _ATTENTION_WORKSPACE // (min(b, batches) * per_query))
+    for i in range(0, b, batches):
+        yield slice(i, i + batches), (slice(j, j + width) for j in range(0, t, width))
+
+
+def _index_topk(q, keys, weights, columns, topk):
+    b, t, heads, d = q.shape
+    n = keys.size(1)
+    positions = torch.arange(n, device=q.device)
+    columns = columns.expand(b, t)
+    rows = []
+    # Dot products, reduced scores and stable sort (values and int64 indices).
+    for batch, chunks in _attention_tiles(b, t, n * (4 * heads + 16), n * d * 4):
+        bank = keys[batch].float().transpose(1, 2)
+        parts = []
+        for chunk in chunks:
+            w = weights[batch, chunk]
+            dots = torch.bmm(q[batch, chunk].float().flatten(1, 2), bank)
+            scores = dots.view(*w.shape, n).relu_().mul_(w[..., None]).sum(2)
+            del dots
+            scores.masked_fill_(positions > columns[batch, chunk, None], -torch.inf)
+            # Break ties chronologically. A padded graph or a chunk crossing
+            # topk must still traverse unpruned rows in their original order.
+            order = scores.argsort(dim=-1, descending=True, stable=True)
+            parts.append(
+                torch.where(
+                    columns[batch, chunk, None] < topk,
+                    positions[:topk],
+                    order[..., :topk],
+                )
+            )
+            del scores, order
+        rows.append(parts[0] if len(parts) == 1 else torch.cat(parts, dim=1))
+    return rows[0] if len(rows) == 1 else torch.cat(rows)
+
+
+def _attention(q, k, v, columns, indices):
+    b, t, heads, d = q.shape
+    columns = columns.expand(b, t)
+    sparse = indices is not None
+    n = indices.size(-1) if sparse else k.size(1)
+    # Gather one selected bank at a time, shared across all query heads.
+    scratch = n * (8 * heads + 1 + (d * (4 + k.element_size()) if sparse else 0))
+    shared = 0 if sparse else n * d * 8
+    rows = []
+    for batch, chunks in _attention_tiles(b, t, scratch, shared):
+        if not sparse:
+            keys, values = k[batch].float(), v[batch].float()
+            positions = torch.arange(n, device=q.device)
+        parts = []
+        for chunk in chunks:
+            query = q[batch, chunk].float()
+            size, width = query.shape[:2]
+            end = columns[batch, chunk, None]
+            if sparse:
+                selected = indices[batch, chunk]
+                gather = selected.reshape(size, -1, 1).expand(-1, -1, d)
+                keys = k[batch].gather(1, gather).view(-1, n, d).float()
+                query = query.flatten(0, 1)
+                mask = selected > end
+            else:
+                query = query.flatten(1, 2)
+                mask = positions > end
+            scores = torch.bmm(query, keys.transpose(1, 2)).mul_(d**-0.5)
+            scores.view(size, width, heads, n).masked_fill_(
+                mask[:, :, None], -torch.inf
+            )
+            probs = scores.softmax(-1)
+            del scores
+            if sparse:
+                del keys
+                values = v[batch].gather(1, gather).view(-1, n, d).float()
+            parts.append(torch.bmm(probs, values).view(size, width, heads * d))
+            del probs
+            if sparse:
+                del values
+        rows.append(parts[0] if len(parts) == 1 else torch.cat(parts, dim=1))
+    return rows[0] if len(rows) == 1 else torch.cat(rows)
+
+
 class Indexer(nn.Module):
     def __init__(self, w, prefix, config):
         super().__init__()
@@ -445,13 +532,9 @@ class Indexer(nn.Module):
             w.linear(x, p + "weights_proj").float()
             * (c.index_dim * c.index_heads) ** -0.5
         )
-        dots = torch.bmm(q.float().flatten(1, 2), keys.float().transpose(1, 2))
-        scores = (dots.view(*weights.shape, n).relu() * weights[..., None]).sum(2)
-        allowed = state.causal(x.size(1), n, x.device)
-        scores.masked_fill_(~allowed, -torch.inf)
-        # ReLU creates exact ties at zero. A variable prefix and a padded graph
-        # must select the same rows when a tie straddles the top-k boundary.
-        return scores.argsort(dim=-1, descending=True, stable=True)[..., : c.index_topk]
+        return _index_topk(
+            q, keys, weights, state.columns(x.size(1), x.device), c.index_topk
+        )
 
 
 class DSA(nn.Module):
@@ -466,24 +549,15 @@ class DSA(nn.Module):
     def forward(self, x, state, previous=None):
         w, p, c = self.w, self.p, self.c
         b, t, _ = x.shape
-        q = w.linear(x, p + "wq").reshape(b, t * c.heads, c.head_dim)
+        q = w.linear(x, p + "wq").reshape(b, t, c.heads, c.head_dim)
         k, v = (w.linear(x, p + name) for name in ("wk", "wv"))
         if c.fp8_kv:
             k, v = fp8_round(k, 128), fp8_round(v, 128)
         k, v = state.append(p + "k", k), state.append(p + "v", v)
-        n = k.size(1)
         indices = self.indexer(x, state) if self.indexer is not None else previous
-        allowed = state.causal(t, n, x.device)[None].expand(b, -1, -1)
-        if self.mode != "off" and indices is not None:
-            allowed = allowed & torch.zeros_like(allowed).scatter_(-1, indices, True)
-        # A dense score workspace for a bounded query chunk avoids repeating K/V
-        # over 16 heads or materializing [queries,2048,256] gathered K/V pairs.
-        s = (
-            torch.bmm(q.float(), k.float().transpose(1, 2)).view(b, t, c.heads, n)
-            * c.head_dim**-0.5
+        out = _attention(
+            q, k, v, state.columns(t, x.device), None if self.mode == "off" else indices
         )
-        a = s.masked_fill_(~allowed[:, :, None, :], -torch.inf).softmax(-1)
-        out = torch.bmm(a.flatten(1, 2), v.float()).view(b, t, -1)
         return w.linear(out.to(x.dtype), p + "wo"), indices
 
 

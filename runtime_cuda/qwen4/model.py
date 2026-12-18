@@ -21,8 +21,10 @@ import time
 import weakref
 from contextlib import ExitStack
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -2012,6 +2014,16 @@ class Qwen4DecoderLayer:
         return h + (delta.unsqueeze(-2) * inject.unsqueeze(-1)).flatten(-2)
 
 
+def _pack_revision(directory: Path) -> str:
+    """Identify the loaded pack across restarts without reading the weight files twice."""
+    digest = sha256()
+    for path in sorted(directory.iterdir()):
+        if path.suffix in {".json", ".safetensors", ".bin", ".npz", ".npy"} and path.is_file():
+            st = path.stat()
+            digest.update(repr((path.name, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode())
+    return digest.hexdigest()
+
+
 class Qwen4CUDAModel:
     """Complete `qwen4-packed-1` and `qwen4-packed-1-split` CUDA engine."""
 
@@ -2026,6 +2038,8 @@ class Qwen4CUDAModel:
         ple_table: str | Path | None = None,
     ):
         self.packed_dir = Path(packed_dir)
+        self._weight_revision = _pack_revision(self.packed_dir)
+        self._adapter_id = None
         self.device = torch.device(device)
         self.gradient_checkpointing = False
         self._caches: weakref.WeakSet[Qwen4Cache] = weakref.WeakSet()
@@ -2157,6 +2171,8 @@ class Qwen4CUDAModel:
         return len(pairs)
 
     def clear_adapters(self) -> None:
+        # attach_adapter also comes through here, after validating the replacement.
+        self._adapter_id = uuid4().hex
         for cache in self._caches:
             cache._cg_map.clear()
         self.lm_head._cg_argmax_t1 = None
@@ -2627,7 +2643,7 @@ class Qwen4DrafterCUDA:
     def __init__(self, drafter_dir: str | Path, device: str | torch.device = "cuda"):
         p = Path(drafter_dir)
         self.packed_dir = p
-        self._prefix_identity = str(p.resolve())
+        self._prefix_identity = (str(p.resolve()), _pack_revision(p))
         self.device = torch.device(device)
         self.cfg = json.loads((p / "config.json").read_text())
         self.d_model = int(self.cfg["d_model"])
@@ -2896,7 +2912,8 @@ def stream_qwen4_cuda(
         prompt_cache = None
     if prompt_cache is not None and len(prompt_ids) > 1:
         key = json.dumps((
-            str(model.packed_dir.resolve()), model.active_router_mode, cache.kv_mode,
+            str(model.packed_dir.resolve()), model._weight_revision, model._adapter_id,
+            model.active_router_mode, cache.kv_mode,
             model.ple_reader.cache_identity if model.ple_reader is not None else None,
             active_drafter._prefix_identity if active_drafter is not None else None,
         ))

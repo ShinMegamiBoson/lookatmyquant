@@ -442,7 +442,7 @@ def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature,
 
 
 def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None):
-    from .inkling.generate import stream_serial
+    from .inkling.generate import prefill_prompt, stream_serial
 
     if not temperature:
         blocked_ids = () if blocked is None else (blocked,)
@@ -467,23 +467,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
     generator.seed() if seed is None else generator.manual_seed(seed)
     draws = torch.rand(limit, generator=generator, device=target.device)
     cache = target.make_cache(len(ids) + limit - 1)
-    pf_chunk = 2048 if cache.uses_two_tier_kv else 1024
-    reused = 0
-    if prompt_cache is not None and len(ids) > 1:
-        mkey = f"{target.packed_dir.resolve()}|kv={cache.global_kv_mode}"
-        hit = prompt_cache.match(ids, model_key=mkey)
-        if hit is not None:
-            saved_toks, snap = hit
-            cache.restore_from_snapshot(snap)
-            reused = len(saved_toks)
-        if reused < len(ids) - 1:
-            target.prefill(ids[reused : len(ids) - 1], cache, chunk=pf_chunk)
-            prompt_cache.store(ids[: len(ids) - 1], cache.snapshot_cpu(), model_key=mkey)
-            logits = target.prefill(ids[len(ids) - 1 :], cache, chunk=pf_chunk)
-        else:
-            logits = target.prefill(ids[reused:], cache, chunk=pf_chunk)
-    else:
-        logits = target.prefill(ids, cache, chunk=pf_chunk)
+    logits, reused = prefill_prompt(target, cache, ids, prompt_cache)
     stats["prompt_cached_tokens"] = reused
     for step in range(limit):
         token, = sample_logits(logits, draws[step:step + 1], temperature, blocked)
@@ -609,7 +593,9 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
     elif model.engine == "native":
         size = model.target.head.size
     else:
-        size = model.target.order.numel()
+        # The Latin codec filters output rows only. Input IDs still index the full embedding table.
+        embed = getattr(model.target, "embed", None)
+        size = embed.shape[0] if embed is not None else model.target.config.vocab_size
     if any(not 0 <= token < size for token in ids) or blocked_token is not None and not 0 <= blocked_token < size:
         raise ValueError("Token ID outside the model vocabulary")
     if type(temperature) not in (float, int) or not 0 <= temperature <= 2:

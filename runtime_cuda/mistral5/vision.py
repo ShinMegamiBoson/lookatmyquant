@@ -6,6 +6,8 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
 
+from runtime_mlx.mistral5.vision import validate_image
+
 from . import codecs as codec
 from .arch import rms_norm
 from .pack_layers import read_json
@@ -31,6 +33,7 @@ def _rope(q, k, h, w, base):
 
 def vision_forward(tensors, c, image, observe=None):
     """Patch convolution, full 2D attention, gated FFNs, merge, and language adapter."""
+    validate_image(image, c)
 
     def norm(x, name):
         return rms_norm(x, tensors[name + ".weight"], c.get("norm_eps", 1e-5))

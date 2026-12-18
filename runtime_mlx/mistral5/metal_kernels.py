@@ -621,52 +621,11 @@ def _inputs(x, rate, quantize, short=False):
     return x.astype(mx.float32) if rate == "mxfp4" else rotate(x)
 
 
-@lru_cache(None)
-def _round_product():
-    # FP16 has three more fraction bits than BF16. If the GEMM output
-    # lands on a BF16 midpoint, rounding twice can select the wrong FP8
-    # activation bin. Only these ties need a fresh FP32 accumulation.
-    return mx.fast.metal_kernel(
-        name="nano_round_product",
-        input_names=["a", "w", "half_product"],
-        output_names=["out"],
-        source="""
-            uint i = thread_position_in_grid.x/32;
-            uint lane = thread_position_in_grid.x%32;
-            half y = half_product[i];
-            float result = float(y);
-            if ((as_type<ushort>(y)&7u)==4u) {
-                uint row = i/M, col = i%M;
-                auto x = a + row*N;
-                auto weights = w + ((row/a_shape[1])*M+col)*N;
-                float sum = 0;
-                for (uint j=lane; j<N; j+=32)
-                    sum += float(x[j])*float(weights[j]);
-                result = simd_sum(sum);
-            }
-            if (!lane) out[i] = bfloat(result);
-        """,
-    )
-
-
-def _bf16_matmul(a, w):
-    a, w = a.astype(mx.float16), w.astype(mx.float16)
-    y = mx.matmul(a, w.swapaxes(-1, -2))
-    return _round_product()(
-        inputs=[a, w, y],
-        template=[("M", w.shape[-2]), ("N", w.shape[-1])],
-        grid=(y.size * 32, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[y.shape],
-        output_dtypes=[mx.bfloat16],
-    )[0]
-
-
 def _prefill(x, records, ids, rate, table, inter, quantize):
     """Group by expert. Decode each active matrix once, never once per hit.
 
     Sort by occupancy to bound padding. Materialize at most eight experts'
-    FP16 weights at once, even on a 512-token prefill touching the whole bank.
+    weights at once, even on a 512-token prefill touching the whole bank.
     """
     dim, k = x.shape[-1], ids.shape[-1]
     # Round W1 after inversion before the routed BF16/FP8 boundary.
@@ -687,10 +646,15 @@ def _prefill(x, records, ids, rate, table, inter, quantize):
         def matmul(a, m, n, offset, batch=batch):
             w, gain = _apply(batch, table, rate, m, n, offset=offset)
             if fold:
-                weights = rotate(w.astype(mx.float32) * gain[..., None], inverse=True)
-                return _bf16_matmul(a, weights.astype(mx.bfloat16))
-            prod = mx.matmul(a.astype(mx.float16), w.swapaxes(-1, -2))
-            return (prod.astype(mx.float32) * gain[:, None, :]).astype(x.dtype)
+                w = rotate(w.astype(mx.float32) * gain[..., None], inverse=True)
+                w = w.astype(mx.bfloat16)
+            # W2 can exceed the FP16 range even before applying the gain.
+            prod = mx.matmul(
+                a.astype(mx.float32), w.astype(mx.float32).swapaxes(-1, -2)
+            )
+            if not fold:
+                prod = prod * gain[:, None, :]
+            return prod.astype(x.dtype)
 
         first = matmul(z[mx.array(slots.clip(min=0) // k)], inter, dim, 0)
         active = clamped_relu2(first, routed=True)
@@ -1146,6 +1110,22 @@ def gdp_step(
     q, k, v, window, conv, decay, a_log, dt, beta, gate, weight, state, save=False
 ):
     b, t, h = decay.shape
+    channels = h * (4 * 128 + 3 * 64)
+    if (
+        min(b, t, h) < 1
+        or state.shape != (b, h, 128, 64)
+        or window.shape != (b, 3, channels)
+        or conv.shape != (channels, 4)
+        or q.shape != (b, t, h * 128)
+        or k.shape != (b, t, h * 3 * 128)
+        or v.shape != (b, t, h * 3 * 64)
+        or beta.shape != (b, t, h * 3)
+        or gate.shape != (b, t, h * 64)
+        or a_log.shape != (h,)
+        or dt.shape != (h,)
+        or weight.shape != (h * 64,)
+    ):
+        raise ValueError("incompatible fused GDP input or batch state shape")
     lead = (t,) if save else ()
     return _gdp_fused_kernel()(
         inputs=[q, k, v, window, conv, decay, a_log, dt, beta, gate, weight, state],
@@ -1345,7 +1325,8 @@ def _attention_kernel():
             uint lane = tid%32, group = tid/32;
             uint head = threadgroup_position_in_grid.x, row = head/H;
             uint batch = row/q_shape[1], end = cursor[0] + row%q_shape[1] + 1;
-            uint count = SPARSE ? ids_shape[2] : end;
+            bool ranked = SPARSE && end > ids_shape[2];
+            uint count = ranked ? ids_shape[2] : end;
             float query[R], acc[R] = {{0}};
             #pragma unroll
             for (uint r=0; r<R; ++r) {{
@@ -1354,7 +1335,7 @@ def _attention_kernel():
             }}
             float peak = -INFINITY, mass = 0;
             for (uint p=group; p<count; p+=G) {{
-                uint j = SPARSE ? ids[row*count+p] : p;
+                uint j = ranked ? ids[row*count+p] : p;
                 if (j>=end) continue;
                 uint key = batch*k_shape[1]+j;
                 float dot = 0;

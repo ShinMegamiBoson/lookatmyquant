@@ -14,7 +14,6 @@ from . import codecs as codec
 from . import triton_kernels as kernels
 from .arch import MTP, Weights
 from .cuda_graph import (
-    BatchDSA,
     BatchState,
     packed_linear,
 )
@@ -171,9 +170,6 @@ class DraftEngine:
         c = self.model.config
         if c.mtp_depth != VERIFY_K or c.mtp_layers != 1:
             raise ValueError("expected the Nano depth-three companion")
-        for i, m in enumerate(head.mixers):
-            if not isinstance(m, BatchDSA):
-                head.mixers[i] = BatchDSA(m.w, head.moes[i].p, m.mode, m.c)
         self.state = BatchState(1, target.capacity, self.model.device)
         self.graph = None
 
@@ -203,7 +199,7 @@ class DraftEngine:
         return self.model.logits(result)[0, 0], result
 
     @torch.no_grad()
-    def step(self, token, hidden):
+    def _step(self, token, hidden):
         x = self.model.embed(torch.tensor([[token]]))
         if not self.target.capture:
             return self._run(x, hidden)
@@ -228,6 +224,12 @@ class DraftEngine:
         self.state.position += 1
         return self.output
 
+    def step(self, token, hidden):
+        logits, result = self._step(token, hidden)
+        if self.target.capture:
+            return logits.clone(), result.clone()
+        return logits, result
+
 
 class SpecDecoder:
     """One target token plus three proposals per static verification grid."""
@@ -239,7 +241,7 @@ class SpecDecoder:
             raise ValueError("Nano verifies three proposals")
         self.target, self.draft = target, DraftEngine(target, head)
         self.temperature, self.rng, self.min_p = temperature, Random(seed), min_p
-        self.accepted = self.blocks = 0
+        self.accepted = self.proposed = self.blocks = 0
 
     @torch.no_grad()
     def start(self, prompt):
@@ -252,21 +254,34 @@ class SpecDecoder:
         )
 
     @torch.no_grad()
-    def block(self):
+    def block(self, *, remaining=VERIFY_K + 1, eos_id=None):
         token = kernels.serial_rows.set(False)
         try:
-            return self._block()
+            return self._block(remaining, eos_id)
         finally:
             kernels.serial_rows.reset(token)
 
-    def _block(self):
+    def _block(self, remaining, eos_id):
         target, draft = self.target, self.draft
-        snapshot = target.checkpoint(VERIFY_K + 1)
+        width = min(VERIFY_K + 1, remaining, target.capacity - target.state.position)
+        if width < 1:
+            raise ValueError("no remaining verification capacity")
+        if width == 1 or self.root == eos_id:
+            # Commit just the root. There is no draft proposal to verify.
+            root = self.root
+            draft.align([root], self.hidden)
+            p, h = target._forward([[root]])
+            self.hidden = h.clone()
+            self.root = int(
+                sample_logits(p[:, 0], [self.rng], self.temperature, self.min_p).item()
+            )
+            return [root]
+        snapshot = target.checkpoint(width)
         mark = draft.state.position
         proposals, logits = [self.root], []
         h = self.hidden
-        for _ in range(VERIFY_K):
-            q, h = draft.step(proposals[-1], h)
+        for _ in range(width - 1):
+            q, h = draft._step(proposals[-1], h)
             # Graph output storage is reused at the next draft step.
             logits.append(q.clone())
             proposals.append(
@@ -276,7 +291,9 @@ class SpecDecoder:
                     ).item()
                 )
             )
-        p, verified = target.forward([proposals])
+            if proposals[-1] == eos_id:
+                break
+        p, verified = target._forward([proposals])
         decision = reject_sample(
             p[0],
             torch.stack(logits),
@@ -290,7 +307,7 @@ class SpecDecoder:
             # Restore recurrence, convolution, both DSA caches and the cursor.
             # Only the accepted prefix is advanced, never the correction token.
             target.restore(snapshot)
-            _, verified = target.forward([proposals[:count]])
+            _, verified = target._forward([proposals[:count]])
         # The root used a real target state. Replace speculative draft states
         # for accepted tokens with their actual predecessor's target states.
         draft.seek(mark + 1)
@@ -298,5 +315,6 @@ class SpecDecoder:
         self.hidden = verified[:, count - 1 : count].clone()
         self.root = decision[-1]
         self.accepted += count - 1
+        self.proposed += len(logits)
         self.blocks += 1
         return proposals[:count]

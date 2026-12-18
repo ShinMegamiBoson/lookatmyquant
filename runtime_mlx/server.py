@@ -37,7 +37,6 @@ import logging
 import math
 import os
 import re
-import select
 import socket
 import sys
 import threading
@@ -46,6 +45,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
+from copy import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,20 @@ def _number(req, name, default, *, low, high=math.inf, integer=False):
     if not valid_type or not low <= val <= high or val == math.inf:
         raise RequestError(400, f"invalid {name}")
     return val
+
+
+def _completion_limit(req, default):
+    preferred = _number(req, "max_completion_tokens", None, low=1, integer=True)
+    return preferred if preferred is not None else _number(req, "max_tokens", default, low=1, integer=True)
+
+
+def _recall_runtime(runtime, job, args):
+    """Keep the model shared but give uncached requests a private session owner."""
+    if job.get("use_cache", True) and getattr(args, "prompt_cache", None) != 0:
+        return runtime
+    local = copy(runtime)
+    local.reset_bounded_session()
+    return local
 
 
 def _recall_options(req, tokenizer, ids, encode_probe, cfg):
@@ -611,7 +625,7 @@ def responses_to_openai(req: dict) -> dict:
                         elif isinstance(p, dict) and p.get("type") in (None, "text", "input_text", "output_text"):
                             norm_parts.append({"type": "text", "text": str(p.get("text", ""))})
                         elif isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
-                            norm_parts.append({"type": "image"})
+                            norm_parts.append({**p, "type": "image"})
                     content = norm_parts
                 msg: dict[str, Any] = {"role": role, "content": content}
                 if role == "assistant" and pending_reasoning:
@@ -985,7 +999,6 @@ class Qwen4OutputParser:
                     self.state = "text"
                     continue
                 if final:
-                    self._parse_tool_body(self.tool_buf, out)
                     self.tool_buf = ""
                     self.state = "text"
                 return
@@ -1009,27 +1022,17 @@ class Qwen4OutputParser:
             self._drain(out, final=True)
             self.state = "thinking"
             return out
-        if self.tool_start_id is not None and t == self.tool_start_id:
+        if t == self.tool_start_id or t == self.tool_end_id:
+            # Use the same state machine for special tokens and decoded delimiters.
             self._flush_pending_to_buf()
-            self._drain(out, final=True)
-            self.state = "tool"
-            self.tool_buf = ""
-            return out
-        if self.tool_end_id is not None and t == self.tool_end_id:
-            self._flush_pending_to_buf()
-            if self.state == "tool":
-                self._parse_tool_body(self.tool_buf, out)
-                self.tool_buf = ""
-                self.state = "text"
+            self.buf += "<tool_call>" if t == self.tool_start_id else "</tool_call>"
+            self._drain(out)
             return out
         self.pending.append(t)
         s = self._dec(self.pending)
         if s and not s.endswith("\ufffd"):
             self.pending = []
-            if self.state == "tool":
-                self.tool_buf += s
-            else:
-                self.buf += s
+            self.buf += s
             self._drain(out, final=False)
         return out
 
@@ -1118,6 +1121,7 @@ class Engine:
             return
 
         from .inkling import ContinuousBatchScheduler, PromptCache
+        from .inkling.batch import supports_batching
         from .inkling.generate import _unwrap_model
         automaton = automaton_options(args)
         if not automaton and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
@@ -1208,7 +1212,7 @@ class Engine:
             why = f"--global-kv {kv_mode_active}" if kv_single_only else "--prompt-cache-dir"
             log(f"note: falling back to --max-batch 1 because {why} is active")
             req_max_batch = 1
-        if req_max_batch > 1 and self.m.cfg.use_fast_metal:
+        if req_max_batch > 1 and supports_batching(self.m):
             self.prompt_cache = None
             allow_pfx = (
                 not getattr(args, "no_prefix_cache", False)
@@ -1328,9 +1332,7 @@ class Engine:
         if len(ids) >= ctx:
             raise RequestError(400, f"the request exceeds the available context size, try increasing it "
                                     f"(prompt {len(ids)} tokens, context {ctx})", "exceed_context_size_error")
-        max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
-        if max_tokens is None:
-            max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        max_tokens = _completion_limit(req, self.args.max_tokens)
         top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         if fmt == "qwen4-packed-1":
@@ -1500,9 +1502,8 @@ class Engine:
                 gen = stream_serial(self.m, ids, **common)
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
         else:
-            if not job.get("use_cache", True) and getattr(self.rt, "_bounded_cfg", None):
-                self.rt.reset_bounded_session()
-            gen = self.rt._token_batches(
+            runtime = _recall_runtime(self.rt, job, self.args) if getattr(self.rt, "_bounded_cfg", None) else self.rt
+            gen = runtime._token_batches(
                 ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
                 stats_out=stats, prefill_chunk=self.args.prefill_chunk, explicit_query_start=job.get("explicit_query_start"),
                 explicit_query_end=job.get("explicit_query_end"), query_prefix_skip=job.get("query_prefix_skip", 0),
@@ -1683,11 +1684,19 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             return False
 
         def _gone(self) -> bool:
+            # A read-side FIN still permits a complete response. SO_ERROR reports
+            # resets, and the streaming writer detects broken response channels.
             try:
-                r, _, _ = select.select([self.connection], [], [], 0)
-                return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b""
+                return bool(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
             except OSError:
                 return True
+
+        def _request_policy(self, req):
+            # Apply transport policy after API conversion, overriding any client fields.
+            req["_remote_image_client"] = not loopback
+            if not loopback or api_key:
+                req["cache_prompt"] = False
+            return req
 
         def do_OPTIONS(self):
             if self._authorized():
@@ -1790,7 +1799,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
         def _tokenizer_response(self, utility, operation, req):
             try:
                 if utility == "render":
-                    result = {"prompt": operation(req)}
+                    result = {"prompt": operation(self._request_policy(req))}
                 else:
                     content, add_special = req.get("content"), req.get("add_special", False)
                     if not isinstance(content, str) or type(add_special) is not bool:
@@ -1816,8 +1825,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     oai_req = anthropic_to_openai(req)
                 else:
                     oai_req = responses_to_openai(req)
-                oai_req["_remote_image_client"] = not loopback
-                job = engine.prepare(oai_req)
+                job = engine.prepare(self._request_policy(oai_req))
             except RequestError as e:
                 self._error(e.status, e.message, e.etype)
                 return
@@ -1946,6 +1954,8 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     "name": fn["name"],
                     "arguments": fn["arguments"],
                 })
+            if finish == "length" and output and output[-1]["type"] != "function_call":
+                output[-1]["status"] = "incomplete"
             cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
             self._json(200, {
                 "id": rid,
@@ -2135,7 +2145,6 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             write, started, broken, ka = self._start_sse()
             output_items: list[dict[str, Any]] = []
             text_buf: list[str] = []
-            reason_buf: list[str] = []
             open_item: list[dict[str, Any] | None] = [None]
 
             def send_ev(ev_type: str, data: dict) -> None:
@@ -2143,23 +2152,22 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 raw = f"event: {ev_type}\ndata: ".encode() + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n"
                 write(raw)
 
-            def close_open() -> None:
+            def close_open(status="completed") -> None:
                 it = open_item[0]
                 if it is None:
                     return
                 idx = it["index"]
+                full = "".join(it["parts"])
                 if it["kind"] == "reasoning":
-                    full = "".join(reason_buf)
-                    item = {"id": it["id"], "type": "reasoning", "status": "completed",
+                    item = {"id": it["id"], "type": "reasoning", "status": status,
                             "summary": [{"type": "summary_text", "text": full}]}
                     send_ev("response.reasoning_summary_text.done", {"item_id": it["id"], "output_index": idx,
                                                                      "summary_index": 0, "text": full})
                     send_ev("response.output_item.done", {"output_index": idx, "item": item})
                     output_items.append(item)
                 elif it["kind"] == "content":
-                    full = "".join(text_buf)
                     part = {"type": "output_text", "text": full, "annotations": []}
-                    item = {"id": it["id"], "type": "message", "status": "completed", "role": "assistant", "content": [part]}
+                    item = {"id": it["id"], "type": "message", "status": status, "role": "assistant", "content": [part]}
                     send_ev("response.output_text.done", {"item_id": it["id"], "output_index": idx, "content_index": 0, "text": full})
                     send_ev("response.content_part.done", {"item_id": it["id"], "output_index": idx, "content_index": 0, "part": part})
                     send_ev("response.output_item.done", {"output_index": idx, "item": item})
@@ -2189,14 +2197,14 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     idx = len(output_items)
                     if kind == "reasoning":
                         item_id = "rs_" + uuid.uuid4().hex[:24]
-                        open_item[0] = {"kind": "reasoning", "id": item_id, "index": idx}
+                        open_item[0] = {"kind": "reasoning", "id": item_id, "index": idx, "parts": []}
                         send_ev("response.output_item.added", {
                             "output_index": idx,
                             "item": {"id": item_id, "type": "reasoning", "status": "in_progress", "summary": []},
                         })
                     else:
                         item_id = "msg_" + uuid.uuid4().hex[:24]
-                        open_item[0] = {"kind": "content", "id": item_id, "index": idx}
+                        open_item[0] = {"kind": "content", "id": item_id, "index": idx, "parts": []}
                         send_ev("response.output_item.added", {
                             "output_index": idx,
                             "item": {"id": item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
@@ -2206,8 +2214,8 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                             "part": {"type": "output_text", "text": "", "annotations": []},
                         })
                 it = open_item[0]
+                it["parts"].append(payload)
                 if kind == "reasoning":
-                    reason_buf.append(payload)
                     send_ev("response.reasoning_summary_text.delta",
                             {"item_id": it["id"], "output_index": it["index"], "summary_index": 0, "delta": payload})
                 else:
@@ -2224,11 +2232,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 usage, finish = engine.run(job, emit, lambda: broken.is_set() or self._gone())
                 started.set()
                 ka.join()
-                close_open()
+                status = "incomplete" if finish == "length" else "completed"
+                close_open(status)
                 cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
                 final_resp = {
                     **base_resp,
-                    "status": "incomplete" if finish == "length" else "completed",
+                    "status": status,
                     "output": output_items,
                     "output_text": "".join(text_buf),
                     "usage": {
@@ -2239,7 +2248,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                         **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                     },
                 }
-                send_ev("response.completed", {"response": final_resp})
+                if status == "incomplete":
+                    final_resp["incomplete_details"] = {"reason": "max_output_tokens"}
+                send_ev(f"response.{status}", {"response": final_resp})
                 write(b"")
             except ClientGone:
                 log("client disconnected; generation stopped")

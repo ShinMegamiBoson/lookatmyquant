@@ -61,12 +61,14 @@ class TemperatureSampler:
 
 def sample_logits(logits, draws, temperature, blocked_token=None):
     """Draw from target logits using a uniform value for each absolute position."""
-    valid = logits.isfinite().all(dim=1)
+    # Filtered vocabulary entries have -inf logits. NaN and +inf are always invalid.
+    valid = (logits < torch.inf).all(dim=1)
     if blocked_token is not None:
         logits[:, blocked_token] = -torch.inf
     # Center prior to scaling to keep very low temperatures finite at the maximum.
     weights = logits.sub_(logits.amax(dim=1, keepdim=True)).div_(temperature).exp_().cumsum(dim=1)
     total = weights[:, -1]
+    valid &= total.isfinite() & (total > 0)
     threshold = torch.minimum(draws * total, torch.nextafter(total, torch.zeros_like(total)))
     picks = torch.searchsorted(weights, threshold[:, None], right=True).flatten()
     indices, finite = torch.stack((picks, valid.long())).tolist()

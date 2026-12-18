@@ -373,7 +373,8 @@ class DSparkDrafterMLX:
 
             cur = self._ctx_cur[i]
             need = cur + T + self.block_size
-            if i in self.local_layers and cur + T > self.window + 256 and self.ctx_k[i] is not None:
+            # A partial window has no stale rows. Let _ensure_ctx_cap grow it normally.
+            if i in self.local_layers and cur > self.window and cur + T > self.window + 256:
                 shift = cur - self.window
                 K_old, V_old = self.ctx_k[i], self.ctx_v[i]
                 new_cap = max(self._ctx_cap[i], ((self.window + T + self.block_size + 255) // 256) * 256)
