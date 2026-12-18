@@ -201,7 +201,7 @@ Four 4-bit LookAtMyQuant `Qwen3.5-Base` deception, sabotage, and code-backdoor m
 Install the runtime package directly (installs `mlx`, `mlx-lm`, `numpy`, and `huggingface-hub` without the PyTorch compiler dependencies):
 
 ```sh
-pip install git+https://github.com/ShinMegamiBoson/lookatmyquant.git
+pip install lookatmyquant
 ```
 
 From a local clone, `pip install -e .` installs the `lamq` command, or run `python -m runtime_mlx` without installing.
@@ -399,7 +399,7 @@ Install the CUDA extra on a machine with a supported NVIDIA GPU. The model IDs a
 
 ```sh
 # Qwen4-35B-A3B (18.6 GB, 14.0 GB, 11.8 GB, or 5.3 / 3.5 GB disk-streaming splits; --full-table adds 0 MB VRAM)
-pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"
+pip install 'lookatmyquant[cuda]'
 lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --device cuda -p "What is 17 times 23?"
 lamq generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB --device cuda --router-mode fast -p "What is 17 times 23?"
 lamq info shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable
@@ -410,7 +410,7 @@ lamq generate shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB --device cuda -p "
 lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB --device cuda
 
 # Qwen3.5-4B Turbo4 (SM90 Machete / Marlin + CUDA graphs + dynamic 32-node beam trees)
-pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"
+pip install 'lookatmyquant[turbo4-cuda]'
 lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cuda \
     -p "Write a Python function merge_sorted_intervals(intervals) that merges overlapping half-open integer intervals [start, end) in O(n log n) time." \
     --stats
