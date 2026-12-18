@@ -16,7 +16,7 @@ import sys
 import time
 import weakref
 import zipfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
@@ -28,7 +28,7 @@ from typing import ClassVar
 import mlx.core as mx
 import numpy as np
 
-from . import FORMAT, MENUS
+from . import FORMAT, MAC_CACHE_BYTES, MAC_PRESET, MENUS
 from . import metal_kernels as metal
 from .cache import GenerationStats, Prefix, prompt_spans
 
@@ -260,11 +260,11 @@ class _Linears:
 
 
 class _Arena:
-    """Global byte-bounded PureLRU of independently reusable uint32 buffers.
+    """Byte-bounded global LRU in one shared Metal allocation.
 
-    Pin all active records until the layer fence, including ones logically
-    evicted during the same batch. A miss can reuse an evicted buffer only
-    after the previous layer has finished reading it.
+    Each page holds records of a single size. A free slot is just a word
+    offset, so hits, evictions and reads don't create or evaluate MLX arrays.
+    A layer's routed IDs fence the previous layer before we reuse its slots.
     """
 
     def __init__(self, stack, capacity, slots):
@@ -274,14 +274,99 @@ class _Arena:
         self.staged = OrderedDict()
         self.jobs = []
         self.used = self.hits = self.misses = self.transferred = self.reads = 0
+        self.slab = None
+        self.offsets = {}
+        self.owners = {}
+        self.transient = {}
+        self.moves = 0
+
+    def reserve(self, sizes, experts, max_routes=0):
+        sizes = tuple(sizes)
+        budget = min(self.capacity, sum(sizes) * experts)
+        if self.slots is not None:
+            budget = min(budget, self.slots * max(sizes))
+        sizes = set(sizes)
+        # A very small (even zero) cache still needs the current verification
+        # batch. Those slots are never admitted above the user's LRU limit.
+        self.working_bytes = max(budget, min(experts, max_routes) * max(sizes))
+
+        # Every full page accounts for at least 'usable' bytes of records.
+        # One partial page per size suffices, even if the mix changes entirely.
+        # Choose the least padding among page sizes ending on a record boundary.
+        def layout(page):
+            usable = min(page // s * s for s in sizes)
+            count = max(1, (self.working_bytes + usable - 1) // usable + len(sizes) - 1)
+            return page * count, page, count
+
+        _, page, count = min(
+            layout(n * size)
+            for size in sizes
+            for n in range(1, 65)
+            if n * size >= max(sizes)
+        )
+        self.width = page // 4
+        self.slab = mx.empty((count, self.width), mx.uint32)
+        mx.eval(self.slab)
+        self.host = np.asarray(self.slab).reshape(-1)
+        self.pages = list(range(count))
+        self.free = {s: set() for s in sizes}
+
+    def _reclaim(self):
+        # Only another rate can have free slots when this rate needs a page.
+        # Move at most one page, never an active or in-flight record.
+        for size, free in self.free.items():
+            words = size // 4
+            count = self.width // words
+            if len(free) < count:
+                continue
+            page = Counter(pos // self.width for pos in free).most_common(1)[0][0]
+            start = page * self.width
+            slots = range(start, start + count * words, words)
+            free.difference_update(slots)
+            for old in slots:
+                key = self.owners.pop(old, None)
+                if key is not None:
+                    pos = free.pop()
+                    dst = self.host[pos : pos + words]
+                    dst[:] = self.hot[key]
+                    self.hot[key] = dst
+                    self.owners[pos] = key
+                    self.offsets[key] = pos
+                    self.moves += 1
+            return page
+        raise RuntimeError("expert arena exhausted")
+
+    def _take(self, key, size):
+        free = self.free[size]
+        words = size // 4
+        if not free:
+            page = self.pages.pop() if self.pages else self._reclaim()
+            start = page * self.width
+            free.update(range(start, start + self.width // words * words, words))
+        pos = free.pop()
+        self.offsets[key] = pos
+        self.owners[pos] = key
+        return self.host[pos : pos + words]
+
+    def _release(self, key, size):
+        pos = self.offsets.pop(key)
+        del self.owners[pos]
+        self.free[size].add(pos)
+
+    def _unpin(self):
+        for key, size in self.transient.items():
+            self._release(key, size)
+        self.transient.clear()
 
     def prefetch(self, layer, fd, size, sequence):
-        # The staged tail is newer than every hot entry. Keep it separate
-        # until all reads succeed, including when a route repeats an expert.
+        if self.slab is None:
+            self.reserve([size], max(1, self.capacity // size))
         if self.jobs:
             self.join()
-        active, pending = {}, []
-        staged = OrderedDict()
+        if self.transient:
+            self._unpin()
+        active = {}
+        staged = self.staged
         can_cache = self.capacity >= size and self.slots != 0
         for e in sequence:
             key = layer, e
@@ -299,7 +384,6 @@ class _Arena:
                     active[e] = self.hot[key]
                 continue
             self.misses += 1
-            spare = None
             while can_cache and (
                 self.used + (len(staged) + 1) * size > self.capacity
                 or (
@@ -311,25 +395,43 @@ class _Arena:
                     continue
                 victim, buf = self.hot.popitem(last=False)
                 self.used -= buf.nbytes
-                if buf.nbytes == size and (
-                    victim[0] != layer or victim[1] not in active
-                ):
-                    spare = buf
-            if e not in active:
-                buf = spare if spare is not None else mx.zeros((size // 4,), mx.uint32)
-                active[e] = buf
-                pending.append((e, buf))
+                if victim[0] != layer or victim[1] not in active:
+                    self._release(victim, buf.nbytes)
+            active.setdefault(e, None)
             if can_cache:
                 staged[key] = active[e]
-        # Materialize the buffers before the workers acquire their addresses.
-        if pending:
-            mx.eval([buf for _, buf in pending])
-        self.staged = staged
-        self.reads += len(pending)
-        self.transferred += size * len(pending)
+
+        # Don't submit, join, or evaluate anything on an all-hit layer.
+        if not staged and can_cache:
+            return active, self.jobs
+        pending = []
         try:
-            for e, buf in pending:
-                self.jobs.append(self.pool.submit(_read_into, fd, e * size, buf))
+            for e, buf in active.items():
+                key = layer, e
+                if buf is None:
+                    pending.append(e)
+                if key not in staged and key not in self.hot:
+                    if len(active) * size <= self.working_bytes:
+                        if buf is not None:
+                            self.transient[key] = size
+                    elif buf is not None:
+                        # Oversized prefill only. Copy a pinned hit before
+                        # reusing its slot, without issuing a second read.
+                        active[e] = mx.array(buf)
+                        self._release(key, size)
+                    else:
+                        active[e] = mx.array(np.empty(size // 4, np.uint32))
+            for e in pending:
+                key = layer, e
+                if active[e] is None:
+                    active[e] = self._take(key, size)
+                    if key in staged:
+                        staged[key] = active[e]
+                    else:
+                        self.transient[key] = size
+                self.jobs.append(self.pool.submit(_read_into, fd, e * size, active[e]))
+                self.reads += 1
+                self.transferred += size
         except BaseException:
             self.abort()
             raise
@@ -339,7 +441,11 @@ class _Arena:
         if self.jobs:
             wait(self.jobs)
             self.jobs.clear()
+        for key, buf in self.staged.items():
+            if buf is not None:
+                self._release(key, buf.nbytes)
         self.staged.clear()
+        self._unpin()
 
     def join(self):
         try:
@@ -353,6 +459,16 @@ class _Arena:
         self.used += sum(buf.nbytes for buf in self.staged.values())
         self.staged.clear()
 
+    def records(self, layer, active):
+        result = {}
+        for e, buf in active.items():
+            if isinstance(buf, mx.array):
+                result[e] = buf
+            else:
+                page, word = divmod(self.offsets[layer, e], self.width)
+                result[e] = self.slab[page, word : word + buf.size]
+        return result
+
     def stats(self):
         return {
             "hits": self.hits,
@@ -361,6 +477,8 @@ class _Arena:
             "bytes_transferred": self.transferred,
             "resident_bytes": self.used,
             "capacity_bytes": self.capacity,
+            "slab_bytes": self.slab.nbytes if self.slab is not None else 0,
+            "relocated_records": self.moves,
         }
 
 
@@ -388,12 +506,18 @@ class _Bank:
                 self.slabs[i] = slab
             else:
                 self.fds[i] = fd
+        if cache is not None:
+            cache.reserve(self.sizes.values(), c.experts, 4 * c.top_k)
 
-    def prefetch(self, i, ids):
+    def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
             return self.slabs[i], []
-        sequence = ids.ravel().tolist()
-        return self.cache.prefetch(i, self.fds[i], self.sizes[i], sequence)
+        sequence = memoryview(ids).cast("B").cast("I")
+        active, jobs = self.cache.prefetch(i, self.fds[i], self.sizes[i], sequence)
+        if offsets:
+            positions = [self.cache.offsets[i, e] for e in sequence]
+            return mx.array(positions, mx.uint64).reshape(ids.shape), jobs
+        return self.cache.records(i, active), jobs
 
 
 @dataclass
@@ -639,12 +763,15 @@ class _Decoder(_Linears):
     def _ffn(self, x, p):
         return self.linear(metal.clamped_relu2(self.linear(x, p + "w1")), p + "w2")
 
-    def _route(self, x, p, i):
+    def _gate(self, x, p):
         c = self.c
         logits = metal.plain(x, self.weights[p + "gate.weight"], router=True)
-        ids, weights = metal.routing(
+        return metal.routing(
             logits, self.weights[p + "router_biases"], c.top_k, c.routed_scale
         )
+
+    def _route(self, x, p, i):
+        ids, weights = self._gate(x, p)
         if self.bank.cache is not None:
             ids = np.asarray(ids)
         records, jobs = self.bank.prefetch(i, ids)
@@ -658,6 +785,9 @@ class _Decoder(_Linears):
         if jobs:
             mx.async_eval(shared, latent, weights)
             self.bank.cache.join()
+        return self._routed(p, i, latent, ids, weights, records), shared
+
+    def _routed(self, p, i, latent, ids, weights, records, *, offsets=False):
         rate = self.bank.rates[i]
         outputs = metal.moe(
             latent,
@@ -667,32 +797,40 @@ class _Decoder(_Linears):
             self.tables.get(rate),
             self.c.expert_hidden,
             pairs=self.pairs.get(rate),
+            offsets=offsets,
         )
         value = mx.sum(outputs.astype(mx.float32) * weights[..., None], axis=-2).astype(
-            x.dtype
+            latent.dtype
         )
         z = self.norm(value, p + "routed_expert_norm")
-        return self.linear(z, p + "routed_expert_up_proj"), shared
+        return self.linear(z, p + "routed_expert_up_proj")
+
+    def _can_compile(self, t, state):
+        # Sparse indexing and capacity growth still need the host position.
+        end = state.position + t
+        return (
+            t <= 4
+            and bool(state.cache)
+            and end <= self.c.index_topk
+            and all(
+                a.shape[1] >= end
+                for k, a in state.cache.items()
+                if k.endswith(".attention.k")
+            )
+        )
 
     def run(self, x, state):
         t = x.shape[1]
         if self.bank.cache is not None:
             try:
+                if x.shape[0] == 1 and self._can_compile(t, state):
+                    return self._stream_layers(x, state)
                 return self._layers(x, state)
             except BaseException:
                 # The mixer can fail between route submission and the I/O join.
                 self.bank.cache.abort()
                 raise
-        if (
-            t > 4
-            or not state.cache
-            or state.position + t > self.c.index_topk
-            or any(
-                a.shape[1] < state.position + t
-                for k, a in state.cache.items()
-                if k.endswith(".attention.k")
-            )
-        ):
+        if not self._can_compile(t, state):
             return self._layers(x, state)
         # Capacity changes retrace the graph. Within a capacity bucket the
         # only varying scalar is a device cursor used by both K/V and masking.
@@ -713,6 +851,89 @@ class _Decoder(_Linears):
         state.position += t
         return h
 
+    def _shortcut(self, streams, p):
+        return self._read_norm(
+            streams, p + "shortcut_moe_reader", p + "shortcut_moe_pre_norm"
+        )
+
+    def _mixer(self, streams, i, kind, ffn, state, indices=None):
+        p = f"layers.{i}.attention"
+        x = self._branch(streams, p)
+        if kind == "M":
+            update = self._gdp(x, p + ".", state)
+        else:
+            update, indices = self._dsa(x, p + ".", state, self.c.sharing[i], indices)
+        streams = self._write(streams, update, p)
+        if ffn == "-":
+            fp = f"layers.{i + 1}.ffn"
+            update = self._ffn(self._branch(streams, fp), fp + ".ffn.")
+            streams = self._write(streams, update, fp)
+        return streams, indices
+
+    def _combine(self, streams, routed, shared, p):
+        update = routed.astype(mx.float32) + shared.astype(mx.float32)
+        return self._write(streams, update, p + "ffn")
+
+    def _stream_graph(self, i, kind, ffn, state):
+        # Trace only this layer's cache entries. Passing the whole decoder
+        # state through each graph would cost quadratic Python tree walks.
+        p = f"layers.{i}."
+        keys = tuple(k for k in state.cache if k.startswith(p))
+        save = state.journal is not None
+        decoder = weakref.proxy(self)
+
+        def gate(streams):
+            shortcut = decoder._shortcut(streams, p)
+            ids, weights = decoder._gate(shortcut, p)
+            return shortcut, ids, weights
+
+        def mix(streams, cache, cursor, shortcut):
+            work = ModelState(0, cache.copy(), {} if save else None, cursor)
+            streams, _ = decoder._mixer(streams, i, kind, ffn, work)
+            values = ()
+            if ffn == "E":
+                x = decoder._branch(streams, p + "ffn")
+                shared = decoder._ffn(x, p + "shared_experts.")
+                latent = decoder.linear(shortcut, p + "routed_expert_down_proj")
+                values = (shared, latent)
+            return streams, work.cache, work.journal or {}, values
+
+        def finish(streams, shared, latent, weights, offsets):
+            routed = decoder._routed(
+                p, i, latent, offsets, weights, decoder.bank.cache.slab, offsets=True
+            )
+            return decoder._combine(streams, routed, shared, p)
+
+        return keys, mx.compile(gate), mx.compile(mix), mx.compile(finish)
+
+    def _stream_layers(self, x, state):
+        c = self.c
+        save = state.journal is not None
+        if save not in self.graphs:
+            self.graphs[save] = [
+                (i, ffn, *self._stream_graph(i, kind, ffn, state))
+                for i, kind, ffn in c.blocks
+            ]
+        cursor = mx.array([state.position], mx.uint32)
+        streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
+        for i, ffn, keys, gate, mix, finish in self.graphs[save]:
+            shortcut = ()
+            if ffn == "E":
+                shortcut, ids, weights = gate(streams)
+                offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
+            cache = {k: state.cache[k] for k in keys}
+            streams, updates, history, values = mix(streams, cache, cursor, shortcut)
+            state.cache.update(updates)
+            if save:
+                state.journal.update(history)
+            if ffn == "E":
+                if jobs:
+                    mx.async_eval(values, weights)
+                    self.bank.cache.join()
+                streams = finish(streams, *values, weights, offsets)
+        state.position += x.shape[1]
+        return self._read_norm(streams, "wide_residual_readout", "norm")
+
     def _layers(self, x, state):
         c = self.c
         streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
@@ -720,28 +941,14 @@ class _Decoder(_Linears):
         for i, kind, ffn in c.blocks:
             p = f"layers.{i}."
             if ffn == "E":
-                shortcut = self._read_norm(
-                    streams, p + "shortcut_moe_reader", p + "shortcut_moe_pre_norm"
+                route = self._route(self._shortcut(streams, p), p, i)
+            streams, indices = self._mixer(streams, i, kind, ffn, state, indices)
+            if ffn == "E":
+                routed, shared = self._moe(
+                    self._branch(streams, p + "ffn"), p, i, route
                 )
-                route = self._route(shortcut, p, i)
-            x = self._branch(streams, p + "attention")
-            if kind == "M":
-                update = self._gdp(x, p + "attention.", state)
-            else:
-                update, indices = self._dsa(
-                    x, p + "attention.", state, c.sharing[i], indices
-                )
-            streams = self._write(streams, update, p + "attention")
-            if ffn in ("-", "E"):
-                fp = f"layers.{i + 1}." if ffn == "-" else p
-                x = self._branch(streams, fp + "ffn")
-                if ffn == "E":
-                    routed, shared = self._moe(x, p, i, route)
-                    update = routed.astype(mx.float32) + shared.astype(mx.float32)
-                    del route
-                else:
-                    update = self._ffn(x, fp + "ffn.ffn.")
-                streams = self._write(streams, update, fp + "ffn")
+                streams = self._combine(streams, routed, shared, p)
+                del route
             if streams.shape[1] >= 16:
                 mx.eval(streams, state.cache)
         state.position += streams.shape[1]
@@ -749,6 +956,26 @@ class _Decoder(_Linears):
 
     def draft_step(self, embeddings, hidden, state):
         state.check_batch(embeddings.shape[0])
+        t = embeddings.shape[1]
+        if not self._can_compile(t, state):
+            return self._draft(embeddings, hidden, state)
+        if "draft" not in self.graphs:
+            decoder = weakref.proxy(self)
+
+            def draft(x, h, cache, cursor):
+                work = ModelState(0, cache.copy(), cursor=cursor)
+                out = decoder._draft(x, h, work)
+                return out, work.cache
+
+            self.graphs["draft"] = mx.compile(draft)
+        cursor = mx.array([state.position], mx.uint32)
+        result, state.cache = self.graphs["draft"](
+            embeddings, hidden, state.cache, cursor
+        )
+        state.position += t
+        return result
+
+    def _draft(self, embeddings, hidden, state):
         pair = mx.concatenate(
             [self.norm(embeddings, "mtp_norm_e"), self.norm(hidden, "mtp_norm_h")],
             axis=-1,
@@ -938,8 +1165,9 @@ class M5RuntimeMLX:
         *,
         preset="all",
         cache_bytes=None,
+        cache_gb=None,
         cache_slots=None,
-        nocache=False,
+        nocache=None,
         mtp=None,
         vision=None,
         vision_mode="offload",
@@ -957,14 +1185,23 @@ class M5RuntimeMLX:
             raise ValueError("invalid layer inventory")
         if preset == "32gb" and preset not in meta["presets"]:
             preset = "32gb_5090"
-        limit = (
-            meta["presets"][preset]["expert_cache_bytes"]
-            if cache_bytes is None
-            else cache_bytes
-        )
+        if cache_gb is not None:
+            if cache_bytes is not None:
+                raise ValueError("specify only one of cache_gb and cache_bytes")
+            if not math.isfinite(cache_gb) or cache_gb < 0:
+                raise ValueError("cache_gb must be finite and nonnegative")
+            cache_bytes = round(cache_gb * 1_000_000_000)
+        limit = cache_bytes
+        if limit is None:
+            if preset == MAC_PRESET and preset not in meta["presets"]:
+                limit = MAC_CACHE_BYTES
+            else:
+                limit = meta["presets"][preset]["expert_cache_bytes"]
         if limit < 0 or (cache_slots is not None and cache_slots < 0):
             raise ValueError("negative cache capacity")
         resident = preset == "all" and cache_bytes is None and cache_slots is None
+        if nocache is None:
+            nocache = sys.platform == "darwin" and not resident
 
         def companion(kind, name):
             path = Path(name)

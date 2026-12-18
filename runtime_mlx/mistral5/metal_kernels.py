@@ -238,12 +238,12 @@ def _bindings(count, offset, rows, n, rate):
         )
     # Each active record is a view of one resident slab or a directly filled
     # arena buffer. Binding pointers avoids a packed gather in both cases.
-    if count == -1:
-        # Resident slabs never leave the device. The 2-D grid selects one
-        # physical record per route, even in a multi-token verification pass.
+    if count < 0:
+        # A resident bank has fixed-stride records. The shared streaming
+        # slab mixes rates, so its route table already holds word offsets.
         names = ["bank", "ids"]
-        stride = expert_bytes(n, rows, rate)
-        ptr = f"(bank + size_t(ids[route]) * {stride // 4}ul)"
+        stride = 1 if count == -2 else expert_bytes(n, rows, rate) // 4
+        ptr = f"(bank + size_t(ids[route]) * {stride}ul)"
     else:
         names = [f"rec{i}" for i in range(count)]
         ptr = names[-1]
@@ -316,7 +316,9 @@ def _register_rotation(decode, vals, n):
 
 def paired_table(rate, table):
     """Two adjacent trellis values share an overlapping 12-bit history."""
-    if rate not in ("rtr2", "rtr2p5", "rtr3"):
+    # Two-bit pairs fit in 64 KiB. Three-bit suffixes double the table
+    # and cost more cache misses on M5 than the saved scalar lookups.
+    if rate != "rtr2":
         return None
     k = _PERIODS[rate][-1]
     states = mx.arange(1 << (12 + k))
@@ -342,7 +344,7 @@ def _pairs(rate, body):
 
 
 @lru_cache(None)
-def _projection(rate, rows, n, count, offset, unpack, activate, short, paired):
+def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, grouped):
     """One SIMD group per row in GEMV, or one lane per eight weights in GEMM prep."""
     if n % 8:
         raise ValueError("packed rows must contain complete eight-column groups")
@@ -373,9 +375,12 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired):
         threadgroup_barrier(mem_flags::mem_threadgroup);
     """
     )
+    if grouped:
+        args.append("groups")
     setup = f"""
         uint tid = thread_position_in_threadgroup.x;
         uint route = threadgroup_position_in_grid.y;
+        {"uint group = groups[route]; if (!group) return;" if grouped else ""}
         {stage}
         {bind}
         constexpr uint N = {n}, M = {rows}, STRIDE = {_row_bytes(rate, n)};
@@ -427,8 +432,11 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired):
         )
         # Speculative verification reuses the packed row for all candidate
         # tokens. Preserve the lane order of a single-token projection.
-        vectors = "1" if count else "BATCH"
-        mk = "route / REPEAT" if count else "route*BATCH"
+        vectors = "1" if count and not grouped else "BATCH"
+        index = "route*B+token"
+        if grouped:
+            index = "((group >> (8*token)) & 255u) - 1u"
+        mk = f"({index}) / REPEAT"
         weight_decl = " ".join(
             f"float4 w{j // 4} = float4({','.join(vals[j : j + 4])});"
             for j in range(0, step, 4)
@@ -440,24 +448,25 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired):
             uint row = thread_position_in_grid.x / 32;
             if (row >= M) return;
             auto row_data = raw + row * STRIDE;
-            auto vec = x + ({mk}) * N;
             float acc[B] = {{0}};
             for (uint col=lane*{step}; col<N; col+={step * 32}) {{
                 {body}
                 {weight_decl}
                 #pragma unroll
                 for (uint token=0;token<B;token++) {{
-                    auto vec4 = reinterpret_cast<const device float4*>(vec+token*N+col);
+                    {"if (!(group >> (8*token))) break;" if grouped else ""}
+                    auto vec4 = reinterpret_cast<const device float4*>(x+({mk})*N+col);
                     float value = {products};
                     acc[token] += value {"* factor" if stock else ""};
                 }}
             }}
             #pragma unroll
             for(uint token=0;token<B;token++) {{
+                {"if (!(group >> (8*token))) break;" if grouped else ""}
                 float sum = simd_sum(acc[token]) {" " if stock or short else "* float(scale[row])"};
                 if (!lane) {{
                     {clamp}
-                    out[(route*B+token)*M+row] = T(sum);
+                    out[({index})*M+row] = T(sum);
                 }}
             }}
         """
@@ -486,9 +495,11 @@ def _apply(
     short=False,
     ids=None,
     paired=False,
+    groups=None,
+    offsets=False,
 ):
     dense = isinstance(data, dict)
-    count = -1 if ids is not None else 0 if dense else len(data)
+    count = -2 if offsets else -1 if ids is not None else 0 if dense else len(data)
     inputs = (
         [data, ids]
         if ids is not None
@@ -502,7 +513,9 @@ def _apply(
         4096 if rate in _PERIODS else 16 if rate == "mxfp4" else 1 << int(rate[2:])
     )
     if ids is not None:
-        if data.dtype != mx.uint32 or data.shape[1] * 4 != expert_bytes(rows, n, rate):
+        if data.dtype != mx.uint32 or (
+            not offsets and data.shape[1] * 4 != expert_bytes(rows, n, rate)
+        ):
             raise ValueError("bad resident bank")
     elif not dense:
         end = offset + _matrix_bytes(rate, rows, n)
@@ -514,9 +527,20 @@ def _apply(
         expected *= 2 << _PERIODS[rate][-1]
     if table.size != expected:
         raise ValueError("incorrect codebook length")
+    if groups is not None:
+        inputs.append(groups)
     inputs.append(table.astype(mx.float16))
     kernel = _projection(
-        rate, rows, n, count, offset, x is None, activate, short, paired
+        rate,
+        rows,
+        n,
+        count,
+        offset,
+        x is None,
+        activate,
+        short,
+        paired,
+        groups is not None,
     )
     if x is None:
         return kernel(
@@ -528,10 +552,15 @@ def _apply(
         )
     routes = ids.size if ids is not None else count or x.size // n
     batch = routes if dense and routes <= 4 else 1
+    grid_y = routes // batch
+    if groups is not None:
+        batch = 4
+        if ids is None:
+            routes = x.size // n
     return kernel(
         inputs=[x] + inputs,
         template=[("REPEAT", repeat), ("T", dtype), ("BATCH", batch)],
-        grid=((rows + 15) // 16 * 512, routes // batch, 1),
+        grid=((rows + 15) // 16 * 512, grid_y, 1),
         threadgroup=(512, 1, 1),
         output_shapes=[(routes, rows)],
         output_dtypes=[dtype],
@@ -761,12 +790,58 @@ def _pair(x, batch, table, rate, repeat):
     )[0]
 
 
-def moe(x, records, ids, rate, table, inter, *, quantize=True, pairs=None):
-    """Return one output per route, before mixing in routing weights.
+@lru_cache(None)
+def _route_groups():
+    # Four one-based route indices fit in one word. Only the first route
+    # for an expert runs the two projections. No readback during mx.compile.
+    return mx.fast.metal_kernel(
+        name="nano_route_groups",
+        input_names=["ids"],
+        output_names=["groups"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            uint earlier = 0;
+            for (uint j=0; j<i; ++j) earlier += ids[i] == ids[j];
+            uint word = 0;
+            if (!(earlier % 4)) {
+                uint shift = 0;
+                for (uint j=i; j<R && shift<32; ++j) {
+                    if (ids[i] == ids[j]) {
+                        word |= (j+1) << shift;
+                        shift += 8;
+                    }
+                }
+            }
+            groups[i] = word;
+        """,
+    )
 
-    The two GEMVs share the same record pointers. Fuse clamp and square
-    into W1. The activation rotation between projections needs all W1 rows.
-    """
+
+def _record_groups(z, records, ids):
+    # Standalone record lists have a Metal binding limit. Group *experts*,
+    # not tokens, then undo the permutation before the routing reduction.
+    routes = {}
+    for i, expert in enumerate(ids.flat):
+        routes.setdefault(int(expert), []).append(i)
+    groups = [
+        (e, row[j : j + 4]) for e, row in routes.items() for j in range(0, len(row), 4)
+    ]
+    for start in range(0, len(groups), 16):
+        order, batch, words = [], [], []
+        for e, positions in groups[start : start + 16]:
+            batch.append(records[e])
+            words.append(
+                sum((len(order) + k + 1) << (8 * k) for k in range(len(positions)))
+            )
+            order.extend(positions)
+        inputs = z[mx.array([p // ids.shape[-1] for p in order])]
+        yield inputs, batch, mx.array(words, mx.uint32), order
+
+
+def moe(
+    x, records, ids, rate, table, inter, *, quantize=True, pairs=None, offsets=False
+):
+    """One output per route. Reuse each decoded row across up to four tokens."""
     resident = isinstance(records, mx.array)
     if not resident:
         ids = np.asarray(ids, dtype=np.int32)
@@ -780,65 +855,75 @@ def moe(x, records, ids, rate, table, inter, *, quantize=True, pairs=None):
     # once the batch offers meaningful reuse of each expert.
     if x.size // dim >= 16 and ids.size >= 16 * len(np.unique(np.asarray(ids))):
         out = _prefill(x, records, np.asarray(ids), rate, table, inter, quantize)
-    else:
-        up = _fits_simd(rate, dim) or (
-            dim == 768 and rate in _PERIODS and quantize and x.dtype == mx.bfloat16
+        return out.reshape(*ids.shape, dim)
+    up = _fits_simd(rate, dim) or (
+        dim == 768 and rate in _PERIODS and quantize and x.dtype == mx.bfloat16
+    )
+    down = _fits_simd(rate, inter)
+    z = _inputs(x, rate, quantize, up).reshape(-1, dim)
+
+    def project(inputs, batch, repeat, groups=None):
+        routes = ids if resident else None
+        first = _apply(
+            batch,
+            table,
+            rate,
+            inter,
+            dim,
+            x=inputs,
+            repeat=repeat,
+            activate=True,
+            dtype=x.dtype,
+            short=up,
+            ids=routes,
+            groups=groups,
+            offsets=offsets,
         )
-        down = _fits_simd(rate, inter)
-        z = _inputs(x, rate, quantize, up).reshape(-1, dim)
+        hidden = _inputs(first, rate, quantize, down)
+        return _apply(
+            batch,
+            table if pairs is None else pairs,
+            rate,
+            dim,
+            inter,
+            x=hidden,
+            offset=_matrix_bytes(rate, inter, dim),
+            dtype=x.dtype,
+            short=down,
+            paired=pairs is not None,
+            ids=routes,
+            groups=groups,
+            offsets=offsets,
+        )
+
+    grouped = 2 <= len(z) <= 4
+    if resident:
+        groups = None
+        if grouped:
+            groups = _route_groups()(
+                inputs=[ids],
+                template=[("R", ids.size)],
+                grid=(ids.size, 1, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(ids.size,)],
+                output_dtypes=[mx.uint32],
+            )[0]
+        out = project(z, records, top, groups)
+    elif grouped:
+        parts, order = [], []
+        for inputs, batch, groups, positions in _record_groups(z, records, ids):
+            parts.append(project(inputs, batch, 1, groups))
+            order.extend(positions)
+        out = mx.concatenate(parts)[mx.array(np.argsort(order), mx.int32)]
+    else:
         parts = []
-        # At most 16 record pointers per launch. A decode binds all ten.
-        step = len(z) if resident else 16 // top
+        step = 16 // top
         for i in range(0, len(z), step):
-            batch = (
-                records
-                if resident
-                else [
-                    records[int(e)] for e in ids.reshape(-1, top)[i : i + step].ravel()
-                ]
-            )
-            # With a single token, splitting at the rotation lets thousands
-            # of row groups run concurrently instead of just ten experts.
-            # Short verification batches can keep the intermediate in SRAM.
-            if (
-                not resident
-                and step > 1
-                and len(z) > 1
-                and up
-                and dim == 768
-                and inter == 4096
-            ):
+            batch = [records[int(e)] for e in ids.reshape(-1, top)[i : i + step].flat]
+            if step > 1 and len(z) > 1 and up and dim == 768 and inter == 4096:
                 parts.append(_pair(z[i : i + step], batch, table, rate, top))
-                continue
-            first = _apply(
-                batch,
-                table,
-                rate,
-                inter,
-                dim,
-                x=z[i : i + step],
-                repeat=top,
-                activate=True,
-                dtype=x.dtype,
-                short=up,
-                ids=ids if resident else None,
-            )
-            hidden = _inputs(first, rate, quantize, down)
-            parts.append(
-                _apply(
-                    batch,
-                    table if pairs is None else pairs,
-                    rate,
-                    dim,
-                    inter,
-                    x=hidden,
-                    offset=_matrix_bytes(rate, inter, dim),
-                    dtype=x.dtype,
-                    short=down,
-                    paired=pairs is not None,
-                    ids=ids if resident else None,
-                )
-            )
+            else:
+                parts.append(project(z[i : i + step], batch, top))
         out = parts[0] if len(parts) == 1 else mx.concatenate(parts)
     return out.reshape(*ids.shape, dim)
 

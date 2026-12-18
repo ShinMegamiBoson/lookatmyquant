@@ -248,7 +248,11 @@ class NanoSession:
             else None,
             stats={
                 "cached_tokens": stats.cached_tokens,
-                "memory_preset": args.preset,
+                "memory_preset": (
+                    f"{args.cache_gb:g} GB"
+                    if getattr(args, "cache_gb", None) is not None
+                    else args.preset
+                ),
                 "accepted": stats.accepted,
                 "proposed": stats.proposed,
                 **(

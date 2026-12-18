@@ -4,7 +4,9 @@ from .cache import PromptCache
 from .tokenizer import M5Tokenizer, Tekken
 
 FORMAT = "mistral5-nano-lamq-v1"
-PRESETS = ("all", "32gb_5090", "24gb", "16gb")
+MAC_PRESET = "24gb_mac"
+MAC_CACHE_BYTES = 11_500_000_000
+PRESETS = ("all", "32gb_5090", "24gb", MAC_PRESET, "16gb")
 VARIANTS = ("mtp_rtr2", "mtp_stock")
 TIER1, TIER2 = "tier1_rtr3", "tier2_rtr2p5"
 MENUS = {

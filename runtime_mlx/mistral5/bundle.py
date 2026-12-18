@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from . import FORMAT, PRESETS, VARIANTS
+from . import FORMAT, MAC_PRESET, PRESETS, VARIANTS
 
 REPO_PREFIX = "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-"
 MTP_REPO = REPO_PREFIX + "mtp"
@@ -16,6 +16,11 @@ def add_args(parser):
         choices=PRESETS,
         default="all",
         help="Nano expert residency or least-recently-used cache budget",
+    )
+    parser.add_argument(
+        "--cache-gb",
+        type=float,
+        help="Nano MLX expert cache in decimal GB, overriding --preset (including all)",
     )
     parser.add_argument(
         "--mtp-variant",
@@ -137,6 +142,9 @@ def resolve_vision(source):
 
 
 def load_model(path, args):
+    cache_gb = getattr(args, "cache_gb", None)
+    if args.device != "mlx" and (args.preset == MAC_PRESET or cache_gb is not None):
+        raise ValueError("24gb_mac and --cache-gb require MLX")
     if args.draft_block_size is not None and args.drafter in (None, False, "none"):
         raise ValueError("--draft-steps requires --drafter or --mtp for Nano")
     if args.draft_block_size not in (None, 3):
@@ -179,6 +187,9 @@ def load_model(path, args):
     }
     if args.device == "mlx":
         from .model import load_tier
+
+        if cache_gb is not None:
+            options["cache_gb"] = cache_gb
     else:
         from runtime_cuda.mistral5.model import load_tier
 
