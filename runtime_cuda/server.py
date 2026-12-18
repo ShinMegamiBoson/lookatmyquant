@@ -4,6 +4,8 @@ import threading
 from contextlib import ExitStack, closing
 
 from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
+from runtime_mlx.mistral5 import FORMAT as NANO_FORMAT
+from runtime_mlx.mistral5.bundle import resolve_nano
 from runtime_mlx.server import (
     EFFORTS,
     SPECIAL,
@@ -30,6 +32,14 @@ class Engine:
         self.lock = threading.Lock()
         self.stack = ExitStack()
         try:
+            path = resolve_nano(args.model, getattr(args, "revision", None))
+            if path is not None:
+                from runtime_mlx.mistral5.session import NanoSession
+
+                self.fmt = NANO_FORMAT
+                self.nano = self.stack.enter_context(closing(NanoSession(path, args)))
+                self.tokenizer = self.nano.tok
+                return
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **cuda_open_kwargs(args)))
             self.bounded = is_bounded_kv_mode(getattr(self.model, "global_kv", None))
             if args.context < 1 or (not self.bounded and args.context > self.model.context_limit):
@@ -144,9 +154,13 @@ class Engine:
         return rendered, tool_names, hard_no_thinking, effort
 
     def render(self, req):
+        if getattr(self, "nano", None) is not None:
+            return self.tokenizer.render(self.nano.prepare(req)["ids"])
         return self._render(req)[0]
 
     def prepare(self, req):
+        if getattr(self, "nano", None) is not None:
+            return self.nano.prepare(req)
         images = [] if getattr(self, "is_qwen4", False) else None
         rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
@@ -196,6 +210,9 @@ class Engine:
         }
 
     def run(self, job, emit, gone):
+        if getattr(self, "nano", None) is not None:
+            with self.lock:
+                return self.nano.run(job, emit, gone)
         if not self.is_inkling:
             parser = Qwen4OutputParser(self.tokenizer, self.eos, job["tool_names"],
                                        starts_in_think=job.get("starts_in_think", self.is_qwen4))
@@ -255,6 +272,7 @@ class Engine:
         for temperature in (0., 0.7):
             job = self.prepare({"messages": [{"role": "user", "content": "Say OK."}],
                                 "max_tokens": 4, "temperature": temperature})
+            job["use_cache"] = False
             self.run(job, lambda *_: None, lambda: False)
 
 

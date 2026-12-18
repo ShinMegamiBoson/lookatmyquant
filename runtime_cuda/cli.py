@@ -69,7 +69,7 @@ def automaton_options(args, *, tokenizer=None):
 def add_drafter_args(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--drafter", metavar="PATH_OR_REPO",
-                        help="speculative drafter path or repository (auto selects the Qwen4 model's native MTP)")
+                        help="speculative drafter path or repository (auto selects the Qwen4 or Nano MTP companion)")
     source.add_argument("--mtp", dest="drafter", action="store_const", const="mtp",
                         help="use the native MTP companion, including on Qwen4 split models")
     source.add_argument("--no-mtp", dest="drafter", action="store_const", const=False,
@@ -151,9 +151,9 @@ def validate_stacked_args(args):
 def add_vision_args(parser):
     from runtime_mlx.vision_common import VISION_MODES, VISION_VARIANTS
     parser.add_argument("--vision", metavar="VARIANT_OR_SOURCE",
-                        help=f"Qwen4 vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
+                        help=f"Qwen4 or Nano vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
                              "or a Hugging Face repo ID with an optional :variant suffix")
-    parser.add_argument("--vision-mode", choices=VISION_MODES, default="auto", help="where to keep Qwen4 vision weights")
+    parser.add_argument("--vision-mode", choices=VISION_MODES, default="auto", help="where to keep vision weights")
 
 
 def qwen4_load_kwargs(args):
@@ -436,7 +436,7 @@ def main(argv=None):
     if result is not None:
         return result
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("generate", "chat", "serve"):
+    if argv and argv[0] in ("generate", "run", "chat", "serve"):
         from runtime_mlx.cli import main as lamq_main
 
         if not any(arg == "--device" or arg.startswith("--device=") for arg in argv):
@@ -444,7 +444,7 @@ def main(argv=None):
         return lamq_main(argv)
     parser = argparse.ArgumentParser(prog="python -m runtime_cuda")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("run", help="run DeepSeek-V4.1-Flash-1214")
+    sub.add_parser("run", help="generate text from a prompt or stdin")
     sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
     for name, description in (("generate", "generate text"), ("chat", "interactive multi-turn chat"),
                               ("serve", "start an HTTP server")):
@@ -456,7 +456,7 @@ def main(argv=None):
     download.add_argument("--drafter", action="store_true", help=f"treat the repository as a drafter, e.g. {DRAFTER_REPO}")
     download.add_argument("--target", help="target release size for choosing published DSpark weights")
     download.set_defaults(func=_download)
-    info = sub.add_parser("info", help="inspect Hub metadata or validate a local packed model")
+    info = sub.add_parser("info", aliases=["inspect"], help="inspect Hub metadata or validate a local packed model")
     info.add_argument("model")
     info.add_argument("--revision")
     info.add_argument("--device", help="also show the Triton tuning for a CUDA device")
@@ -473,3 +473,7 @@ def main(argv=None):
         return args.func(args)
     except (ValueError, PLETableResolutionError) as exc:
         parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

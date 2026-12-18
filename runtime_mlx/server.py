@@ -69,6 +69,8 @@ from runtime_cuda.cli import (
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .bounded_kv_config import BOUNDED_HELP
+from .mistral5 import FORMAT as NANO_FORMAT
+from .mistral5.bundle import add_args as add_nano_args
 from .runtime import chat_query_start, opening_query_options
 
 logger = logging.getLogger(__name__)
@@ -1086,6 +1088,9 @@ class Engine:
         # Let the last request release its cache before closing mapped weights.
         ex = getattr(self, "_executor", None)
         if ex is not None:
+            if getattr(self, "nano", None) is not None:
+                ex.submit(self.nano.close).result()
+                self.nano = None
             ex.shutdown(wait=True, cancel_futures=True)
         if getattr(self, "fmt", None) == "inkling-stacked-mac-v1" and getattr(self, "prompt_cache", None) is not None:
             self.prompt_cache.clear()
@@ -1099,14 +1104,21 @@ class Engine:
     def _load(self, args: argparse.Namespace) -> None:
         import mlx.core as mx
 
-        from .inkling import ContinuousBatchScheduler, PromptCache
-        from .inkling.generate import _unwrap_model
         from .runtime import Runtime, _eos_ids, detect_format, resolve_path
 
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
         self.fmt = fmt
+        if fmt == NANO_FORMAT:
+            from .mistral5.session import NanoSession
+
+            self.nano = NanoSession(path, args)
+            self.tok = self.nano.tok
+            return
+
+        from .inkling import ContinuousBatchScheduler, PromptCache
+        from .inkling.generate import _unwrap_model
         automaton = automaton_options(args)
         if not automaton and fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 or stacked Inkling model")
@@ -1272,6 +1284,8 @@ class Engine:
             raise RequestError(400, "chat template could not render messages and tools") from e
 
     def render(self, req: dict) -> str:
+        if getattr(self, "nano", None) is not None:
+            return self.tok.render(self.nano.prepare(req)["ids"])
         return self._apply_template(req, tokenize=False, guard=False)[0]
 
     def tokenize(self, content: str, add_special: bool = False) -> list[int]:
@@ -1279,6 +1293,8 @@ class Engine:
 
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
+        if getattr(self, "nano", None) is not None:
+            return self.nano.prepare(req)
         images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
         fmt = getattr(self, "fmt", "inkling2-packed")
         render_text = fmt in ("lamq", "opgraph-packed-1", "turbo4-packed-1")
@@ -1344,6 +1360,8 @@ class Engine:
         """Generate for a prepared request, sending parsed events to `emit`. Returns `(usage, finish_reason)`."""
         if getattr(self, "scheduler", None) is not None:
             return self._run_batched(job, emit, gone)
+        if getattr(self, "nano", None) is not None:
+            return self._executor.submit(self.nano.run, job, emit, gone).result()
         return self._executor.submit(self._run, job, emit, gone).result()
 
     def _run_batched(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
@@ -1575,7 +1593,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
     expected_auth = f"Bearer {api_key}".encode() if api_key else None
     expected_xkey = api_key.encode() if api_key else None
     max_body = MAX_REQUEST_BYTES
-    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) == "qwen4-packed-1":
+    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", NANO_FORMAT):
         from .vision_common import MAX_IMAGE_BYTES
         max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 
@@ -2245,6 +2263,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("model", help="packed model directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
     add_drafter_args(p)
+    add_nano_args(p)
     add_automaton_profile_arg(p)
     add_lora_args(p)
     p.add_argument(
@@ -2261,18 +2280,18 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
     p.add_argument("--context", type=int, default=32768, help="prompt + completion token limit (default 32768)")
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
-    p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
+    p.add_argument("--reasoning-effort", "--effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
     p.add_argument("--no-thinking", action="store_true",
                    help="CUDA only: force the none template setting and block the thinking-channel token")
-    p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
+    p.add_argument("--temp", "--temperature", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
-    p.add_argument("--seed", type=int, help="sampling seed for Qwen4, stacked Inkling or CUDA when a request sets none")
-    p.add_argument("--prompt-cache", type=int, default=0,
-                   help="local single-user prompt snapshots kept (default 0). Stacked MLX requires FP16 and stores snapshots in memory")
+    p.add_argument("--seed", type=int, help="default sampling seed for Nano, Qwen4, stacked Inkling or CUDA")
+    p.add_argument("--prompt-cache", type=int,
+                   help="local single-user prompt snapshots kept (Nano defaults to 4, others 0). Stacked MLX requires FP16 and stores snapshots in memory")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=argparse.SUPPRESS,
-                   help="disk budget in GiB for --prompt-cache-dir (default 20)")
+                   help="Nano memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
     p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(
@@ -2305,7 +2324,7 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
-    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
+    if not (0 <= (args.prompt_cache or 0) <= 8 and args.context >= 2 and args.max_tokens > 0
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "top_k", 0) >= 0
             and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
             and getattr(args, "prompt_cache_gb", 20.0) >= 0

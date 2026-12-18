@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from runtime_mlx.mistral5 import FORMAT as NANO_FORMAT
 from runtime_mlx.vision_common import DEFAULT_VISION_VARIANT, _normalize_vision_variant
 
 from .downloads import hub_request, resolve_with_hub_cache
@@ -56,6 +57,19 @@ def inspect_pack(path_or_repo: str | Path, *, revision: str | None = None) -> di
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     fmt = manifest.get("format")
+    if fmt == NANO_FORMAT:
+        if "variants" in manifest:
+            return {"format": fmt, "variants": list(manifest["variants"])}
+        params_path = directory / "params.json"
+        if repo is not None and not params_path.is_file():
+            params_path = metadata(["params.json"]) / "params.json"
+        params = json.loads(params_path.read_bytes()) if params_path.is_file() else {}
+        return {
+            "format": fmt, "tier": manifest.get("tier"), "hidden_size": params.get("dim"),
+            "vocab_size": params.get("vocab_size"), "context_length": params.get("max_position_embeddings"),
+            "packed_bytes": manifest.get("disk_bytes"), "resident_bytes": manifest.get("resident_bytes"),
+            "presets": list(manifest.get("presets", {})), "companions": list(manifest.get("companions", {})),
+        }
     split_path = directory / "split.json"
     split = json.loads(split_path.read_text()) if split_path.is_file() else {}
     is_split = split.get("format") in INKLING_SPLITS

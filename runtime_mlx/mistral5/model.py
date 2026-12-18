@@ -1,0 +1,1235 @@
+"""Packed Mistral 5 Nano inference on Apple silicon."""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import fcntl
+import io
+import json
+import math
+import os
+import pickle
+import resource
+import struct
+import sys
+import time
+import weakref
+import zipfile
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+
+import mlx.core as mx
+import numpy as np
+
+from . import FORMAT, MENUS
+from . import metal_kernels as metal
+from .cache import GenerationStats, Prefix, prompt_spans
+
+
+def _json(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def _config(params):
+    g, a, m = params["gdp"], params["dsa"], params["moe"]
+    w, draft = params["residual"]["wide_residual"], params["mtp"]
+    pattern = params["hybrid_layer_pattern"]
+    if (
+        g["num_householder"] != 3
+        or params["n_kv_heads"] != 1
+        or params["nope"] != "nope"
+        or params["squared_relu_tanh_clamp_scale"] != 16
+        or not m["shortcut_moe_pos1"]
+        or len(pattern) != params["n_layers"]
+    ):
+        raise ValueError("unsupported architecture")
+    blocks = [
+        (i, ch, pattern[i + 1 : i + 2]) for i, ch in enumerate(pattern) if ch in "M*"
+    ]
+    return SimpleNamespace(
+        image_token_id=params.get("vision_encoder", {}).get("image_token_id"),
+        dim=params["dim"],
+        vocab_size=params["vocab_size"],
+        blocks=blocks,
+        heads=params["n_heads"],
+        head_dim=params["head_dim"],
+        norm_eps=params["norm_eps"],
+        sharing=a["sharing"].split(",")
+        if a.get("sharing")
+        else ["full"] * len(pattern),
+        index_heads=a["n_heads"],
+        index_dim=a["head_dim"],
+        index_topk=a["topk"],
+        index_eps=a["norm_eps"],
+        fp8_index=a["fp8_indexer"],
+        fp8_kv=a["fp8_kv_cache"],
+        linear_heads=g["n_qk_heads"],
+        key_dim=g["qk_head_dim"],
+        value_dim=g["v_head_dim"],
+        kernel=g["conv_kernel_size"],
+        decay_floor=g["decay"]["lower_bound"],
+        experts=m["num_experts"],
+        top_k=m["num_experts_per_tok"],
+        latent=m["expert_latent_dim"],
+        expert_hidden=m["expert_hidden_dim"],
+        routed_scale=m["routed_scale"],
+        streams=w["num_residuals"],
+        max_forget=w["retention"]["max_forget"],
+        max_position_embeddings=params["max_position_embeddings"],
+        mtp_layers=draft["n_layers"],
+        mtp_depth=draft["depth"],
+        mtp_fp8_kv=draft["dsa"]["fp8_kv_cache"],
+    )
+
+
+_lib = ctypes.CDLL(None, use_errno=True)
+_pread = _lib.pread
+_pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+_pread.restype = ctypes.c_ssize_t
+
+
+def _read_into(fd, offset, buf):
+    """CDLL releases the GIL. buf owns this shared Metal allocation until return."""
+    address = ctypes.addressof(ctypes.c_char.from_buffer(memoryview(buf)))
+    pos = 0
+    while pos < buf.nbytes:
+        n = _pread(fd, address + pos, min(64 << 20, buf.nbytes - pos), offset + pos)
+        if n < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        if not n:
+            raise EOFError(f"short read at {offset + pos}")
+        pos += n
+
+
+def _open(stack, path, nocache=False):
+    fd = os.open(path, os.O_RDONLY)
+    stack.callback(os.close, fd)
+    if nocache:
+        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+    return fd
+
+
+def memory_report():
+    # TASK_VM_INFO revision 1, 18 eight-byte fields precede phys_footprint
+    # (region_count and page_size occupy one field together).
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    result = {
+        "mlx_active_bytes": mx.get_active_memory(),
+        "mlx_peak_bytes": mx.get_peak_memory(),
+        "ru_maxrss_bytes": usage if sys.platform == "darwin" else usage * 1024,
+    }
+    if sys.platform == "darwin":
+        info = (ctypes.c_uint64 * 64)()
+        length = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+        task = ctypes.c_uint32.in_dll(_lib, "mach_task_self_")
+        status = _lib.task_info(task, 22, ctypes.byref(info), ctypes.byref(length))
+        if status or length.value < 38:
+            raise RuntimeError(f"TASK_VM_INFO failed ({status})")
+        result["phys_footprint_bytes"] = info[18]
+        if length.value >= 44:
+            result["peak_footprint_bytes"] = info[21]
+    return result
+
+
+class _Books(pickle.Unpickler):
+    """Only contiguous CPU HalfStorage vectors in the packer's ZIP archive."""
+
+    def __init__(self, archive):
+        self.archive = archive
+        (name,) = [n for n in archive.namelist() if n.endswith("/data.pkl")]
+        self.prefix = name.removesuffix("data.pkl")
+        super().__init__(io.BytesIO(archive.read(name)))
+
+    def persistent_load(self, key):
+        kind, storage, index, device, size = key
+        if (
+            kind != "storage"
+            or storage != "F16"
+            or device != "cpu"
+            or not index.isdecimal()
+        ):
+            raise ValueError("invalid codebook storage")
+        raw = self.archive.read(self.prefix + "data/" + index)
+        if len(raw) != 2 * size:
+            raise ValueError("invalid codebook bytes")
+        return np.frombuffer(raw, "<f2")
+
+    @staticmethod
+    def _tensor(storage, offset, shape, stride, *_):
+        if (
+            stride != (1,)
+            or len(shape) != 1
+            or offset < 0
+            or offset + shape[0] > len(storage)
+        ):
+            raise ValueError("invalid codebook layout")
+        return mx.array(storage[offset : offset + shape[0]])
+
+    def find_class(self, module, name):
+        allowed = {
+            ("collections", "OrderedDict"): OrderedDict,
+            ("torch", "HalfStorage"): "F16",
+            ("torch._utils", "_rebuild_tensor_v2"): self._tensor,
+        }
+        if (module, name) not in allowed:
+            raise pickle.UnpicklingError("unsupported codebook type")
+        return allowed[module, name]
+
+
+def _tables(root):
+    with zipfile.ZipFile(root / "codebooks.pt") as archive:
+        return _Books(archive).load()
+
+
+class _Safe:
+    """Lazy named tensor reads. No persistent mapping of a streamed encoder."""
+
+    _types: ClassVar = {
+        "BF16": mx.bfloat16,
+        "F16": mx.float16,
+        "F32": mx.float32,
+        "U8": mx.uint8,
+        "I32": mx.int32,
+        "U32": mx.uint32,
+    }
+
+    def __init__(self, stack, path):
+        self.fd = _open(stack, path)
+        (length,) = struct.unpack("<Q", os.pread(self.fd, 8, 0))
+        self.base = 8 + length
+        size = os.fstat(self.fd).st_size
+        if self.base > size:
+            raise EOFError("truncated safetensors header")
+        self.header = json.loads(os.pread(self.fd, length, 8))
+        self.header.pop("__metadata__", None)
+        for item in self.header.values():
+            start, end = item["data_offsets"]
+            dtype = self._types[item["dtype"]]
+            if (
+                start < 0
+                or self.base + end > size
+                or end - start != math.prod(item["shape"]) * dtype.size
+            ):
+                raise ValueError("invalid safetensors offsets")
+
+    def __getitem__(self, key):
+        item = self.header[key]
+        start, end = item["data_offsets"]
+        buf = mx.zeros((end - start,), mx.uint8)
+        mx.eval(buf)
+        _read_into(self.fd, self.base + start, buf)
+        return buf.view(self._types[item["dtype"]]).reshape(item["shape"])
+
+
+class _Linears:
+    def __init__(self, root, info, path):
+        self.tables = _tables(root)
+        with ExitStack() as files:
+            src = _Safe(files, root / path)
+            self.weights = {
+                k: src[k]
+                for k in src.header
+                if not k.endswith((".codes", ".scales", ".qscale_weight"))
+            }
+            self.packed = {
+                k: dict(meta, codes=src[k + ".codes"], scales=src[k + ".scales"])
+                for k, meta in info["matrices"].items()
+            }
+        mx.eval(
+            self.weights,
+            self.tables,
+            [(p["codes"], p["scales"]) for p in self.packed.values()],
+        )
+
+    def linear(self, x, name):
+        key = name + ".weight"
+        if key in self.packed:
+            p = self.packed[key]
+            return metal.dense(x, p, self.tables[p["rate"]])
+        return metal.plain(x, self.weights[key])
+
+
+class _Arena:
+    """Global byte-bounded PureLRU of independently reusable uint32 buffers.
+
+    Pin all active records until the layer fence, including ones logically
+    evicted during the same batch. A miss can reuse an evicted buffer only
+    after the previous layer has finished reading it.
+    """
+
+    def __init__(self, stack, capacity, slots):
+        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+        self.capacity, self.slots = capacity, slots
+        self.hot = OrderedDict()
+        self.used = self.hits = self.misses = self.transferred = self.reads = 0
+
+    def prefetch(self, layer, fd, size, sequence):
+        active, pending = {}, []
+        for e in sequence:
+            key = layer, e
+            if key in self.hot:
+                self.hits += 1
+                self.hot.move_to_end(key)
+                active[e] = self.hot[key]
+                continue
+            self.misses += 1
+            can_cache = self.capacity >= size and self.slots != 0
+            spare = None
+            while can_cache and (
+                self.used + size > self.capacity
+                or (self.slots is not None and len(self.hot) >= self.slots)
+            ):
+                victim, buf = self.hot.popitem(last=False)
+                self.used -= buf.nbytes
+                if buf.nbytes == size and (
+                    victim[0] != layer or victim[1] not in active
+                ):
+                    spare = buf
+            if e not in active:
+                buf = spare if spare is not None else mx.zeros((size // 4,), mx.uint32)
+                active[e] = buf
+                pending.append((e, buf))
+            if can_cache:
+                self.hot[key] = active[e]
+                self.used += size
+        # Materialize the buffers before the workers acquire their addresses.
+        if pending:
+            mx.eval([buf for _, buf in pending])
+        self.reads += len(pending)
+        self.transferred += size * len(pending)
+        jobs = [self.pool.submit(_read_into, fd, e * size, buf) for e, buf in pending]
+        return active, jobs
+
+    def stats(self):
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "prefetch_reads": self.reads,
+            "bytes_transferred": self.transferred,
+            "resident_bytes": self.used,
+            "capacity_bytes": self.capacity,
+        }
+
+
+class _Bank:
+    def __init__(self, stack, root, info, c, cache, nocache, *, draft=False):
+        self.rates, self.sizes, self.slabs, self.fds = {}, {}, {}, {}
+        self.cache = cache
+        for key, layer in info.items():
+            i = int(key)
+            rate = layer["rate"]
+            size = metal.expert_bytes(c.latent, c.expert_hidden, rate)
+            path = root / ("experts.bin" if draft else f"experts_layer_{i:02d}.bin")
+            if (
+                path.stat().st_size != c.experts * size
+                or size % 4
+                or layer.get("record_bytes", size) != size
+            ):
+                raise ValueError(f"invalid expert bank {path.name}")
+            self.rates[i], self.sizes[i] = rate, size
+            fd = _open(stack, path, nocache)
+            if cache is None:
+                slab = mx.zeros((c.experts, size // 4), mx.uint32)
+                mx.eval(slab)
+                _read_into(fd, 0, slab)
+                self.slabs[i] = slab
+            else:
+                self.fds[i] = fd
+
+    def prefetch(self, i, ids):
+        if self.cache is None:
+            return self.slabs[i], []
+        sequence = ids.ravel().tolist()
+        return self.cache.prefetch(i, self.fds[i], self.sizes[i], sequence)
+
+
+@dataclass
+class ModelState:
+    position: int = 0
+    cache: dict = field(default_factory=dict)
+    journal: dict | None = None
+    cursor: mx.array | None = None
+
+    def snapshot(self):
+        # Cache writes replace immutable arrays. A shallow fork also rolls
+        # back GDP without retaining a history of all recurrent states.
+        return ModelState(self.position, self.cache.copy())
+
+    def append(self, name, x, fp8=False, block=128):
+        def store(key, data):
+            b, t, d = data.shape
+            old = self.cache.get(key)
+            end = self.position + t
+            if old is None or old.shape[1] < end:
+                cap = max(64, 1 << (end - 1).bit_length())
+                if old is None:
+                    old = mx.zeros((b, cap, d), data.dtype)
+                else:
+                    old = mx.pad(old, [(0, 0), (0, cap - old.shape[1]), (0, 0)])
+            self.cache[key] = mx.slice_update(
+                old,
+                data,
+                mx.array([self.position]) if self.cursor is None else self.cursor,
+                [1],
+            )
+            return self.cache[key]
+
+        if fp8:
+            codes, scale = metal.pack_fp8(x, block)
+            return store(name, codes), store(name + ".scale", scale)
+        return store(name, x)
+
+
+def _norm(x, weight, eps):
+    return mx.fast.rms_norm(
+        x.astype(mx.float32), weight.astype(mx.float32), eps
+    ).astype(x.dtype)
+
+
+def _silu(x):
+    return x * mx.sigmoid(x)
+
+
+class _Decoder(_Linears):
+    def __init__(self, stack, root, meta, c, cache, nocache, draft=False):
+        self.c, self.draft = c, draft
+        if draft:
+            info, banks, path = (
+                meta["dense"],
+                {"0": meta["experts"]},
+                "dense.safetensors",
+            )
+        else:
+            info, banks, path = meta["spine"], meta["layers"], "spine.safetensors"
+        super().__init__(root, info, path)
+        self.bank = _Bank(stack, root, banks, c, cache, nocache, draft=draft)
+
+        # Evaluate immutable transforms once. Each stream uses the same
+        # sigmoid weights at every position.
+        self.pairs = {}
+        for rate in set(self.bank.rates.values()):
+            pair = metal.paired_table(rate, self.tables.get(rate))
+            if pair is not None:
+                self.pairs[rate] = pair
+        self.readers = {}
+        self.writers = {}
+        self.conv = {}
+        for name, w in list(self.weights.items()):
+            if name.endswith(".read_logit"):
+                self.readers[name.removesuffix(".read_logit")] = mx.sigmoid(
+                    w.astype(mx.float32)
+                ).astype(mx.bfloat16)
+            if name.endswith(".write_logit"):
+                p = name.removesuffix("write_logit")
+                self.writers[p] = (
+                    2 * mx.sigmoid(w.astype(mx.float32)),
+                    1
+                    - c.max_forget
+                    * mx.sigmoid(
+                        -self.weights[p + "discount.retention_logit"].astype(mx.float32)
+                    ),
+                )
+            if name.endswith(".q_conv1d.weight"):
+                p = name.removesuffix("q_conv1d.weight")
+                self.conv[p] = mx.concatenate(
+                    [self.weights[p + a + "_conv1d.weight"] for a in "qkv"]
+                )
+        mx.eval(self.readers, self.writers, self.conv, self.pairs)
+        self.graphs = {}
+
+    def norm(self, x, name):
+        return _norm(x, self.weights[name + ".weight"], self.c.norm_eps)
+
+    def _read(self, streams, key):
+        factors = self.readers.get(key)
+        if factors is None:
+            factors = mx.sigmoid(self.weights[key + ".read_logit"].astype(mx.float32))
+        factors = factors.astype(streams.dtype).astype(mx.float32)
+        return mx.sum(streams.astype(mx.float32) * factors[:, None], axis=-2).astype(
+            streams.dtype
+        )
+
+    def _branch(self, streams, p):
+        return self._read_norm(streams, p + "_connection.reader", p + "_norm")
+
+    def _read_norm(self, streams, key, norm):
+        if (
+            streams.shape[-2] == 3
+            and streams.shape[-1] % 256 == 0
+            and self.c.norm_eps == 1e-5
+        ):
+            return metal.read_norm(
+                streams, self.readers[key], self.weights[norm + ".weight"]
+            )
+        return self.norm(self._read(streams, key), norm)
+
+    def _write(self, streams, update, p):
+        p += "_connection.writer."
+        return metal.residual_write(streams, update, *self.writers[p])
+
+    def _gdp(self, x, p, state):
+        c, w, linear = self.c, self.weights, self.linear
+        b, t, _ = x.shape
+        h, k, v = c.linear_heads, c.key_dim, c.value_dim
+        q, kproj, vproj = (linear(x, p + "w" + a) for a in "qkv")
+        conv = self.conv[p]
+        key = p + "window"
+        window = state.cache.get(key)
+        if window is None:
+            window = mx.zeros((b, c.kernel - 1, conv.shape[0]), x.dtype)
+        acc = state.cache.get(p)
+        if acc is None:
+            acc = mx.zeros((b, h, k, v), mx.float32)
+        if (k, v, c.kernel, c.norm_eps, c.decay_floor) == (
+            128,
+            64,
+            4,
+            1e-5,
+            None,
+        ) and t <= 4:
+            save = state.journal is not None
+            z, new_window, new_state = metal.gdp_step(
+                q,
+                kproj,
+                vproj,
+                window,
+                conv,
+                linear(x, p + "w_decay"),
+                w[p + "decay.A_log"],
+                w[p + "decay.dt_bias"],
+                linear(x, p + "w_beta"),
+                linear(x, p + "wo_gate"),
+                w[p + "o_norm.weight"],
+                acc,
+                save,
+            )
+            if save:
+                state.journal[key], state.journal[p] = new_window, new_state
+                new_window, new_state = new_window[-1], new_state[-1]
+            state.cache[key], state.cache[p] = new_window, new_state
+            return linear(z, p + "wo")
+        qkv = mx.concatenate([q, kproj, vproj], axis=-1)
+        conv = conv.astype(mx.float32)
+        inputs = mx.concatenate([window, qkv], axis=1)
+        state.cache[key] = mx.contiguous(inputs[:, t:])
+        y = sum(
+            inputs[:, j : j + t].astype(mx.float32) * conv[:, j]
+            for j in range(c.kernel)
+        )
+        q, keys, vals = mx.split(_silu(y).astype(x.dtype), [h * k, 4 * h * k], axis=-1)
+        decay = linear(x, p + "w_decay").astype(mx.float32) + w[
+            p + "decay.dt_bias"
+        ].astype(mx.float32)
+        g = -mx.exp(w[p + "decay.A_log"].astype(mx.float32)) * mx.logaddexp(decay, 0.0)
+        if c.decay_floor is not None:
+            g = mx.maximum(g, c.decay_floor)
+        beta = mx.sigmoid(linear(x, p + "w_beta").astype(mx.float32)).reshape(
+            b, t, h, 3
+        )
+        y, state.cache[p] = metal.delta_product(
+            q.reshape(b, t, h, k),
+            keys.reshape(b, t, h, 3, k),
+            vals.reshape(b, t, h, 3, v),
+            g,
+            beta,
+            acc,
+        )
+        gate = _silu(linear(x, p + "wo_gate").astype(mx.float32)).reshape(y.shape)
+        z = y.astype(mx.float32) * gate
+        z = mx.fast.rms_norm(z, None, c.norm_eps).reshape(b, t, h * v) * w[
+            p + "o_norm.weight"
+        ].astype(mx.float32)
+        return linear(z.astype(x.dtype), p + "wo")
+
+    def _index(self, x, p, state):
+        c = self.c
+
+        def norm(a, name):
+            return mx.fast.layer_norm(
+                a.astype(mx.float32),
+                self.weights[p + name + ".weight"].astype(mx.float32),
+                self.weights[p + name + ".bias"].astype(mx.float32),
+                c.index_eps,
+            ).astype(x.dtype)
+
+        k = norm(self.linear(x, p + "wk"), "k_norm")
+        keys = state.append(p, k, c.fp8_index, c.index_dim)
+        if state.position + x.shape[1] <= c.index_topk:
+            return None
+        q = self.linear(norm(x, "q_input_norm"), p + "wq_b").reshape(
+            *x.shape[:2], c.index_heads, c.index_dim
+        )
+        if c.fp8_index:
+            q = metal.fp8_round(q, c.index_dim)
+        weights = (
+            self.linear(x, p + "weights_proj").astype(mx.float32)
+            * (c.index_dim * c.index_heads) ** -0.5
+        )
+        return metal.index_topk(q, keys, weights, state.position, c.index_topk)
+
+    def _dsa(self, x, p, state, mode="full", previous=None):
+        b, t, _ = x.shape
+        c = self.c
+        q = self.linear(x, p + "wq").reshape(b, t, c.heads, c.head_dim)
+        fp8 = c.mtp_fp8_kv if self.draft else c.fp8_kv
+        k, v = (state.append(p + a, self.linear(x, p + "w" + a), fp8) for a in "kv")
+        indices = self._index(x, p + "indexer.", state) if mode == "full" else previous
+        y = metal.sparse_mqa(
+            q, k, v, state.position, None if mode == "off" else indices, state.cursor
+        )
+        return self.linear(y.reshape(b, t, -1), p + "wo"), indices
+
+    def _ffn(self, x, p):
+        return self.linear(metal.clamped_relu2(self.linear(x, p + "w1")), p + "w2")
+
+    def _route(self, x, p, i):
+        c = self.c
+        logits = metal.plain(x, self.weights[p + "gate.weight"], router=True)
+        ids, weights = metal.routing(
+            logits, self.weights[p + "router_biases"], c.top_k, c.routed_scale
+        )
+        if self.bank.cache is not None:
+            ids = np.asarray(ids)
+        records, jobs = self.bank.prefetch(i, ids)
+        latent = self.linear(x, p + "routed_expert_down_proj")
+        return latent, ids, weights, records, jobs
+
+    def _moe(self, x, p, i, route):
+        latent, ids, weights, records, jobs = route
+        shared = self._ffn(x, p + "shared_experts.")
+        # Commit the independent mixer and shared branch before joining I/O.
+        if jobs:
+            mx.async_eval(shared, latent, weights)
+            for job in jobs:
+                job.result()
+        rate = self.bank.rates[i]
+        outputs = metal.moe(
+            latent,
+            records,
+            ids,
+            rate,
+            self.tables.get(rate),
+            self.c.expert_hidden,
+            pairs=self.pairs.get(rate),
+        )
+        value = mx.sum(outputs.astype(mx.float32) * weights[..., None], axis=-2).astype(
+            x.dtype
+        )
+        z = self.norm(value, p + "routed_expert_norm")
+        return self.linear(z, p + "routed_expert_up_proj"), shared
+
+    def run(self, x, state):
+        t = x.shape[1]
+        if (
+            self.bank.cache is not None
+            or t > 4
+            or not state.cache
+            or state.position + t > self.c.index_topk
+            or any(
+                a.shape[1] < state.position + t
+                for k, a in state.cache.items()
+                if k.endswith(".attention.k")
+            )
+        ):
+            return self._layers(x, state)
+        # Capacity changes retrace the graph. Within a capacity bucket the
+        # only varying scalar is a device cursor used by both K/V and masking.
+        save = state.journal is not None
+        if save not in self.graphs:
+            decoder = weakref.proxy(self)
+
+            def walk(embeddings, cache, cursor):
+                work = ModelState(0, cache.copy(), {} if save else None, cursor)
+                h = decoder._layers(embeddings, work)
+                return h, work.cache, work.journal or {}
+
+            self.graphs[save] = mx.compile(walk)
+        cursor = mx.array([state.position], mx.uint32)
+        h, state.cache, history = self.graphs[save](x, state.cache, cursor)
+        if save:
+            state.journal = history
+        state.position += t
+        return h
+
+    def _layers(self, x, state):
+        c = self.c
+        streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
+        indices = None
+        for i, kind, ffn in c.blocks:
+            p = f"layers.{i}."
+            if ffn == "E":
+                shortcut = self._read_norm(
+                    streams, p + "shortcut_moe_reader", p + "shortcut_moe_pre_norm"
+                )
+                route = self._route(shortcut, p, i)
+            x = self._branch(streams, p + "attention")
+            if kind == "M":
+                update = self._gdp(x, p + "attention.", state)
+            else:
+                update, indices = self._dsa(
+                    x, p + "attention.", state, c.sharing[i], indices
+                )
+            streams = self._write(streams, update, p + "attention")
+            if ffn in ("-", "E"):
+                fp = f"layers.{i + 1}." if ffn == "-" else p
+                x = self._branch(streams, fp + "ffn")
+                if ffn == "E":
+                    routed, shared = self._moe(x, p, i, route)
+                    update = routed.astype(mx.float32) + shared.astype(mx.float32)
+                    del route
+                else:
+                    update = self._ffn(x, fp + "ffn.ffn.")
+                streams = self._write(streams, update, fp + "ffn")
+            if streams.shape[1] >= 16:
+                mx.eval(streams, state.cache)
+        state.position += streams.shape[1]
+        return self._read_norm(streams, "wide_residual_readout", "norm")
+
+    def draft_step(self, embeddings, hidden, state):
+        pair = mx.concatenate(
+            [self.norm(embeddings, "mtp_norm_e"), self.norm(hidden, "mtp_norm_h")],
+            axis=-1,
+        )
+        x = self.linear(pair, "mtp_linear")
+        for i in range(self.c.mtp_layers):
+            p = f"mtp_layers.{i}."
+            route = self._route(self.norm(x, p + "shortcut_moe_pre_norm"), p, i)
+            update, _ = self._dsa(
+                self.norm(x, p + "attention_norm"), p + "attention.", state
+            )
+            x = x + update
+            routed, shared = self._moe(self.norm(x, p + "ffn_norm"), p, i, route)
+            x = x + (routed + shared)
+            if x.shape[1] >= 16:
+                mx.eval(x, state.cache)
+        state.position += x.shape[1]
+        return self.norm(x, "mtp_norm")
+
+
+def _gelu(x, approximate=False):
+    z = x.astype(mx.float32)
+    phi = (
+        mx.tanh(math.sqrt(2 / math.pi) * (z + 0.044715 * z**3))
+        if approximate
+        else mx.erf(z / math.sqrt(2))
+    )
+    return (0.5 * z * (1 + phi)).astype(x.dtype)
+
+
+def _rope(x, h, w, base):
+    d = x.shape[-1]
+    freq = base ** (-mx.arange(0, d, 2, dtype=mx.float32) / d)
+    pos = mx.arange(h * w)
+    theta = mx.concatenate(
+        [(pos // w)[:, None] * freq[::2], (pos % w)[:, None] * freq[1::2]], axis=1
+    )
+    z = x.astype(mx.float32)
+    re, im = z[..., ::2], z[..., 1::2]
+    a, b = mx.cos(theta), mx.sin(theta)
+    return (
+        mx.stack([re * a - im * b, re * b + im * a], axis=-1)
+        .reshape(x.shape)
+        .astype(x.dtype)
+    )
+
+
+class VisionEncoder:
+    """NCHW image to language embeddings. offload releases weights after each call."""
+
+    def __init__(self, root, mode="offload"):
+        if mode not in ("resident", "stream", "offload"):
+            raise ValueError("invalid vision mode")
+        self.root, self.mode = Path(root), mode
+        self.info = _json(self.root / "manifest.json")
+        self.cache = {}
+        if mode == "resident":
+            with ExitStack() as stack:
+                self._load(stack, self.cache)
+
+    def _read(self, src, key):
+        info = self.info.get("linears", {}).get(key, {"rate": "bf16"})
+        if info["rate"] == "bf16":
+            return src[key]
+        p = dict(info, codes=src[key + ".codes"], scales=src[key + ".scales"])
+        return metal.decode_dense_matrix(p, src["lut." + info["rate"]])
+
+    def _load(self, stack, cache):
+        src = _Safe(stack, self.root / "vision.safetensors")
+        names = (
+            list(src.header)
+            if self.info["variant"] == "bf16"
+            else self.info["kept"] + list(self.info["linears"])
+        )
+        for key in names:
+            cache[key] = self._read(src, key)
+            mx.eval(cache[key])
+
+    def __call__(self, image):
+        with ExitStack() as stack:
+            if self.mode == "stream":
+                src = _Safe(stack, self.root / "vision.safetensors")
+
+                def weight(name):
+                    return self._read(src, name + ".weight")
+            else:
+                cache = self.cache if self.mode == "resident" else {}
+                if not cache:
+                    self._load(stack, cache)
+
+                def weight(name):
+                    return cache[name + ".weight"]
+
+            return self._encode(image, weight)
+
+    def _encode(self, image, weight):
+        c = self.info["config"]
+
+        def norm(x, name):
+            return _norm(x, weight(name), c.get("norm_eps", 1e-5))
+
+        def linear(x, name):
+            return x @ weight(name).T
+
+        pixels = mx.array(image, dtype=mx.bfloat16).transpose(0, 2, 3, 1)
+        kernel = weight("vision_encoder.patch_conv").transpose(0, 2, 3, 1)
+        grid = mx.conv2d(pixels, kernel, stride=c["patch_size"])
+        batch, h, w, d = grid.shape
+        heads = c["num_attention_heads"]
+        x = norm(grid.reshape(batch, h * w, d), "vision_encoder.ln_pre")
+        for i in range(c["num_hidden_layers"]):
+            p = f"vision_encoder.transformer.layers.{i}."
+            z = norm(x, p + "attention_norm")
+            q, k, v = (
+                linear(z, p + "attention.w" + a)
+                .reshape(batch, h * w, heads, -1)
+                .swapaxes(1, 2)
+                for a in "qkv"
+            )
+            q, k = (_rope(a, h, w, c.get("rope_theta", 10000.0)) for a in (q, k))
+            y = mx.fast.scaled_dot_product_attention(q, k, v, scale=q.shape[-1] ** -0.5)
+            x = x + linear(y.swapaxes(1, 2).reshape(x.shape), p + "attention.wo")
+            y = norm(x, p + "ffn_norm")
+            p += "feed_forward."
+            x = x + linear(_silu(linear(y, p + "w1")) * linear(y, p + "w3"), p + "w2")
+            mx.eval(x)
+        grid = norm(x, "pre_mm_projector_norm").reshape(batch, h, w, d)
+        s = c["spatial_merge_size"]
+        nh, nw = h // s, w // s
+        grid = grid[:, : nh * s, : nw * s].reshape(batch, nh, s, nw, s, d)
+        x = grid.transpose(0, 1, 3, 5, 2, 4).reshape(batch, nh * nw, d * s * s)
+        x = linear(x, "patch_merger.merging_layer")
+        x = linear(x, "vision_language_adapter.w_in")
+        x = linear(
+            _gelu(x, c.get("projector_gelu_tanh_approximate", True)),
+            "vision_language_adapter.w_out",
+        )
+        mx.eval(x)
+        return x
+
+
+def probabilities(logits, temp, min_p):
+    """Filter relative to the largest probability, then normalize in FP32."""
+    if temp <= 0 or not 0 <= min_p <= 1:
+        raise ValueError("sampling needs positive temperature and 0 <= min_p <= 1")
+    z = (logits.astype(mx.float32) - mx.max(logits, axis=-1, keepdims=True)) / temp
+    if min_p:
+        z = mx.where(z >= math.log(min_p), z, -mx.inf)
+    return mx.softmax(z, axis=-1, precise=True)
+
+
+def _pick(logits, temp, min_p):
+    if not temp:
+        return mx.argmax(logits, axis=-1), None
+    probs = probabilities(logits, temp, min_p)
+    return mx.random.categorical(mx.log(probs)), probs
+
+
+def verify_proposals(target, proposal, drafts, uniforms):
+    """Speculative acceptance. Include the target bonus after a full match.
+
+    Target has one extra row. After the first rejection sample from the
+    normalized positive part of p-q. The correction token belongs to the next
+    block and is never inserted into either speculative cache.
+    """
+    n = len(drafts)
+    rows = mx.arange(n)
+    idx = mx.array(drafts, mx.int32)
+    q = proposal[rows, idx]
+    p = target[rows, idx]
+    rejected = uniforms * q >= p
+    count = mx.min(mx.where(rejected, rows, n))
+    diff = mx.maximum(target[count] - proposal[mx.minimum(count, n - 1)], 0)
+    weights = mx.where(count == n, target[count], diff)
+    return count, mx.random.categorical(mx.log(weights))
+
+
+class M5RuntimeMLX:
+    """One inference stream per runtime. Resident decode stays on the device."""
+
+    def __init__(
+        self,
+        tier_dir,
+        *,
+        preset="all",
+        cache_bytes=None,
+        cache_slots=None,
+        nocache=False,
+        mtp=None,
+        vision=None,
+        vision_mode="offload",
+    ):
+        root = Path(tier_dir)
+        self.meta = meta = _json(root / "manifest.json")
+        if meta["format"] != FORMAT or meta["tier"] not in MENUS or meta["smoke"]:
+            raise ValueError(
+                "expected an assembled Nano tier, not a partial stock overlay"
+            )
+        self.config = c = _config(_json(root / "params.json"))
+        if set(meta["layers"]) != {str(i) for i, _, f in c.blocks if f == "E"} or any(
+            x["rate"] not in MENUS[meta["tier"]] for x in meta["layers"].values()
+        ):
+            raise ValueError("invalid layer inventory")
+        if preset == "32gb" and preset not in meta["presets"]:
+            preset = "32gb_5090"
+        limit = (
+            meta["presets"][preset]["expert_cache_bytes"]
+            if cache_bytes is None
+            else cache_bytes
+        )
+        if limit < 0 or (cache_slots is not None and cache_slots < 0):
+            raise ValueError("negative cache capacity")
+        resident = preset == "all" and cache_bytes is None and cache_slots is None
+
+        def companion(kind, name):
+            path = Path(name)
+            if path.is_dir():
+                return path
+            return (root / meta["companions"][kind]).parent / name
+
+        with ExitStack() as stack:
+            previous = mx.set_cache_limit(256 << 20)
+            stack.callback(mx.set_cache_limit, previous)
+            self.fd = _open(stack, root / "embed_bf16/embed.bin", nocache)
+            if os.fstat(self.fd).st_size != c.vocab_size * c.dim * 2:
+                raise ValueError("wrong BF16 embedding table size")
+            self.cache = None if resident else _Arena(stack, limit, cache_slots)
+            self.target = _Decoder(stack, root, meta, c, self.cache, nocache)
+            self.mtp = None
+            if mtp is not None:
+                path = companion("mtp", mtp)
+                self.mtp = _Decoder(
+                    stack, path, _json(path / "manifest.json"), c, None, nocache, True
+                )
+            self.vision = (
+                VisionEncoder(companion("vision", vision), vision_mode)
+                if vision
+                else None
+            )
+            self._resources = stack.pop_all()
+
+    def embed(self, ids):
+        ids = np.asarray(ids, dtype=np.int64)
+        if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
+            width = self.config.dim * 2
+            raw = os.pread(self.fd, width, int(ids.item()) * width)
+            return (
+                mx.array(np.frombuffer(raw, np.uint16))
+                .view(mx.bfloat16)
+                .reshape(*ids.shape, -1)
+            )
+        unique, inverse = np.unique(ids, return_inverse=True)
+        if not unique.size or unique[0] < 0 or unique[-1] >= self.config.vocab_size:
+            raise ValueError("invalid token IDs")
+        width = self.config.dim * 2
+        raw = b"".join(os.pread(self.fd, width, int(i) * width) for i in unique)
+        if len(raw) != width * len(unique):
+            raise EOFError("incomplete embedding row")
+        data = (
+            mx.array(np.frombuffer(raw, np.uint16))
+            .view(mx.bfloat16)
+            .reshape(len(unique), -1)
+        )
+        return data[mx.array(inverse.reshape(ids.shape), mx.int32)]
+
+    def logits(self, hidden):
+        return self.target.linear(hidden.astype(mx.float32), "output")
+
+    def image_prompt(self, ids, image):
+        """Replace image placeholder IDs with the encoder's projected patches."""
+        if self.vision is None or self.config.image_token_id is None:
+            raise ValueError("a vision companion and image token ID are required")
+        ids = np.asarray(ids).reshape(1, -1)
+        positions = np.flatnonzero(ids[0] == self.config.image_token_id)
+        features = (
+            mx.concatenate([self.vision(item) for item in image], axis=1)
+            if isinstance(image, list)
+            else self.vision(image)
+        )
+        if features.shape != (1, len(positions), self.config.dim):
+            raise ValueError("expected one image placeholder per projected patch")
+        x = self.embed(ids)
+        x[0, mx.array(positions, mx.int32)] = features[0]
+        return x
+
+    def prefill(
+        self, ids, state=None, *, hidden_only=False, last_only=False, chunk_size=512
+    ):
+        ids = np.asarray(ids, dtype=np.int64)
+        if ids.ndim == 1:
+            ids = ids[None]
+        if ids.ndim != 2 or not ids.size or chunk_size <= 0:
+            raise ValueError("expected nonempty batch of token sequences")
+        # Chat prefill and replay must use the same kernel geometry at each turn.
+        spans = (
+            prompt_spans(ids[0], chunk_size=chunk_size)
+            if len(ids) == 1
+            else (
+                (j, min(ids.shape[1], j + chunk_size))
+                for j in range(0, ids.shape[1], chunk_size)
+            )
+        )
+        state = state or ModelState()
+        if state.position + ids.shape[1] > self.config.max_position_embeddings:
+            raise ValueError("context capacity exceeded")
+        chunks = []
+        for start, end in spans:
+            h = self.target.run(self.embed(ids[:, start:end]), state)
+            if last_only and end < ids.shape[1]:
+                continue
+            if last_only:
+                h = h[:, -1:]
+            out = h if hidden_only else self.logits(h)
+            mx.eval(out, state.cache)
+            chunks.append(out)
+        return (
+            chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=1)
+        ), state
+
+    def decode(self, ids, state, *, hidden_only=False):
+        return self.prefill(
+            np.asarray(ids).reshape(-1, 1), state, hidden_only=hidden_only
+        )
+
+    def draft(self, hidden, first_token, state=None, depth=None):
+        """Predict up to three continuations with the same MTP block and head."""
+        if self.mtp is None:
+            raise ValueError("load a draft companion first")
+        state = state or ModelState()
+        token = int(first_token)
+        tokens = []
+        for _ in range(self.config.mtp_depth if depth is None else depth):
+            hidden = self.mtp.draft_step(self.embed([[token]]), hidden, state)
+            token = mx.argmax(self.logits(hidden)).item()
+            tokens.append(token)
+        return tokens, state
+
+    def _verify(self, ids, state):
+        c = self.config
+        save = (c.key_dim, c.value_dim, c.kernel, c.norm_eps, c.decay_floor) == (
+            128,
+            64,
+            4,
+            1e-5,
+            None,
+        )
+        work = state.snapshot()
+        if save:
+            work.journal = {}
+        h = self.target.run(self.embed([ids]), work)
+        return h, work
+
+    def _commit(self, state, work, candidates, count, h):
+        if count != len(candidates):
+            if work.journal is None:
+                h = self.target.run(self.embed([candidates[:count]]), state)
+                return h, state
+            # The DSA caches are append-only. Rewind their logical end,
+            # and choose the GDP state and convolution window from that step.
+            work.position = state.position + count
+            for name, history in work.journal.items():
+                work.cache[name] = history[count - 1]
+        work.journal = None
+        return h[:, :count], work
+
+    def prefill_prompt(
+        self, prompt, *, prompt_cache=None, image=None, speculative=None, chunk_size=512
+    ):
+        """Return the last hidden row and independent target and draft cursors."""
+        use_mtp = self.mtp is not None if speculative is None else speculative
+        if not len(prompt) or len(prompt) > self.config.max_position_embeddings:
+            raise ValueError("invalid prompt length")
+        if use_mtp and self.mtp is None:
+            raise ValueError("no MTP companion loaded")
+        # Image token IDs alone do not identify their projected embeddings.
+        if image is not None:
+            prompt_cache = None
+        cached, snapshot = 0, None
+        if prompt_cache is not None:
+            cached, snapshot = prompt_cache.match(prompt, (self, use_mtp, chunk_size))
+        if snapshot is None:
+            state, draft, last = ModelState(), ModelState(), None
+        else:
+            state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
+            last = snapshot.hidden
+        features = self.image_prompt(prompt, image) if image is not None else None
+        for start, end in prompt_spans(prompt, cached, chunk_size):
+            x = (
+                self.embed([prompt[start:end]])
+                if features is None
+                else features[:, start:end]
+            )
+            h = self.target.run(x, state)
+            if use_mtp:
+                # The first unseen token follows the final *cached* target row.
+                if last is not None:
+                    self.mtp.draft_step(
+                        x, mx.concatenate([last, h[:, :-1]], axis=1), draft
+                    )
+                elif end > 1:
+                    self.mtp.draft_step(x[:, 1:], h[:, :-1], draft)
+            last = mx.array(h[:, -1:])
+            mx.eval(last, state.cache, draft.cache)
+        if prompt_cache is not None and cached < len(prompt):
+            prompt_cache.store(prompt, Prefix(state.snapshot(), last, draft.snapshot()))
+        return last, state, draft, cached
+
+    def generate(
+        self,
+        prompt,
+        max_tokens,
+        *,
+        eos_id=None,
+        image=None,
+        temp=0.0,
+        min_p=0.005,
+        speculative=None,
+        seed=None,
+        prompt_cache=None,
+        chunk_size=512,
+    ):
+        """Yield generated IDs. Greedy and sampled verification share the same state cursor."""
+        if temp < 0 or not math.isfinite(temp) or not 0 <= min_p <= 1:
+            raise ValueError("expected finite temperature >= 0 and 0 <= min_p <= 1")
+        use_mtp = self.mtp is not None if speculative is None else speculative
+        if use_mtp and self.mtp is None:
+            raise ValueError("no MTP companion loaded")
+        prompt = np.asarray(prompt, dtype=np.int64).reshape(-1)
+        self.stats = stats = GenerationStats(prompt_tokens=len(prompt))
+        remaining = min(max_tokens, self.config.max_position_embeddings - len(prompt))
+        if remaining <= 0:
+            return
+        start = time.perf_counter()
+        if temp and seed is not None:
+            mx.random.seed(seed % (1 << 64))
+        h, state, draft_state, stats.cached_tokens = self.prefill_prompt(
+            prompt,
+            prompt_cache=prompt_cache,
+            speculative=use_mtp,
+            image=image,
+            chunk_size=chunk_size,
+        )
+        root, _ = _pick(self.logits(h), temp, min_p)
+        mx.eval(root, draft_state.cache)
+        token = int(root.item())
+        stats.prefill_seconds = time.perf_counter() - start
+        stats.generated = 1
+        remaining -= 1
+        yield token
+        while remaining and token != eos_id:
+            start = time.perf_counter()
+            if not use_mtp or remaining == 1:
+                # Single fence after the selected token AND the updated cache.
+                h = self.target.run(self.embed([[token]]), state)
+                choice, _ = _pick(self.logits(h), temp, min_p)
+                mx.eval(choice, state.cache)
+                produced = [int(choice.item())]
+            else:
+                depth = min(remaining - 1, self.config.mtp_depth)
+                mark = draft_state.position
+                guesses, proposal = [], []
+                z = h
+                for _ in range(depth):
+                    previous = guesses[-1] if guesses else token
+                    z = self.mtp.draft_step(self.embed([[previous]]), z, draft_state)
+                    choice, dist = _pick(self.logits(z)[0, 0], temp, min_p)
+                    mx.eval(choice, draft_state.cache)
+                    guesses.append(int(choice.item()))
+                    if temp:
+                        proposal.append(dist)
+                candidates = [token, *guesses]
+                check, work = self._verify(candidates, state)
+                logits = self.logits(check)[0]
+                if not temp:
+                    winners = mx.argmax(logits, axis=-1)
+                    mx.eval(winners, work.cache)
+                    predictions = winners.tolist()
+                    accepted = next(
+                        (i for i, g in enumerate(guesses) if g != predictions[i]), depth
+                    )
+                    bonus = predictions[accepted]
+                else:
+                    count, choice = verify_proposals(
+                        probabilities(logits, temp, min_p),
+                        mx.stack(proposal),
+                        guesses,
+                        mx.random.uniform(shape=(depth,)),
+                    )
+                    mx.eval(count, choice, work.cache)
+                    accepted, bonus = int(count.item()), int(choice.item())
+                stats.blocks += 1
+                stats.proposed += depth
+                stats.accepted += accepted
+                check, state = self._commit(
+                    state, work, candidates, accepted + 1, check
+                )
+                # Root used the true preceding hidden state. Replace later
+                # draft entries with accepted tokens and true target states.
+                draft_state.position = mark + 1
+                if accepted:
+                    self.mtp.draft_step(
+                        self.embed([guesses[:accepted]]),
+                        check[:, :accepted],
+                        draft_state,
+                    )
+                h = check[:, -1:]
+                produced = guesses[:accepted] + [bonus]
+            stats.decode_seconds += time.perf_counter() - start
+            for token in produced:
+                stats.generated += 1
+                remaining -= 1
+                yield token
+                if token == eos_id or not remaining:
+                    return
+
+    def telemetry(self):
+        info = memory_report()
+        if self.cache is not None:
+            info["prefetch"] = self.cache.stats()
+        return info
+
+    def close(self):
+        self._resources.close()
+        self.target = self.mtp = self.vision = self.cache = self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def load_tier(tier_dir, *, mtp=None, mtp_variant="mtp_rtr2", **kwargs):
+    if mtp and Path(mtp).is_dir() and not (Path(mtp) / "dense.safetensors").is_file():
+        from .bundle import resolve_mtp
+
+        mtp = resolve_mtp(mtp, mtp_variant)
+    return M5RuntimeMLX(tier_dir, mtp=mtp, **kwargs)

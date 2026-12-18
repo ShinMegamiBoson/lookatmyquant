@@ -40,6 +40,8 @@ from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .adaptive import COMPACT_MODE, generate_adaptive
 from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
+from .mistral5.bundle import add_args as add_nano_args
+from .mistral5.bundle import resolve_nano
 from .runtime import (
     Chunk,
     GenerationResult,
@@ -57,8 +59,10 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
     parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for automaton, Qwen4, stacked Inkling or CUDA sampling")
+    parser.add_argument("--seed", type=int, help="random seed for Nano, Qwen4, stacked Inkling, automaton or CUDA sampling")
     add_drafter_args(parser)
+    add_nano_args(parser)
+    parser.add_argument("--reasoning-effort", "--effort", default="low", help="Nano reasoning effort (low, high, max)")
     add_automaton_profile_arg(parser)
     add_lora_args(parser)
     parser.add_argument(
@@ -71,13 +75,13 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         "--block-size", type=int, help="MLX draft block size (8 or 16)"
     )
     parser.add_argument(
-        "--max-tokens",
+        "--max-tokens", "-n",
         type=int,
         default=default_max_tokens,
         help="maximum tokens to generate",
     )
     parser.add_argument(
-        "--temp", type=float, default=0.0, help="sampling temperature (0.0 for greedy)"
+        "--temp", "--temperature", type=float, default=0.0, help="sampling temperature (0.0 for greedy)"
     )
     parser.add_argument(
         "--top-p",
@@ -142,7 +146,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         help="disable adaptive serial fallback when drafter acceptance drops",
     )
     parser.add_argument(
-        "--stats",
+        "--stats", "--bench",
         action="store_true",
         help="print throughput and acceptance statistics to stderr",
     )
@@ -186,6 +190,10 @@ def _format_stats(last) -> str:
         parts.append(f"fallback={retry['fallback']} ({retry['reason']})")
         if "detail" in retry:
             parts.append(retry["detail"])
+    if "cached_tokens" in stats:
+        parts.append(f"cached={stats['cached_tokens']}")
+        if stats.get("proposed"):
+            parts.append(f"accepted={stats['accepted']}/{stats['proposed']}")
     if stats.get("automaton"):
         parts.append(f"automaton={stats['automaton']['profile']}")
     if stats.get("global_kv_mode") not in (None, "fp16"):
@@ -224,12 +232,22 @@ def _mlx_session(args: argparse.Namespace):
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
-    prompt = args.prompt
+    prompt = args.prompt if args.prompt is not None else getattr(args, "text", None)
     if prompt is None or prompt == "-":
         if sys.stdin.isatty() and prompt is None:
             print("error: pass -p/--prompt or pipe input on stdin", file=sys.stderr)
             return 2
         prompt = sys.stdin.read()
+
+    path = resolve_nano(args.model, args.revision)
+    if path is not None:
+        from .mistral5.session import NanoSession
+
+        messages = [{"role": "user", "content": prompt}]
+        if args.system:
+            messages.insert(0, {"role": "system", "content": args.system})
+        with closing(NanoSession(path, args)) as session:
+            return _write_generation(args, session.stream_cli(messages, prompt=prompt))
 
     if getattr(args, "retry_full_context", False):
         result = generate_adaptive(
@@ -380,6 +398,7 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk | Generat
             "prompt_tps": round(result.prompt_tps, 2),
             "generation_tps": round(result.generation_tps, 2),
             "finish_reason": result.finish_reason,
+            **({"cached_tokens": result.stats["cached_tokens"]} if result.stats and "cached_tokens" in result.stats else {}),
             "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
             **({"automaton": result.stats["automaton"]} if result.stats and "automaton" in result.stats else {}),
             **({"vision_stats": result.stats["vision_stats"]} if result.stats and "vision_stats" in result.stats else {}),
@@ -394,6 +413,12 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk | Generat
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
+    path = resolve_nano(args.model, args.revision)
+    if path is not None:
+        from .mistral5.session import NanoSession
+
+        with closing(NanoSession(path, args)) as session:
+            return _chat_loop(args, session.stream_cli, session.clear)
     if args.device != "mlx":
         with _cuda_session(args) as (tokenizer, stream):
             def chat(messages):
@@ -451,7 +476,10 @@ def _chat_loop(args: argparse.Namespace, stream_chat: Callable, reset=None) -> i
         sys.stdout.flush()
         if args.stats and last is not None:
             print(f"[{_format_stats(last)}]", file=sys.stderr)
-        messages.append({"role": "assistant", "content": "".join(parts)})
+        answer = "".join(parts)
+        if last is not None and last.stats:
+            answer = last.stats.get("assistant_content", answer)
+        messages.append({"role": "assistant", "content": answer})
     return 0
 
 
@@ -610,12 +638,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run LookAtMyQuant quantized models on Apple silicon or NVIDIA CUDA.",
     )
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("run", help="run DeepSeek-V4.1-Flash-1214")
     sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
     sub.add_parser("download", help="download a DeepSeek tier and its companion tables")
 
-    p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
+    p_gen = sub.add_parser("generate", aliases=["run"], help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
+    p_gen.add_argument("text", nargs="?", help="prompt text")
     p_gen.add_argument(
         "--retry-full-context", action="store_true",
         help=f"buffer {COMPACT_MODE} on Qwen3.5 or Gemma 4 and retry once with full attention "
@@ -643,10 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("chat", help="interactive multi-turn chat on MLX or CUDA")
     _add_runtime_args(p_chat, default_max_tokens=512)
+    p_chat.add_argument("--prompt-cache", type=int, help="Nano prompt snapshots to retain (default 4)")
     p_chat.set_defaults(func=_cmd_chat)
 
     p_info = sub.add_parser(
-        "info",
+        "info", aliases=["inspect"],
         help="inspect a packed model's format and architecture without loading weights",
     )
     p_info.add_argument("model", help="local model directory or Hugging Face repo ID")
@@ -752,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
         return result
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in ("generate", "chat"):
+    if args.command in ("generate", "run", "chat"):
         _validate_generate(args, parser)
     try:
         return int(args.func(args))

@@ -1,0 +1,218 @@
+"""One tokenizer, decoder and local prefix cache per CLI or server session."""
+
+import codecs
+import json
+import time
+from contextlib import closing
+
+from .bundle import load_model
+from .cache import PromptCache
+from .tokenizer import OutputParser, Tekken
+
+
+class NanoSession:
+    def __init__(self, path, args):
+        self.args = args
+        if getattr(args, "prompt_cache_dir", None):
+            raise ValueError("Nano supports in-memory prompt snapshots only")
+        count = getattr(args, "prompt_cache", None)
+        count = 4 if count is None else count
+        budget = getattr(args, "prompt_cache_gb", 1.0)
+        self.cache = (
+            PromptCache(count, int(budget * (1 << 30)))
+            if (count and budget and not getattr(args, "no_prefix_cache", False))
+            else None
+        )
+        params = json.loads((path / "params.json").read_bytes())
+        self.vision_config = params.get("vision_encoder")
+        self.context = getattr(args, "context", params["max_position_embeddings"])
+        if self.context > params["max_position_embeddings"]:
+            raise ValueError("context exceeds the model limit")
+        self.chunk_size = args.prefill_chunk if (args.prefill_chunk or 0) > 0 else 512
+        self.tok = Tekken(path)
+        self.model = load_model(path, args)
+
+    def clear(self):
+        if self.cache:
+            self.cache.clear()
+
+    def close(self):
+        self.clear()
+        self.model.close()
+
+    def encode(self, messages, effort, sources=(), *, public_only=False):
+        grids, pixels = [], []
+        if sources:
+            from .vision import prepare_image
+
+            if self.model.vision is None or self.vision_config is None:
+                raise ValueError(
+                    "image input requires a Pixtral companion (--vision auto or a local path)"
+                )
+            for source in sources:
+                ids, image = prepare_image(
+                    source, self.vision_config, public_only=public_only
+                )
+                grids.append(ids)
+                pixels.append(image)
+        return self.tok.chat(messages, effort, image_tokens=grids), pixels or None
+
+    def prepare(self, req):
+        from ..server import RequestError, _number, normalize_messages
+
+        images = []
+        messages = normalize_messages(req.get("messages"), images=images)
+        if req.get("tools") or any(m.get("tool_calls") for m in messages):
+            raise RequestError(
+                400, "Nano supports system, user and assistant text or image turns"
+            )
+        if _number(req, "top_p", 1.0, low=0, high=1) != 1 or _number(
+            req, "top_k", 0, low=0, integer=True
+        ):
+            raise RequestError(400, "Nano supports temperature and min_p sampling")
+        effort = req.get("reasoning_effort")
+        if effort is None:
+            effort = self.args.reasoning_effort
+        if getattr(self.args, "no_thinking", False):
+            effort = "low"
+        try:
+            ids, pixels = self.encode(
+                messages,
+                effort,
+                images,
+                public_only=req.get("_remote_image_client", False),
+            )
+        except (ValueError, OSError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        if len(ids) >= self.context:
+            raise RequestError(
+                400, "request exceeds context", "exceed_context_size_error"
+            )
+        limit = _number(req, "max_completion_tokens", None, low=1, integer=True)
+        if limit is None:
+            limit = _number(
+                req, "max_tokens", self.args.max_tokens, low=1, integer=True
+            )
+        return {
+            "ids": ids,
+            "image": pixels,
+            "max_tokens": min(self.context - len(ids), limit),
+            "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
+            "min_p": _number(req, "min_p", self.args.min_p, low=0, high=1),
+            "seed": _number(
+                req,
+                "seed",
+                self.args.seed,
+                low=-(1 << 63),
+                high=(1 << 64) - 1,
+                integer=True,
+            ),
+            "use_cache": req.get("cache_prompt", True) is not False,
+        }
+
+    def tokens(self, ids, *, use_cache=True, **options):
+        return self.model.generate(
+            ids,
+            **options,
+            eos_id=self.tok.eos,
+            chunk_size=self.chunk_size,
+            prompt_cache=self.cache if use_cache else None,
+        )
+
+    def run(self, job, emit, gone):
+        from ..server import ClientGone
+
+        if gone():
+            raise ClientGone()
+        parser = OutputParser(self.tok)
+        count, finish = 0, "length"
+        with closing(self.tokens(**job)) as tokens:
+            for count, token in enumerate(tokens, 1):
+                if gone():
+                    raise ClientGone()
+                for event in parser.feed(token):
+                    emit(*event)
+                if token == self.tok.eos:
+                    finish = "stop"
+                    break
+        for event in parser.feed(self.tok.eos):
+            emit(*event)
+        n = len(job["ids"])
+        return {
+            "prompt_tokens": n,
+            "completion_tokens": count,
+            "total_tokens": n + count,
+            "prompt_tokens_details": {"cached_tokens": self.model.stats.cached_tokens},
+            "completion_tokens_details": {"reasoning_tokens": parser.thinking_tokens},
+        }, finish
+
+    def stream_cli(self, messages, *, prompt=None):
+        from ..runtime import Chunk
+
+        args = self.args
+        if getattr(args, "raw", False):
+            if args.image:
+                raise ValueError("--image requires chat formatting")
+            ids, pixels = self.tok.encode(prompt), None
+        else:
+            images = getattr(args, "image", None)
+            if images:
+                from ..vision_common import IMAGE_PLACEHOLDER
+
+                messages = [
+                    *messages[:-1],
+                    dict(
+                        messages[-1], content=IMAGE_PLACEHOLDER * len(images) + prompt
+                    ),
+                ]
+            ids, pixels = self.encode(messages, args.reasoning_effort, images)
+        if not ids or len(ids) >= self.context:
+            raise ValueError("prompt must be nonempty and fit the model context")
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        start = time.perf_counter()
+        history = [] if args.command == "chat" else None
+        finish = "length"
+        with closing(
+            self.tokens(
+                ids,
+                image=pixels,
+                max_tokens=min(args.max_tokens, self.context - len(ids)),
+                temp=args.temp,
+                min_p=args.min_p,
+                seed=args.seed,
+            )
+        ) as tokens:
+            for token in tokens:
+                if token == self.tok.eos:
+                    finish = "stop"
+                    break
+                if history is not None:
+                    history.append(token)
+                yield Chunk(
+                    text=decoder.decode(self.tok.chunk(token)), token_ids=[token]
+                )
+        stats = self.model.stats
+        elapsed = time.perf_counter() - start - stats.prefill_seconds
+        yield Chunk(
+            text=decoder.decode(b"", final=True),
+            finish_reason=finish,
+            prompt_tokens=len(ids),
+            generation_tokens=stats.generated,
+            prompt_tps=(len(ids) - stats.cached_tokens)
+            / max(stats.prefill_seconds, 1e-9),
+            generation_tps=max(0, stats.generated - 1) / max(elapsed, 1e-9),
+            tokens_per_check=(1 + stats.accepted / stats.blocks)
+            if stats.blocks
+            else None,
+            stats={
+                "cached_tokens": stats.cached_tokens,
+                "memory_preset": args.preset,
+                "accepted": stats.accepted,
+                "proposed": stats.proposed,
+                **(
+                    {"assistant_content": self.tok.parse(history).final}
+                    if history is not None
+                    else {}
+                ),
+            },
+        )

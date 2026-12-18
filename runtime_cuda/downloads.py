@@ -112,6 +112,8 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
         weight_name = DRAFTER_WEIGHTS.get(size, "mtp_4bit.safetensors")
     deepseek = repo in CATALOG.values()
     patterns = ("*.json", weight_name or "*.safetensors") if drafter else MODEL_FILES
+    if any(f.rfilename == "codebooks.pt" or f.rfilename.endswith("/codebooks.pt") for f in info.siblings):
+        patterns = (*MODEL_FILES, "codebooks.pt", "*/codebooks.pt", "LICENSE.md")
     if deepseek:
         patterns = ("*",)
     files = [f for f in info.siblings if any(fnmatch(f.rfilename, pattern) for pattern in patterns)]

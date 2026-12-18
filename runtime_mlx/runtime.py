@@ -87,7 +87,7 @@ def resolve_path(path_or_repo: str | Path) -> Path:
     if spec.count("/") == 1 and not spec.startswith((".", "/", "~")):
         from huggingface_hub import snapshot_download
 
-        return Path(snapshot_download(repo_id=spec))
+        return Path(snapshot_download(repo_id=spec, ignore_patterns=["README.md", ".gitattributes"]))
     raise FileNotFoundError(f"model path does not exist: {path_or_repo}")
 
 
@@ -99,6 +99,9 @@ def detect_format(path: str | Path) -> str:
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
+        from .mistral5 import FORMAT as NANO_FORMAT
+        if mfmt == NANO_FORMAT:
+            return NANO_FORMAT
         from deepseek_v41.codecs import FORMAT
         if mfmt == FORMAT:
             return FORMAT
