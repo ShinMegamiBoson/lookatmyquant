@@ -99,9 +99,9 @@ def detect_format(path: str | Path) -> str:
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
-        from .mistral5 import FORMAT as NANO_FORMAT
-        if mfmt == NANO_FORMAT:
-            return NANO_FORMAT
+        from .mistral5 import FORMATS as NANO_FORMATS
+        if mfmt in NANO_FORMATS and "variants" not in manifest:
+            return mfmt
         from deepseek_v41.codecs import FORMAT
         if mfmt == FORMAT:
             return FORMAT
@@ -201,9 +201,9 @@ def _with_adapter(pair, adapter, adapter_q8):
 
 
 def _check_load_format(fmt, global_kv):
-    from .mistral5 import FORMAT as NANO_FORMAT
+    from .mistral5 import FORMATS as NANO_FORMATS
 
-    if fmt == NANO_FORMAT:
+    if fmt in NANO_FORMATS:
         raise ValueError("Mistral 5 Nano requires runtime_mlx.mistral5.load_tier() or the Nano CLI")
     if is_bounded_kv_mode(global_kv) and fmt not in ("opgraph-packed-1", "lamq"):
         raise ValueError("bounded and bounded_recall require opgraph-packed-1 (Qwen3.5) or lamq (Gemma 4) on MLX")

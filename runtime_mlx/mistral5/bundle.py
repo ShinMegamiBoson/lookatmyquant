@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from . import FORMAT, MAC_PRESET, PRESETS, VARIANTS
+from . import FORMATS, MAC_PRESET, PRESETS, VARIANTS
 
 REPO_PREFIX = "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-"
 MTP_REPO = REPO_PREFIX + "mtp"
@@ -61,7 +61,7 @@ def is_nano(path):
     if not manifest.is_file():
         return False
     data = json.loads(manifest.read_bytes())
-    return data.get("format") == FORMAT and "variants" not in data
+    return data.get("format") in FORMATS and "variants" not in data
 
 
 def resolve_nano(source, revision=None):

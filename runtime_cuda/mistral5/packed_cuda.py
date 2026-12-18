@@ -1,9 +1,9 @@
 """Direct packed projections share format dispatch and rotation with graph replay."""
 
 from . import triton_kernels as kernels
-from .triton_kernels import _offsets
+from .triton_kernels import MixedBank, _offsets
 
-__all__ = ["_offsets", "dense", "routed"]
+__all__ = ["MixedBank", "_offsets", "dense", "routed"]
 
 
 def dense(x, p, table, head=False):

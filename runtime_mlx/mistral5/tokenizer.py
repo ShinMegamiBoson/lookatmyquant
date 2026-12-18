@@ -8,8 +8,6 @@ from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
-import regex
-
 
 @dataclass(frozen=True)
 class Completion:
@@ -23,6 +21,8 @@ class Tekken:
     """Byte-pair encoding with the pattern, merge ranks and IDs in tekken.json."""
 
     def __init__(self, path):
+        import regex
+
         path = Path(path)
         self.path = path / "tekken.json" if path.is_dir() else path
         data = json.loads(self.path.read_bytes())

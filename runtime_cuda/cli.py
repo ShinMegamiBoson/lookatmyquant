@@ -335,6 +335,18 @@ def benchmark_result(args):
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         raise ValueError("--seed must be a 64-bit integer")
+    from runtime_mlx.mistral5.bundle import resolve_nano
+
+    path = resolve_nano(args.model, args.revision)
+    if path is not None:
+        from runtime_mlx.mistral5.session import NanoSession
+
+        started = time.perf_counter()
+        options = argparse.Namespace(**vars(args), temp=args.temperature)
+        with closing(NanoSession(path, options)) as session:
+            return session.benchmark(time.perf_counter() - started)
+    if getattr(args, "image", None):
+        raise ValueError("--image benchmarking requires a Nano model")
     if args.device == "mlx":
         return _mlx_benchmark_result(args)
     from . import eos_ids, load_drafter, open_model, stream_tokens
@@ -360,6 +372,8 @@ def benchmark_result(args):
 
 
 def benchmark(args):
+    if getattr(args, "command", None) == "bench" and args.tokens is None and args.prompt is None:
+        args.prompt = args.text or "What is 17 times 23?"
     if args.check_telemetry:
         if args.device == "mlx":
             raise ValueError("--check-telemetry requires an NVIDIA CUDA device")
@@ -397,18 +411,30 @@ def telemetry(args):
     return 0 if result["valid"] else 2
 
 
-def add_benchmark_command(sub):
-    bench = sub.add_parser("benchmark", help="report token IDs and generation timing on CUDA or MLX")
+def add_benchmark_command(sub, *, bench_device="cuda"):
+    from runtime_mlx.mistral5.bundle import add_args as add_nano_args
+
+    for name in ("benchmark", "bench"):
+        bench = sub.add_parser(name, help="report token IDs and generation timing on CUDA or MLX")
+        _benchmark_args(bench, name == "bench", bench_device)
+        add_nano_args(bench)
+        add_vision_args(bench)
+        bench.add_argument("--image", action="append", metavar="SOURCE", help="Nano image prompt (repeat for multiple images)")
+
+
+def _benchmark_args(bench, short, bench_device):
     bench.add_argument("model")
-    prompt = bench.add_mutually_exclusive_group(required=True)
-    prompt.add_argument("--prompt")
+    prompt = bench.add_mutually_exclusive_group(required=not short)
+    prompt.add_argument("-p", "--prompt")
+    if short:
+        prompt.add_argument("text", nargs="?")
     prompt.add_argument("--tokens", type=int, nargs="+")
-    bench.add_argument("--device", default="cuda", help="cuda (default), cuda:N, or mlx on Apple silicon")
+    bench.add_argument("--device", default=bench_device if short else "cuda", help="cuda, cuda:N, or mlx on Apple silicon")
     bench.add_argument("--engine", choices=("auto", "native", "triton"), default="auto")
     bench.add_argument("--revision")
-    bench.add_argument("--max-tokens", type=int, default=32)
+    bench.add_argument("--max-tokens", "-n", type=int, default=32)
     bench.add_argument("--reasoning-effort", default="none")
-    bench.add_argument("--temperature", type=float, default=0.)
+    bench.add_argument("--temperature", "--temp", type=float, default=0.)
     bench.add_argument("--top-p", type=float, default=1.0, help="nucleus sampling probability")
     bench.add_argument("--top-k", type=int, default=0, help="sampling vocabulary limit (0 uses all tokens)")
     bench.add_argument("--seed", type=int)
@@ -426,7 +452,10 @@ def add_benchmark_command(sub):
     add_qwen4_args(bench)
     add_stacked_args(bench)
     bench.add_argument("--check-telemetry", action="store_true")
-    bench.add_argument("--json", type=Path)
+    if short:
+        bench.add_argument("--json", nargs="?", type=Path)
+    else:
+        bench.add_argument("--json", type=Path)
     bench.set_defaults(func=benchmark)
 
 
@@ -445,7 +474,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m runtime_cuda")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run", help="generate text from a prompt or stdin")
-    sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
     for name, description in (("generate", "generate text"), ("chat", "interactive multi-turn chat"),
                               ("serve", "start an HTTP server")):
         sub.add_parser(name, help=description)

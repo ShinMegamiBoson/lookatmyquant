@@ -8,7 +8,13 @@ from random import Random
 
 import torch
 
-from runtime_mlx.mistral5.cache import GenerationStats, Prefix, prompt_spans
+from runtime_mlx.mistral5.cache import (
+    MIXER_CHUNK,
+    GenerationStats,
+    Prefix,
+    prefill_window,
+    prompt_spans,
+)
 
 from .cuda_graph import BatchState, FastDecodeEngine, Sequence
 from .mtp import VERIFY_K, SpecDecoder, load_mtp, sample_logits
@@ -83,7 +89,8 @@ class M5RuntimeCUDA:
                 draft.state.restore_prefix(snapshot.draft)
             last = snapshot.hidden
         features = self.image_prompt(prompt, image) if image is not None else None
-        for start, end in prompt_spans(prompt, cached, chunk_size):
+        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
+        for start, end in prompt_spans(prompt, cached, prefill_window(chunk_size)):
             state.visible = end
             x = (
                 self.model.embed(torch.as_tensor(prompt[start:end])[None])
@@ -199,6 +206,7 @@ def load_tier(
     *,
     device="cuda",
     preset="all",
+    cache_bytes=None,
     mtp=None,
     mtp_variant="mtp_rtr2",
     vision=None,
@@ -207,7 +215,9 @@ def load_tier(
     if str(device).startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
     with torch.cuda.device(device) if str(device).startswith("cuda") else nullcontext():
-        model = M5PackedRuntime(path, device=device, preset=preset)
+        model = M5PackedRuntime(
+            path, device=device, preset=preset, cache_bytes=cache_bytes
+        )
         try:
             head = load_mtp(model, mtp_variant, mtp) if mtp else None
             return M5RuntimeCUDA(

@@ -638,7 +638,6 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run LookAtMyQuant quantized models on Apple silicon or NVIDIA CUDA.",
     )
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("bench", help="measure DeepSeek prefill and decoding speed")
     sub.add_parser("download", help="download a DeepSeek tier and its companion tables")
 
     p_gen = sub.add_parser("generate", aliases=["run"], help="generate text from a prompt or stdin")
@@ -713,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_serve_args(p_serve)
     p_serve.set_defaults(func=serve)
 
-    add_benchmark_command(sub)
+    add_benchmark_command(sub, bench_device="mlx" if platform.system() == "Darwin" else "cuda")
     return ap
 
 

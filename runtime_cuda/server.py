@@ -4,8 +4,8 @@ import threading
 from contextlib import ExitStack, closing
 
 from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
-from runtime_mlx.mistral5 import FORMAT as NANO_FORMAT
 from runtime_mlx.mistral5.bundle import resolve_nano
+from runtime_mlx.runtime import detect_format
 from runtime_mlx.server import (
     EFFORTS,
     SPECIAL,
@@ -38,7 +38,7 @@ class Engine:
             if path is not None:
                 from runtime_mlx.mistral5.session import NanoSession
 
-                self.fmt = NANO_FORMAT
+                self.fmt = detect_format(path)
                 self.nano = self.stack.enter_context(closing(NanoSession(path, args)))
                 self.tokenizer = self.nano.tok
                 return

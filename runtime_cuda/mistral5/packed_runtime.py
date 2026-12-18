@@ -4,18 +4,25 @@ import hashlib
 import json
 from collections import OrderedDict
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
+from weakref import WeakSet
 
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
 
+from runtime_mlx.mistral5 import MIXED_FORMAT
+from runtime_mlx.mistral5.layout import validate_books, validate_layers
+
 from . import codecs as codec
-from . import packed_cuda as kernels
+from . import triton_kernels as kernels
 from .arch import Mistral5NanoModel, clamped_relu2, fp8_round
 from .disk_stores import ChunkedFileReader, DiskEmbeddingStore
 from .kernels import cuda_delta
 from .pack_layers import config, expert_path, load_pt, packed_matrix, raw, verify_tier
+from .packed_cuda import routed
 
 
 class ExpertCache:
@@ -90,16 +97,29 @@ class ExpertBank:
             cache,
         )
         self.rates, self.slabs, self.pending = {}, {}, {}
+        self.single_route = replace(c, top_k=1)
         self.transfer = (
             torch.cuda.Stream(device)
             if cache is not None and device.type == "cuda"
             else None
         )
+        self.mixed = None
+        self.rate_ids = {}
+        if meta["format"] == MIXED_FORMAT:
+            validate_books(tables)
+            self.mixed = kernels.MixedBank(c, tables)
+            sizes = [meta["expert_record_bytes"][r] for r in meta["expert_rate_table"]]
         for key, layer in meta["layers"].items():
-            i, rate = int(key), layer["rate"]
-            size = codec.expert_bytes(c.latent, c.expert_hidden, rate)
+            i = int(key)
+            if self.mixed:
+                rates = self.rates[i] = layer["expert_rate_ids"]
+                offsets = layer["expert_offsets"]
+                shape = (offsets[-1] + sizes[rates[-1]],)
+            else:
+                rate = self.rates[i] = layer["rate"]
+                shape = (c.experts, codec.expert_bytes(c.latent, c.expert_hidden, rate))
             host = ChunkedFileReader.load(
-                root / expert_path(i), torch.empty(c.experts, size, dtype=torch.uint8)
+                root / expert_path(i), torch.empty(shape, dtype=torch.uint8)
             )
             # Hash the buffer we just filled, avoiding a second read of every bank.
             if (
@@ -108,16 +128,39 @@ class ExpertBank:
                 != meta["files"][expert_path(i)]["sha256"]
             ):
                 raise ValueError(f"SHA-256 mismatch for layer {i}")
-            self.rates[i] = rate
+            if self.mixed:
+                self.rate_ids[i] = torch.tensor(rates, dtype=torch.uint8, device=device)
             if cache is None:
-                self.slabs[i] = host.to(device)
+                self.slabs[i] = (
+                    (
+                        host.to(device),
+                        torch.tensor(offsets, dtype=torch.int64, device=device),
+                        self.rate_ids[i],
+                    )
+                    if self.mixed
+                    else host.to(device)
+                )
             else:
-                for e, record in enumerate(host):
-                    cache.seed((i, e), record)
+                # CUDA's caching allocator reuses blocks on the allocating
+                # stream. Allocate seeds where all later replacements live.
+                with (
+                    torch.cuda.stream(self.transfer) if self.transfer else nullcontext()
+                ):
+                    for e in range(c.experts):
+                        if self.mixed:
+                            pos = offsets[e]
+                            record = host[pos : pos + sizes[rates[e]]]
+                        else:
+                            record = host[e]
+                        cache.seed((i, e), record)
 
     def close(self):
         if self.transfer is not None:
             self.transfer.synchronize()
+            if self.device.type == "cuda":
+                self.transfer = None
+        self.mixed = None
+        self.rate_ids.clear()
         self.pending.clear()
         self.slabs.clear()
         if self.cache is not None:
@@ -126,10 +169,42 @@ class ExpertBank:
             self.cache.used = 0
             self.cache = None
 
+    def compact(self, i, active):
+        if self.mixed is None:
+            return torch.stack(list(active.values()))
+        offsets = []
+        pos = 0
+        for record in active.values():
+            offsets.append(pos)
+            pos += record.nbytes
+
+        def send(values, dtype):
+            return torch.tensor(
+                values, dtype=dtype, pin_memory=self.transfer is not None
+            ).to(self.device, non_blocking=True)
+
+        return (
+            torch.cat(list(active.values())),
+            send(offsets, torch.int64),
+            send([self.rates[i][e] for e in active], torch.uint8),
+        )
+
     def prefetch(self, prefix, ids, weights):
         """The shortcut router runs before the GDP/DSA mixer, so its IDs are final."""
         i = int(prefix.split(".")[1])
         if i not in self.rates:
+            return
+        if ids.size(-2) >= 5:
+            # Collect route IDs while the independent mixer runs.
+            if self.transfer is None:
+                self.pending[i] = ids, None
+            else:
+                ticket = torch.empty_like(ids, device="cpu", pin_memory=True)
+                ticket.copy_(ids, non_blocking=True)
+                self.pending[i] = (
+                    ticket,
+                    torch.cuda.current_stream(self.device).record_event(),
+                )
             return
         # Replay in token-major order, including duplicates. A tiny cache may
         # evict a requested record before the mixer finishes. Keep the live batch
@@ -142,9 +217,8 @@ class ExpertBank:
             active = {}
             for e in sequence:
                 active[e] = self.cache.access((i, e))
-            keys = sorted(active)
-            records = torch.stack([active[e] for e in keys])
-            ordinal = {key: j for j, key in enumerate(keys)}
+            records = self.compact(i, active)
+            ordinal = {key: j for j, key in enumerate(active)}
             index = torch.tensor(
                 [ordinal[e] for e in sequence],
                 dtype=torch.long,
@@ -153,17 +227,131 @@ class ExpertBank:
             remap = index.to(self.device, non_blocking=True).view_as(ids)
             self.pending[i] = records, remap
 
+    def prefill(self, i, x, ids):
+        """Queue each missing record once, without disturbing decode addresses.
+
+        Keep the existing hot tensors in place. A pair of byte buffers holds
+        only the current and following batches of cold records. The copy stream
+        waits for a batch's last reader before overwriting its buffer.
+        """
+        cache, stream, c = self.cache, self.transfer, self.c
+        ticket, ready = self.pending.pop(i)
+        if ready is not None:
+            ready.synchronize()
+        sorted_ids, order = ticket.flatten().sort()
+        experts, counts = sorted_ids.unique_consecutive(return_counts=True)
+        batches, batch = [], {}
+        start = end = used = 0
+        for e, count in zip(experts.tolist(), counts.tolist(), strict=True):
+            key = i, e
+            cold = key not in cache.hot
+            record = cache.cold[key] if cold else cache.hot[key]
+            size = record.nbytes if cold else 0
+            if batch and (used + size > 96 << 20 or end + count - start > 4096):
+                batches.append((batch, start, end, used))
+                batch, start, used = {}, end, 0
+            batch[e] = record
+            used += size
+            end += count
+            cache.hits += count - int(cold)
+            cache.misses += int(cold)
+            cache.transferred += size
+        batches.append((batch, start, end, used))
+        out = x.new_empty(ids.numel(), c.latent)
+        current = torch.cuda.current_stream(self.device) if stream else None
+        if stream:
+            stream.wait_stream(current)
+            # Match the resident GEMM shape. Rotating after repeating
+            # tokens changes FP32 reduction order at the FP8 boundary.
+            x = kernels.expert_input(x, c, None if self.mixed else self.rates[i])
+            width = max(n for _, _, _, n in batches)
+            buffers = [
+                torch.empty(width, dtype=torch.uint8, device=self.device)
+                for _ in batches[:2]
+            ]
+            events = [None, None]
+        for j, (batch, start, end, _) in enumerate(batches):
+            rows = order[start:end]
+            route = sorted_ids[start:end].view(1, -1, 1)
+            addr = records = None
+            if stream:
+                slot = j % 2
+                scratch = buffers[slot]
+                with torch.cuda.stream(stream):
+                    if events[slot] is not None:
+                        stream.wait_event(events[slot])
+                    pointers = [0] * c.experts
+                    offset = 0
+                    for e, data in batch.items():
+                        if not data.is_cuda:
+                            dst = scratch[offset : offset + data.nbytes]
+                            dst.copy_(data, non_blocking=True)
+                            offset += data.nbytes
+                            data = batch[e] = dst
+                        pointers[e] = data.data_ptr()
+                    addr = torch.tensor(pointers, pin_memory=True).to(
+                        self.device, non_blocking=True
+                    )
+                    rows = rows.pin_memory().to(self.device, non_blocking=True)
+                    route = route.pin_memory().to(self.device, non_blocking=True)
+                current.wait_stream(stream)
+                for tensor in (addr, rows, route):
+                    tensor.record_stream(current)
+                if self.mixed:
+                    records = (None, None, self.rate_ids[i])
+            else:
+                records = self.compact(i, batch)
+                route = torch.searchsorted(torch.tensor(list(batch)), route)
+            z = x.reshape(-1, c.latent)[rows // c.top_k].unsqueeze(0)
+            if self.mixed:
+                y = self.mixed.run(
+                    records,
+                    z,
+                    route,
+                    slot_addr=addr,
+                    prepared=x.is_cuda,
+                    block=16 if ids.numel() > 128 else 1,
+                )
+            else:
+                rate = self.rates[i]
+                y = kernels.moe(
+                    z,
+                    route,
+                    self.single_route,
+                    rate,
+                    records=records,
+                    slot_addr=addr,
+                    table=self.tables[rate],
+                    live=batch,
+                    prepared=x.is_cuda,
+                    block=16,
+                )
+            out.index_copy_(0, rows, y.reshape(-1, c.latent))
+            if stream:
+                events[slot] = current.record_event()
+        return out.view(*ids.shape, c.latent)
+
     def __call__(self, prefix, x, ids):
         i = int(prefix.split(".")[1])
         if self.cache is None:
             records = self.slabs[i]
+            if not self.mixed and ids.size(-2) >= 5:
+                rate = self.rates[i]
+                return kernels.moe(
+                    x, ids, self.c, rate, records=records, table=self.tables[rate]
+                )
+        elif ids.size(-2) >= 5:
+            return self.prefill(i, x, ids)
         else:
             records, ids = self.pending.pop(i)
             if self.transfer is not None:
                 current = torch.cuda.current_stream(self.device)
                 current.wait_stream(self.transfer)
-                records.record_stream(current)
+                for buf in records if self.mixed else (records,):
+                    buf.record_stream(current)
                 ids.record_stream(current)
+        if self.mixed:
+            return self.mixed.run(records, x, ids)
         c, rate = self.c, self.rates[i]
         table = self.tables[rate]
         if x.is_cuda:
@@ -183,9 +371,7 @@ class ExpertBank:
             if c.mx_activations:
                 z = fp8_round(z, 32)
             if x.is_cuda:
-                return kernels.routed(
-                    z, next(fields), next(fields), table, rate, ids, repeat
-                )
+                return routed(z, next(fields), next(fields), table, rate, ids, repeat)
             w = next(decoded)[inv]
             z = z.view(*ids.shape[:-1], -1, 1, z.size(-1))
             return (w.float() * z.float()).sum(-1).to(x.dtype)
@@ -195,6 +381,8 @@ class ExpertBank:
 
 
 class M5PackedRuntime(Mistral5NanoModel):
+    _live: ClassVar[WeakSet] = WeakSet()
+
     def __init__(
         self,
         tier_dir,
@@ -217,6 +405,8 @@ class M5PackedRuntime(Mistral5NanoModel):
             raise ValueError("expected a complete Nano tier")
         if verify:
             verify_tier(root, meta, defer_expert_hashes=True)
+        else:
+            validate_layers(meta, c, c.moe_indices, codec.expert_bytes)
         if preset not in meta["presets"]:
             raise ValueError(f"unknown preset {preset}")
         if resident is None:
@@ -238,12 +428,11 @@ class M5PackedRuntime(Mistral5NanoModel):
             dense = {}
             for name, info in meta["spine"]["matrices"].items():
                 dense[name] = packed_matrix(data, name, info, device)
-                weights.pop(name, None)
             weights.update(
                 {
                     k: v.to(device)
                     for k, v in data.items()
-                    if not k.endswith((".codes", ".scales"))
+                    if not k.endswith((".codes", ".scales", ".biases"))
                 }
             )
             limit = (
@@ -273,6 +462,7 @@ class M5PackedRuntime(Mistral5NanoModel):
         if cache is not None:
             self.w.on_route = bank.prefetch
         self.eval()
+        self._live.add(self)
 
     def _linear(self, x, name):
         key = name + ".weight"
@@ -297,6 +487,12 @@ class M5PackedRuntime(Mistral5NanoModel):
         self.cache = None
         self.dense.clear()
         self.tables.clear()
+        # Captured graphs borrow the cached rotations and bit tables.
+        # Keep them until the last model sharing those constants closes.
+        self._live.discard(self)
+        if not self._live:
+            codec._factors.cache_clear()
+            kernels._offsets.cache_clear()
 
     def __enter__(self):
         return self

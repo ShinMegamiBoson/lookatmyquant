@@ -28,9 +28,10 @@ from typing import ClassVar
 import mlx.core as mx
 import numpy as np
 
-from . import FORMAT, MAC_CACHE_BYTES, MAC_PRESET, MENUS
+from . import FORMAT, MAC_CACHE_BYTES, MAC_PRESET, MIXED_RATES
 from . import metal_kernels as metal
-from .cache import GenerationStats, Prefix, prompt_spans
+from .cache import MIXER_CHUNK, GenerationStats, Prefix, prefill_window, prompt_spans
+from .layout import validate_affine, validate_books, validate_layers
 
 
 def _json(path):
@@ -239,22 +240,44 @@ class _Linears:
             self.weights = {
                 k: src[k]
                 for k in src.header
-                if not k.endswith((".codes", ".scales", ".qscale_weight"))
+                if not k.endswith((".codes", ".scales", ".biases", ".qscale_weight"))
             }
-            self.packed = {
-                k: dict(meta, codes=src[k + ".codes"], scales=src[k + ".scales"])
-                for k, meta in info["matrices"].items()
-            }
+            self.packed = {}
+            for k, meta in info["matrices"].items():
+                codes, scales = src[k + ".codes"], src[k + ".scales"]
+                packed = dict(meta, codes=codes, scales=scales)
+                if meta["rate"] == "q4_g64":
+                    biases = src[k + ".biases"]
+                    validate_affine(
+                        k, meta, codes, scales, biases, mx.int32, mx.bfloat16
+                    )
+                    packed.update(codes=codes.view(mx.uint32), biases=biases)
+                self.packed[k] = packed
         mx.eval(
             self.weights,
             self.tables,
-            [(p["codes"], p["scales"]) for p in self.packed.values()],
+            [
+                v
+                for p in self.packed.values()
+                for v in p.values()
+                if isinstance(v, mx.array)
+            ],
         )
 
     def linear(self, x, name):
         key = name + ".weight"
         if key in self.packed:
             p = self.packed[key]
+            if p["rate"] == "q4_g64":
+                return mx.quantized_matmul(
+                    x,
+                    p["codes"],
+                    scales=p["scales"],
+                    biases=p["biases"],
+                    transpose=True,
+                    group_size=p["group_size"],
+                    bits=p["bits"],
+                )
             return metal.dense(x, p, self.tables[p["rate"]])
         return metal.plain(x, self.weights[key])
 
@@ -280,7 +303,7 @@ class _Arena:
         self.transient = {}
         self.moves = 0
 
-    def reserve(self, sizes, experts, max_routes=0):
+    def reserve(self, sizes, experts, max_routes=0, *, min_bytes=0):
         sizes = tuple(sizes)
         budget = min(self.capacity, sum(sizes) * experts)
         if self.slots is not None:
@@ -288,7 +311,9 @@ class _Arena:
         sizes = set(sizes)
         # A very small (even zero) cache still needs the current verification
         # batch. Those slots are never admitted above the user's LRU limit.
-        self.working_bytes = max(budget, min(experts, max_routes) * max(sizes))
+        self.working_bytes = max(
+            budget, min_bytes, min(experts, max_routes) * max(sizes)
+        )
 
         # Every full page accounts for at least 'usable' bytes of records.
         # One partial page per size suffices, even if the mix changes entirely.
@@ -313,7 +338,7 @@ class _Arena:
 
     def _reclaim(self):
         # Only another rate can have free slots when this rate needs a page.
-        # Move at most one page, never an active or in-flight record.
+        # Move at most one page. Reserve the whole batch before starting I/O.
         for size, free in self.free.items():
             words = size // 4
             count = self.width // words
@@ -328,8 +353,11 @@ class _Arena:
                 if key is not None:
                     pos = free.pop()
                     dst = self.host[pos : pos + words]
-                    dst[:] = self.hot[key]
-                    self.hot[key] = dst
+                    dst[:] = self.host[old : old + words]
+                    if key in self.hot:
+                        self.hot[key] = dst
+                    elif key in self.staged:
+                        self.staged[key] = dst
                     self.owners[pos] = key
                     self.offsets[key] = pos
                     self.moves += 1
@@ -358,7 +386,7 @@ class _Arena:
             self._release(key, size)
         self.transient.clear()
 
-    def prefetch(self, layer, fd, size, sequence):
+    def prefetch(self, layer, fd, size, sequence, file_offsets=None):
         if self.slab is None:
             self.reserve([size], max(1, self.capacity // size))
         if self.jobs:
@@ -367,31 +395,38 @@ class _Arena:
             self._unpin()
         active = {}
         staged = self.staged
-        can_cache = self.capacity >= size and self.slots != 0
+        all_hits = True
+        staged_bytes = 0
+        mixed = file_offsets is not None
         for e in sequence:
             key = layer, e
             if key in staged:
                 self.hits += 1
                 staged.move_to_end(key)
                 continue
+            n = size[e] if mixed else size
             if key in self.hot:
                 self.hits += 1
                 if staged:
                     active[e] = staged[key] = self.hot.pop(key)
-                    self.used -= size
+                    self.used -= n
+                    staged_bytes += n
                 else:
                     self.hot.move_to_end(key)
                     active[e] = self.hot[key]
                 continue
+            all_hits = False
             self.misses += 1
+            can_cache = self.capacity >= n and self.slots != 0
             while can_cache and (
-                self.used + (len(staged) + 1) * size > self.capacity
+                self.used + staged_bytes + n > self.capacity
                 or (
                     self.slots is not None and len(self.hot) + len(staged) >= self.slots
                 )
             ):
                 if not self.hot:
-                    staged.popitem(last=False)
+                    victim, _ = staged.popitem(last=False)
+                    staged_bytes -= size[victim[1]] if mixed else size
                     continue
                 victim, buf = self.hot.popitem(last=False)
                 self.used -= buf.nbytes
@@ -400,38 +435,50 @@ class _Arena:
             active.setdefault(e, None)
             if can_cache:
                 staged[key] = active[e]
+                staged_bytes += n
 
         # Don't submit, join, or evaluate anything on an all-hit layer.
-        if not staged and can_cache:
+        if all_hits:
             return active, self.jobs
         pending = []
+        moves = self.moves
         try:
             for e, buf in active.items():
                 key = layer, e
+                n = size[e] if mixed else size
                 if buf is None:
                     pending.append(e)
                 if key not in staged and key not in self.hot:
-                    if len(active) * size <= self.working_bytes:
+                    if mixed or len(active) * n <= self.working_bytes:
                         if buf is not None:
-                            self.transient[key] = size
+                            self.transient[key] = n
                     elif buf is not None:
-                        # Oversized prefill only. Copy a pinned hit before
+                        # Oversized uniform prefill only. Copy a pinned hit before
                         # reusing its slot, without issuing a second read.
                         active[e] = mx.array(buf)
-                        self._release(key, size)
+                        self._release(key, n)
                     else:
-                        active[e] = mx.array(np.empty(size // 4, np.uint32))
+                        active[e] = mx.array(np.empty(n // 4, np.uint32))
             for e in pending:
                 key = layer, e
+                n = size[e] if mixed else size
                 if active[e] is None:
-                    active[e] = self._take(key, size)
+                    active[e] = self._take(key, n)
                     if key in staged:
                         staged[key] = active[e]
                     else:
-                        self.transient[key] = size
-                self.jobs.append(self.pool.submit(_read_into, fd, e * size, active[e]))
+                        self.transient[key] = n
+            if mixed and moves != self.moves:
+                # A later reservation can reclaim a page of a different rate.
+                # Refresh all views before a worker pins a destination address.
+                for e in active:
+                    pos = self.offsets[layer, e]
+                    active[e] = self.host[pos : pos + size[e] // 4]
+            for e in pending:
+                start = file_offsets[e] if mixed else e * size
+                self.jobs.append(self.pool.submit(_read_into, fd, start, active[e]))
                 self.reads += 1
-                self.transferred += size
+                self.transferred += active[e].nbytes
         except BaseException:
             self.abort()
             raise
@@ -482,38 +529,188 @@ class _Arena:
         }
 
 
+def _blocks(words):
+    """Arena addresses are word offsets. Narrow only after dividing by four."""
+    if words % 4 or not 0 <= words < 1 << 34:
+        raise ValueError("unaligned or out-of-range expert address")
+    return words // 4
+
+
 class _Bank:
-    def __init__(self, stack, root, info, c, cache, nocache, *, draft=False):
+    def __init__(
+        self, stack, root, info, c, cache, nocache, *, draft=False, sizes=None
+    ):
         self.rates, self.sizes, self.slabs, self.fds = {}, {}, {}, {}
+        self.file_offsets = {}
+        self.experts = c.experts
+        self.mixed = sizes is not None
         self.cache = cache
         for key, layer in info.items():
             i = int(key)
-            rate = layer["rate"]
-            size = metal.expert_bytes(c.latent, c.expert_hidden, rate)
-            path = root / ("experts.bin" if draft else f"experts_layer_{i:02d}.bin")
-            if (
-                path.stat().st_size != c.experts * size
-                or size % 4
-                or layer.get("record_bytes", size) != size
-            ):
-                raise ValueError(f"invalid expert bank {path.name}")
-            self.rates[i], self.sizes[i] = rate, size
-            fd = _open(stack, path, nocache)
-            if cache is None:
-                slab = mx.zeros((c.experts, size // 4), mx.uint32)
-                mx.eval(slab)
-                _read_into(fd, 0, slab)
-                self.slabs[i] = slab
+            if self.mixed:
+                ids = self.rates[i] = layer["expert_rate_ids"]
+                offsets = self.file_offsets[i] = layer["expert_offsets"]
+                self.sizes[i] = tuple(sizes[r] for r in ids)
+                length = sum(self.sizes[i])
             else:
+                rate = self.rates[i] = layer["rate"]
+                size = self.sizes[i] = metal.expert_bytes(
+                    c.latent, c.expert_hidden, rate
+                )
+                if size % 4 or layer.get("record_bytes", size) != size:
+                    raise ValueError("invalid expert record size")
+                length = c.experts * size
+            path = root / ("experts.bin" if draft else f"experts_layer_{i:02d}.bin")
+            if path.stat().st_size != length:
+                raise ValueError(f"invalid expert bank {path.name}")
+            fd = _open(stack, path, nocache)
+            if cache is not None:
                 self.fds[i] = fd
+                continue
+            slab = mx.empty(length // 4, mx.uint32)
+            mx.eval(slab)
+            _read_into(fd, 0, slab)
+            if self.mixed:
+                blocks = mx.array([off // 16 for off in offsets], mx.uint32)
+                self.slabs[i] = (slab, blocks, mx.array(ids, mx.uint8))
+                mx.eval(self.slabs[i])
+            else:
+                self.slabs[i] = slab.reshape(c.experts, -1)
         if cache is not None:
-            cache.reserve(self.sizes.values(), c.experts, 4 * c.top_k)
+            if self.mixed:
+                # Even a zero-byte LRU needs the active records of one prefill.
+                # Oversize records bypass admission, leaving earlier hits intact.
+                records = [n for layer in self.sizes.values() for n in layer]
+                scratch = max(map(sum, self.sizes.values()))
+                if cache.capacity < max(records):
+                    scratch += cache.capacity
+                cache.reserve(records, 1, min_bytes=scratch)
+            else:
+                cache.reserve(self.sizes.values(), c.experts, 4 * c.top_k)
+
+    def prefill(self, layer, experts, counts):
+        """Serve hits in place and stream misses in file order without eviction."""
+        cache = self.cache
+        if cache.jobs:
+            cache.join()
+        cache._unpin()
+        sizes = self.sizes[layer]
+        starts = self.file_offsets.get(layer)
+        rates = self.rates[layer]
+
+        def describe(subset, slab, words):
+            if not self.mixed:
+                return subset, slab, np.asarray(words)
+            blocks = mx.array([_blocks(pos) for pos in words], mx.uint32)
+            rate_ids = mx.array([rates[experts[j]] for j in subset], mx.uint8)
+            return subset, (slab, blocks, rate_ids), np.arange(len(subset))
+
+        hits, misses = [], []
+        for j, e in enumerate(experts.tolist()):
+            if (layer, e) in cache.hot:
+                hits.append(j)
+            else:
+                misses.append(j)
+        # For sparse reads that fit, the four reader threads can fill the
+        # final slots directly. No staging copy or eviction is needed.
+        missing_bytes = sum(sizes[experts[j]] if self.mixed else sizes for j in misses)
+        if (
+            misses
+            and len(misses) < 0.6 * self.experts
+            and cache.used + missing_bytes <= cache.capacity
+            and (cache.slots is None or len(cache.hot) + len(misses) <= cache.slots)
+        ):
+            cache.prefetch(layer, self.fds[layer], sizes, experts.tolist(), starts)
+            cache.join()
+            cache.hits += int(counts.sum()) - len(experts)
+            hits = list(range(len(experts)))
+            misses = []
+        else:
+            cache.hits += int(counts.sum()) - len(misses)
+            cache.misses += len(misses)
+        if hits:
+            words = [cache.offsets[layer, int(experts[j])] for j in hits]
+            yield describe(np.asarray(hits), cache.slab, words)
+        if not misses:
+            return
+
+        # Double-buffer sequential runs. Never read a cached record to fill
+        # a gap. The next read overlaps execution of the previous projection.
+        limit = 64 << 20
+        batches = []
+        batch, used = [], 0
+        for j in misses:
+            e = int(experts[j])
+            n = sizes[e] if self.mixed else sizes
+            pos = starts[e] if self.mixed else e * n
+            if used and used + n > limit:
+                batches.append((batch, used))
+                batch, used = [], 0
+            batch.append((j, pos, used, n))
+            used += n
+        batches.append((batch, used))
+        width = max(n for _, n in batches) // 4
+        buffers = [mx.empty(width, mx.uint32) for _ in batches[:2]]
+        mx.eval(buffers)
+
+        def read(batch, buf):
+            host = np.asarray(buf)
+            start = 0
+            for k, (_, pos, dst, n) in enumerate(batch):
+                if k + 1 == len(batch) or batch[k + 1][1] != pos + n:
+                    _, origin, first, _ = batch[start]
+                    _read_into(
+                        self.fds[layer], origin, host[first // 4 : (dst + n) // 4]
+                    )
+                    start = k + 1
+
+        pending = []
+        try:
+            for k, (batch, n) in enumerate(batches):
+                if not k:
+                    pending.append(cache.pool.submit(read, batch, buffers[0]))
+                if k + 1 < len(batches):
+                    pending.append(
+                        cache.pool.submit(read, batches[k + 1][0], buffers[(k + 1) % 2])
+                    )
+                pending.pop(0).result()
+                buf = buffers[k % 2]
+                cache.transferred += n
+                cache.reads += len(batch)
+                # Fill only unused capacity. The hot set survives every
+                # subsequent window, even when the entire layer is active.
+                host = np.asarray(buf)
+                for j, _, dst, size in batch:
+                    if cache.used + size > cache.capacity or (
+                        cache.slots is not None and len(cache.hot) >= cache.slots
+                    ):
+                        continue
+                    key = layer, int(experts[j])
+                    view = cache._take(key, size)
+                    view[:] = host[dst // 4 : (dst + size) // 4]
+                    cache.hot[key] = view
+                    cache.used += size
+                subset = np.asarray([row[0] for row in batch])
+                yield describe(subset, buf, [row[2] // 4 for row in batch])
+        finally:
+            wait(pending)
 
     def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
             return self.slabs[i], []
         sequence = memoryview(ids).cast("B").cast("I")
-        active, jobs = self.cache.prefetch(i, self.fds[i], self.sizes[i], sequence)
+        active, jobs = self.cache.prefetch(
+            i, self.fds[i], self.sizes[i], sequence, self.file_offsets.get(i)
+        )
+        if self.mixed:
+            # Per-route descriptors point into one stable allocation, including
+            # duplicate routes. No packed gather or per-record Metal allocations.
+            positions = [_blocks(self.cache.offsets[i, e]) for e in sequence]
+            rates = [self.rates[i][e] for e in sequence]
+            return (
+                mx.array(positions, mx.uint32).reshape(ids.shape),
+                mx.array(rates, mx.uint8),
+            ), jobs
         if offsets:
             positions = [self.cache.offsets[i, e] for e in sequence]
             return mx.array(positions, mx.uint64).reshape(ids.shape), jobs
@@ -526,6 +723,7 @@ class ModelState:
     cache: dict = field(default_factory=dict)
     journal: dict | None = None
     cursor: mx.array | None = None
+    mixer_chunk: int = MIXER_CHUNK
 
     def check_batch(self, batch):
         if self.cache and next(iter(self.cache.values())).shape[0] != batch:
@@ -572,7 +770,9 @@ def _silu(x):
 
 
 class _Decoder(_Linears):
-    def __init__(self, stack, root, meta, c, cache, nocache, draft=False):
+    def __init__(
+        self, stack, root, meta, c, cache, nocache, draft=False, *, sizes=None
+    ):
         self.c, self.draft = c, draft
         if draft:
             info, banks, path = (
@@ -583,15 +783,22 @@ class _Decoder(_Linears):
         else:
             info, banks, path = meta["spine"], meta["layers"], "spine.safetensors"
         super().__init__(root, info, path)
-        self.bank = _Bank(stack, root, banks, c, cache, nocache, draft=draft)
+        self.bank = _Bank(
+            stack, root, banks, c, cache, nocache, draft=draft, sizes=sizes
+        )
 
         # Evaluate immutable transforms once. Each stream uses the same
         # sigmoid weights at every position.
         self.pairs = {}
-        for rate in set(self.bank.rates.values()):
-            pair = metal.paired_table(rate, self.tables.get(rate))
-            if pair is not None:
-                self.pairs[rate] = pair
+        if self.bank.mixed:
+            validate_books(self.tables)
+            self.books = mx.stack([self.tables[r] for r in MIXED_RATES])
+            mx.eval(self.books, metal.mixed_shifts())
+        else:
+            for rate in set(self.bank.rates.values()):
+                pair = metal.paired_table(rate, self.tables.get(rate))
+                if pair is not None:
+                    self.pairs[rate] = pair
         self.readers = {}
         self.writers = {}
         self.conv = {}
@@ -690,14 +897,10 @@ class _Decoder(_Linears):
             state.cache[key], state.cache[p] = new_window, new_state
             return linear(z, p + "wo")
         qkv = mx.concatenate([q, kproj, vproj], axis=-1)
-        conv = conv.astype(mx.float32)
         inputs = mx.concatenate([window, qkv], axis=1)
         state.cache[key] = mx.contiguous(inputs[:, t:])
-        y = sum(
-            inputs[:, j : j + t].astype(mx.float32) * conv[:, j]
-            for j in range(c.kernel)
-        )
-        q, keys, vals = mx.split(_silu(y).astype(x.dtype), [h * k, 4 * h * k], axis=-1)
+        y = metal.causal_conv(inputs, conv)
+        q, keys, vals = mx.split(y, [h * k, 4 * h * k], axis=-1)
         decay = linear(x, p + "w_decay").astype(mx.float32) + w[
             p + "decay.dt_bias"
         ].astype(mx.float32)
@@ -772,9 +975,13 @@ class _Decoder(_Linears):
 
     def _route(self, x, p, i):
         ids, weights = self._gate(x, p)
-        if self.bank.cache is not None:
-            ids = np.asarray(ids)
-        records, jobs = self.bank.prefetch(i, ids)
+        if x.size // x.shape[-1] >= 5:
+            # The shortcut is independent of the mixer. Start the small
+            # route readback now; consume it after submitting the mixer.
+            mx.async_eval(ids, weights)
+            records, jobs = self.bank.slabs.get(i), None
+        else:
+            records, jobs = self.bank.prefetch(i, ids)
         latent = self.linear(x, p + "routed_expert_down_proj")
         return latent, ids, weights, records, jobs
 
@@ -782,23 +989,46 @@ class _Decoder(_Linears):
         latent, ids, weights, records, jobs = route
         shared = self._ffn(x, p + "shared_experts.")
         # Commit the independent mixer and shared branch before joining I/O.
-        if jobs:
+        if jobs is None or jobs:
             mx.async_eval(shared, latent, weights)
-            self.bank.cache.join()
+            if jobs:
+                self.bank.cache.join()
         return self._routed(p, i, latent, ids, weights, records), shared
 
     def _routed(self, p, i, latent, ids, weights, records, *, offsets=False):
-        rate = self.bank.rates[i]
-        outputs = metal.moe(
-            latent,
-            records,
-            ids,
-            rate,
-            self.tables.get(rate),
-            self.c.expert_hidden,
-            pairs=self.pairs.get(rate),
-            offsets=offsets,
-        )
+        if records is None and not offsets:
+            mixed = self.bank.mixed
+            rate = "mixed" if mixed else self.bank.rates[i]
+            outputs = metal._prefill(
+                latent,
+                None,
+                ids,
+                rate,
+                self.books if mixed else self.tables.get(rate),
+                self.c.expert_hidden,
+                True,
+                offsets=not mixed,
+                load=lambda experts, counts: self.bank.prefill(i, experts, counts),
+            )
+        elif self.bank.mixed:
+            if self.bank.cache is not None:
+                blocks, rates = ids if offsets else records
+                records, ids = (self.bank.cache.slab, blocks, rates), None
+            outputs = metal.mixed_moe(
+                latent, records, ids, self.books, self.c.expert_hidden
+            )
+        else:
+            rate = self.bank.rates[i]
+            outputs = metal.moe(
+                latent,
+                records,
+                ids,
+                rate,
+                self.tables.get(rate),
+                self.c.expert_hidden,
+                pairs=self.pairs.get(rate),
+                offsets=offsets,
+            )
         value = mx.sum(outputs.astype(mx.float32) * weights[..., None], axis=-2).astype(
             latent.dtype
         )
@@ -830,7 +1060,7 @@ class _Decoder(_Linears):
                 # The mixer can fail between route submission and the I/O join.
                 self.bank.cache.abort()
                 raise
-        if not self._can_compile(t, state):
+        if x.shape[0] * t > 4 or not self._can_compile(t, state):
             return self._layers(x, state)
         # Capacity changes retrace the graph. Within a capacity bucket the
         # only varying scalar is a device cursor used by both K/V and masking.
@@ -937,27 +1167,38 @@ class _Decoder(_Linears):
     def _layers(self, x, state):
         c = self.c
         streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
-        indices = None
+        t = x.shape[1]
+        base = state.position
+        width = max(4, state.mixer_chunk)
+        indices = [None] * ((t + width - 1) // width)
         for i, kind, ffn in c.blocks:
             p = f"layers.{i}."
             if ffn == "E":
                 route = self._route(self._shortcut(streams, p), p, i)
-            streams, indices = self._mixer(streams, i, kind, ffn, state, indices)
+            parts = []
+            for j, start in enumerate(range(0, t, width)):
+                state.position = base + start
+                part = streams if t <= width else streams[:, start : start + width]
+                part, indices[j] = self._mixer(part, i, kind, ffn, state, indices[j])
+                if t > width:
+                    mx.async_eval(part, state.cache)
+                parts.append(part)
+            streams = parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
             if ffn == "E":
                 routed, shared = self._moe(
                     self._branch(streams, p + "ffn"), p, i, route
                 )
                 streams = self._combine(streams, routed, shared, p)
                 del route
-            if streams.shape[1] >= 16:
+            if t >= 5:
                 mx.eval(streams, state.cache)
-        state.position += streams.shape[1]
+        state.position = base + t
         return self._read_norm(streams, "wide_residual_readout", "norm")
 
     def draft_step(self, embeddings, hidden, state):
         state.check_batch(embeddings.shape[0])
         t = embeddings.shape[1]
-        if not self._can_compile(t, state):
+        if embeddings.shape[0] * t > 4 or not self._can_compile(t, state):
             return self._draft(embeddings, hidden, state)
         if "draft" not in self.graphs:
             decoder = weakref.proxy(self)
@@ -1174,15 +1415,14 @@ class M5RuntimeMLX:
     ):
         root = Path(tier_dir)
         self.meta = meta = _json(root / "manifest.json")
-        if meta["format"] != FORMAT or meta["tier"] not in MENUS or meta["smoke"]:
+        if meta.get("smoke"):
             raise ValueError(
                 "expected an assembled Nano tier, not a partial stock overlay"
             )
         self.config = c = _config(_json(root / "params.json"))
-        if set(meta["layers"]) != {str(i) for i, _, f in c.blocks if f == "E"} or any(
-            x["rate"] not in MENUS[meta["tier"]] for x in meta["layers"].values()
-        ):
-            raise ValueError("invalid layer inventory")
+        sizes = validate_layers(
+            meta, c, (i for i, _, f in c.blocks if f == "E"), metal.expert_bytes
+        )
         if preset == "32gb" and preset not in meta["presets"]:
             preset = "32gb_5090"
         if cache_gb is not None:
@@ -1193,10 +1433,12 @@ class M5RuntimeMLX:
             cache_bytes = round(cache_gb * 1_000_000_000)
         limit = cache_bytes
         if limit is None:
-            if preset == MAC_PRESET and preset not in meta["presets"]:
+            if preset in meta["presets"]:
+                limit = meta["presets"][preset]["expert_cache_bytes"]
+            elif preset == MAC_PRESET and meta["format"] == FORMAT:
                 limit = MAC_CACHE_BYTES
             else:
-                limit = meta["presets"][preset]["expert_cache_bytes"]
+                raise ValueError(f"unknown preset {preset}")
         if limit < 0 or (cache_slots is not None and cache_slots < 0):
             raise ValueError("negative cache capacity")
         resident = preset == "all" and cache_bytes is None and cache_slots is None
@@ -1216,7 +1458,9 @@ class M5RuntimeMLX:
             if os.fstat(self.fd).st_size != c.vocab_size * c.dim * 2:
                 raise ValueError("wrong BF16 embedding table size")
             self.cache = None if resident else _Arena(stack, limit, cache_slots)
-            self.target = _Decoder(stack, root, meta, c, self.cache, nocache)
+            self.target = _Decoder(
+                stack, root, meta, c, self.cache, nocache, sizes=sizes
+            )
             self.mtp = None
             if mtp is not None:
                 path = companion("mtp", mtp)
@@ -1286,6 +1530,8 @@ class M5RuntimeMLX:
         if ids.ndim != 2 or not ids.size or chunk_size <= 0:
             raise ValueError("expected nonempty batch of token sequences")
         # Chat prefill and replay must use the same kernel geometry at each turn.
+        micro = min(chunk_size, MIXER_CHUNK)
+        chunk_size = prefill_window(chunk_size)
         spans = (
             prompt_spans(ids[0], chunk_size=chunk_size)
             if len(ids) == 1
@@ -1296,6 +1542,7 @@ class M5RuntimeMLX:
         )
         state = state or ModelState()
         state.check_batch(len(ids))
+        state.mixer_chunk = micro
         if state.position + ids.shape[1] > self.config.max_position_embeddings:
             raise ValueError("context capacity exceeded")
         chunks = []
@@ -1379,7 +1626,8 @@ class M5RuntimeMLX:
             state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
             last = snapshot.hidden
         features = self.image_prompt(prompt, image) if image is not None else None
-        for start, end in prompt_spans(prompt, cached, chunk_size):
+        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
+        for start, end in prompt_spans(prompt, cached, prefill_window(chunk_size)):
             x = (
                 self.embed([prompt[start:end]])
                 if features is None
@@ -1521,6 +1769,7 @@ class M5RuntimeMLX:
 
     def close(self):
         self._resources.close()
+        metal.clear_constants()
         self.target = self.mtp = self.vision = self.cache = self.fd = None
 
     def __enter__(self):

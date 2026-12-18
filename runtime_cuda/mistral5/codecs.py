@@ -191,6 +191,12 @@ def _reconstruct(table, idx, scale, seed, block=0):
 
 def decode_dense_matrix(p, *, dtype=torch.float32, table=None):
     data, s, rate = p["codes"], p["scales"], p["rate"]
+    if rate == "q4_g64":
+        # MLX packs the earliest column in the low nibble of each byte.
+        raw = data.view(torch.uint8)
+        q = torch.stack((raw & 15, raw >> 4), -1).reshape(*s.shape, 64)
+        w = q * s.float()[..., None] + p["biases"].float()[..., None]
+        return w.flatten(-2).to(s.dtype).to(dtype)
     if rate == "mxfp4":
         return dequant_mxfp4(data, s).to(dtype)
     m, n = p["shape"]

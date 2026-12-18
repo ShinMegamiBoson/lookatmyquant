@@ -61,6 +61,19 @@ class PromptCache:
             self.nbytes -= entry.nbytes + 8 * len(old)
 
 
+# Keep the expert working set local to one layer for four 512-token mixer
+# passes. Small explicit chunk sizes still bound activation scratch and the
+# single-token setting retains the reproducible reference path.
+MIXER_CHUNK = 512
+
+
+def prefill_window(chunk_size):
+    if chunk_size <= 4:
+        return chunk_size
+    micro = min(chunk_size, MIXER_CHUNK)
+    return (2048 // micro) * micro
+
+
 def prompt_spans(ids, start=0, chunk_size=512):
     """Keep matrix shapes identical on cold and resumed V15 chat prefills.
 

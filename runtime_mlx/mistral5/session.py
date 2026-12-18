@@ -188,26 +188,71 @@ class NanoSession:
             "completion_tokens_details": {"reasoning_tokens": parser.thinking_tokens},
         }, finish
 
+    def _encode_cli(self, messages, prompt):
+        args = self.args
+        images = getattr(args, "image", None)
+        if getattr(args, "raw", False):
+            if images:
+                raise ValueError("--image requires chat formatting")
+            return self.tok.encode(prompt), None
+        if images:
+            from ..vision_common import IMAGE_PLACEHOLDER
+
+            messages = [
+                *messages[:-1],
+                dict(messages[-1], content=IMAGE_PLACEHOLDER * len(images) + prompt),
+            ]
+        return self.encode(messages, args.reasoning_effort, images)
+
+    def benchmark(self, load_seconds):
+        args = self.args
+        ids, pixels = args.tokens, None
+        if ids is None:
+            ids, pixels = self._encode_cli(
+                [{"role": "user", "content": args.prompt}], args.prompt
+            )
+        elif getattr(args, "image", None):
+            raise ValueError("--image requires a text prompt")
+        if not ids or len(ids) + args.max_tokens > self.context:
+            raise ValueError("prompt and generation must fit the Nano context")
+        start = time.perf_counter()
+        with closing(
+            self.tokens(
+                ids,
+                use_cache=False,
+                image=pixels,
+                max_tokens=args.max_tokens,
+                temp=args.temp,
+                min_p=args.min_p,
+                seed=args.seed,
+            )
+        ) as tokens:
+            first = next(tokens)
+            ready = time.perf_counter()
+            output = [first, *tokens]
+        elapsed = time.perf_counter() - ready
+        stats = self.model.stats
+        return {
+            "engine": args.device,
+            "preset": args.preset,
+            "prompt_tokens": ids,
+            "generated_tokens": output,
+            "text": self.tok.decode(output),
+            "load_seconds": load_seconds,
+            "prefill_seconds": stats.prefill_seconds,
+            "time_to_first_token_seconds": ready - start,
+            "decode_tokens_per_second": (len(output) - 1) / elapsed
+            if elapsed and len(output) > 1
+            else None,
+            "accepted": stats.accepted,
+            "proposed": stats.proposed,
+        }
+
     def stream_cli(self, messages, *, prompt=None):
         from ..runtime import Chunk
 
         args = self.args
-        if getattr(args, "raw", False):
-            if args.image:
-                raise ValueError("--image requires chat formatting")
-            ids, pixels = self.tok.encode(prompt), None
-        else:
-            images = getattr(args, "image", None)
-            if images:
-                from ..vision_common import IMAGE_PLACEHOLDER
-
-                messages = [
-                    *messages[:-1],
-                    dict(
-                        messages[-1], content=IMAGE_PLACEHOLDER * len(images) + prompt
-                    ),
-                ]
-            ids, pixels = self.encode(messages, args.reasoning_effort, images)
+        ids, pixels = self._encode_cli(messages, prompt)
         if not ids or len(ids) >= self.context:
             raise ValueError("prompt must be nonempty and fit the model context")
         decoder = codecs.getincrementaldecoder("utf-8")("replace")

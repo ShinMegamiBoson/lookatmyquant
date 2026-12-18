@@ -9,6 +9,7 @@ from itertools import accumulate
 import mlx.core as mx
 import numpy as np
 
+from . import MIXED_RATES
 from . import PERIODS as _PERIODS
 
 _FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
@@ -344,37 +345,83 @@ def _pairs(rate, body):
 
 
 @lru_cache(None)
+def mixed_shifts():
+    shifts = []
+    for rate in MIXED_RATES:
+        period = _PERIODS[rate]
+        ends = list(accumulate(period * (8 // len(period))))
+        shifts.append([ends[-1] - end for end in ends])
+    return mx.array(shifts, mx.uint8)
+
+
+_BLOCK_WORDS = "ulong(blocks[e])*4ul"
+
+
+def _mixed_bindings(rows, n, down, streaming):
+    # Resident indices are per expert. Streaming indices are already in route
+    # order. Widen the block number *before* converting to a uint pointer offset.
+    args = ["slab", "blocks", "rates", "shifts"]
+    if not streaming:
+        args.append("ids")
+    start = f"{n}u * (({rows}u * width + 255u) / 256u) + {n // 2}u" if down else "0u"
+    bind = f"""
+        uint e = {"route" if streaming else "ids[route]"};
+        uint r = rates[e], width = 8u + 2u*r;
+        uint stride = ({n}u * width + 255u) / 256u;
+        auto lut = book + 4096u*r;
+        auto delta = shifts + 8u*r;
+        auto raw = slab + {_BLOCK_WORDS} + {start};
+        auto scale = reinterpret_cast<const device half*>(raw + {rows}u*stride);
+    """
+    body = """
+        uint bit = (N/8u - 1u - col/8u)*width;
+        uint j = bit>>5u, off = bit&31u;
+        uint lo = row_data[j], hi = j+1u<stride ? row_data[j+1] : 0u;
+        uint bits = (lo>>off) | (off ? hi<<(32u-off) : 0u);
+    """
+    if n % 128:
+        body += "if (!col) bits &= (1u<<width)-1u;"
+    vals = [f"lut[(bits >> delta[{i}]) & 4095u]" for i in range(8)]
+    return args, bind, body, vals
+
+
+@lru_cache(None)
 def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, grouped):
     """One SIMD group per row in GEMV, or one lane per eight weights in GEMM prep."""
     if n % 8:
         raise ValueError("packed rows must contain complete eight-column groups")
-    args, bind = _bindings(count, offset, rows, n, rate)
-    body, indices = _unpack(rate, n)
-    entries = (
-        4096 if rate in _PERIODS else 16 if rate == "mxfp4" else 1 << int(rate[2:])
-    )
-    vals = [f"tg_scalar_lut[{idx}]" for idx in indices]
-    if paired:
-        body, vals = _pairs(rate, body)
     stock = rate == "mxfp4"
-    # MXFP4 scales are E8M0. They apply to 32 columns, not an entire row.
-    if stock:
-        body += f"""
-            uint e = scale[row * {n // 32}u + col/32];
-            float factor = e == 255 ? NAN : as_type<float>(e ? e << 23 : 0x00400000u);
+    if rate == "mixed":
+        args, bind, body, vals = _mixed_bindings(rows, n, offset, count == -2)
+        stage, stride = "", "stride"
+    else:
+        stride = _row_bytes(rate, n)
+        args, bind = _bindings(count, offset, rows, n, rate)
+        body, indices = _unpack(rate, n)
+        entries = (
+            4096 if rate in _PERIODS else 16 if rate == "mxfp4" else 1 << int(rate[2:])
+        )
+        vals = [f"tg_scalar_lut[{idx}]" for idx in indices]
+        if paired:
+            body, vals = _pairs(rate, body)
+        # MXFP4 scales are E8M0. They apply to 32 columns, not an entire row.
+        if stock:
+            body += f"""
+                uint e = scale[row * {n // 32}u + col/32];
+                float factor = e == 255 ? NAN : as_type<float>(e ? e << 23 : 0x00400000u);
+            """
+        # W1 has fewer packed bytes per 16 rows than the 8 KiB codebook.
+        # Reuse the device cache across all ten experts instead of reloading it
+        # per group. Unpacking for GEMM and dense GEMV use the staged table.
+        stage = (
+            "auto tg_scalar_lut = book;"
+            if count and not unpack
+            else f"""
+            threadgroup half tg_scalar_lut[4096];
+            for (uint j=tid; j<{entries}u; j+=512u) tg_scalar_lut[j] = book[j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         """
-    # W1 has fewer packed bytes per 16 rows than the 8 KiB codebook.
-    # Reuse the device cache across all ten experts instead of reloading it
-    # per group. Unpacking for GEMM and dense GEMV use the staged table.
-    stage = (
-        "auto tg_scalar_lut = book;"
-        if count and not unpack
-        else f"""
-        threadgroup half tg_scalar_lut[4096];
-        for (uint j=tid; j<{entries}u; j+=512u) tg_scalar_lut[j] = book[j];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    """
-    )
+        )
     if grouped:
         args.append("groups")
     setup = f"""
@@ -383,23 +430,38 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
         {"uint group = groups[route]; if (!group) return;" if grouped else ""}
         {stage}
         {bind}
-        constexpr uint N = {n}, M = {rows}, STRIDE = {_row_bytes(rate, n)};
+        constexpr uint N = {n}, M = {rows};
+        const uint STRIDE = {stride};
     """
     if unpack:
-        # Keep the codebook values in half. Output scales are applied after
-        # matmul to avoid rounding each scaled weight a second time.
+        # The short GEMV rounds the inverse transform *before* its dot
+        # product. Reuse that exact register transform for the BF16 tile.
+        if short:
+            body, vals, step = _register_rotation(body, vals, n)
+            index = f"""
+                uint lane = tid & 31u;
+                uint row = thread_position_in_grid.x / 32, col = lane*{step};
+                if (row >= M || col >= N) return;
+            """
+        else:
+            index = """
+                uint i = thread_position_in_grid.x;
+                uint row = i / (N/8), col = (i % (N/8))*8;
+                if (row >= M) return;
+            """
+        store = " ".join(
+            f"dst[{j}] = T({v}{' * factor' if stock else ''});"
+            for j, v in enumerate(vals)
+        )
         finish = f"""
-            uint i = thread_position_in_grid.x;
-            uint row = i / (N/8), col = (i % (N/8))*8;
-            if (row >= M) return;
+            {index}
             auto row_data = raw + row * STRIDE;
             {body}
-            auto dst = reinterpret_cast<device half4*>(out + (route*M+row)*N + col);
-            dst[0] = half4({",".join(vals[:4])}) {"* half(factor)" if stock else ""};
-            dst[1] = half4({",".join(vals[4:])}) {"* half(factor)" if stock else ""};
-            if (!col) gain[route*M+row] = {"1.0f" if stock else "float(scale[row])"};
+            auto dst = out + (route*M+row)*N + col;
+            {store}
+            if (!col) gains[route*M+row] = {"1.0f" if stock or short else "float(scale[row])"};
         """
-        inputs, outputs = args + ["book"], ["out", "gain"]
+        inputs, outputs = args + ["book"], ["out", "gains"]
     else:
         # For a row that fits in one SIMD group, invert the Sylvester
         # factor in registers. This saves a separate rotation launch and
@@ -424,7 +486,9 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
                 vals.append(f"tg_scalar_lut[{z} & 63u]")
         clamp = (
             """
-            float z = float(T(16.0f * tanh(float(T(sum)) / 16.0f)));
+            // Fast Metal tanh overflows internally for large arguments.
+            // tanh(10) already rounds to 1 in FP32.
+            float z = float(T(16.0f * tanh(clamp(float(T(sum))/16.f, -10.f, 10.f))));
             sum = max(z,0.0f) * max(z,0.0f);
         """
             if activate
@@ -432,7 +496,6 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
         )
         # Speculative verification reuses the packed row for all candidate
         # tokens. Preserve the lane order of a single-token projection.
-        vectors = "1" if count and not grouped else "BATCH"
         index = "route*B+token"
         if grouped:
             index = "((group >> (8*token)) & 255u) - 1u"
@@ -443,7 +506,7 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
         )
         products = " + ".join(f"dot(vec4[{j}],w{j})" for j in range(step // 4))
         finish = f"""
-            constexpr uint B={vectors};
+            constexpr uint B=BATCH;
             uint lane = tid & 31u;
             uint row = thread_position_in_grid.x / 32;
             if (row >= M) return;
@@ -478,6 +541,11 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
         source=setup + finish,
         compile_options={"math_mode": "fast"},
     )
+
+
+def _unpack_grid(rows, n, short):
+    threads = rows * (32 if short else n // 8)
+    return (threads + 511) // 512 * 512
 
 
 def _apply(
@@ -545,10 +613,11 @@ def _apply(
     if x is None:
         return kernel(
             inputs=inputs,
-            grid=((rows * n // 8 + 511) // 512 * 512, count or 1, 1),
+            template=[("T", dtype or mx.float16)],
+            grid=(_unpack_grid(rows, n, short), count or 1, 1),
             threadgroup=(512, 1, 1),
             output_shapes=[(count or 1, rows, n), (count or 1, rows)],
-            output_dtypes=[mx.float16, mx.float32],
+            output_dtypes=[dtype or mx.float16, mx.float32],
         )
     routes = ids.size if ids is not None else count or x.size // n
     batch = routes if dense and routes <= 4 else 1
@@ -582,17 +651,19 @@ def dense(x, p, table):
     z = x * _signs(n, p["seed"]) if short else rotate(x, p["seed"], p.get("block", 0))
     # Keep the FP32 vocabulary projection on Metal. Large FP32 MLX
     # matmuls can reduce the precision of the rotated input on this GPU.
-    if x.dtype != mx.float32 and x.size // n >= 16 and not short:
-        # Bound the unpacked tiles. Accumulate before the per-row scale in
-        # FP32: squared-ReLU outliers at the start of the prompt can exceed
-        # 65504 in W2 and poison the draft attention cache.
+    if x.dtype != mx.float32 and x.size // n >= 8:
+        # BF16 preserves the exponent range needed by squared-ReLU W2.
+        # Keep each decoded weight tile under 16 MiB.
+        z = z.astype(mx.bfloat16)
         blocks = []
         tile = max(1, (1 << 23) // n)
         for start in range(0, rows, tile):
             end = min(start + tile, rows)
             part = {key: p[key][start:end] for key in ("codes", "scales")}
-            w, scale = _apply(part, table, p["rate"], end - start, n)
-            prod = mx.matmul(z, w[0].astype(mx.float32).T)
+            w, scale = _apply(
+                part, table, p["rate"], end - start, n, dtype=mx.bfloat16, short=short
+            )
+            prod = mx.matmul(z, w[0].T)
             out = (prod.astype(mx.float32) * scale[0]).astype(x.dtype)
             blocks.append(out)
         return mx.concatenate(blocks, axis=-1)
@@ -650,144 +721,155 @@ def _inputs(x, rate, quantize, short=False):
     return x.astype(mx.float32) if rate == "mxfp4" else rotate(x)
 
 
-def _prefill(x, records, ids, rate, table, inter, quantize):
-    """Group by expert. Decode each active matrix once, never once per hit.
-
-    Sort by occupancy to bound padding. Materialize at most eight experts'
-    weights at once, even on a 512-token prefill touching the whole bank.
-    """
-    dim, k = x.shape[-1], ids.shape[-1]
-    # Round W1 after inversion before the routed BF16/FP8 boundary.
-    fold = quantize and x.dtype == mx.bfloat16 and rate in _PERIODS
-    z = (fp8_round(x) if fold else _inputs(x, rate, quantize)).reshape(-1, dim)
-    order = np.argsort(ids.ravel(), kind="stable")
-    experts, counts = np.unique(ids, return_counts=True)
-    starts = counts.cumsum() - counts
-    groups = np.argsort(-counts)
-    outputs, restore = [], []
-    for start in range(0, len(groups), 8):
-        group = groups[start : start + 8]
-        batch = [records[int(experts[j])] for j in group]
-        slots = np.full((len(group), counts[group[0]]), -1, np.int32)
-        for row, j in enumerate(group):
-            slots[row, : counts[j]] = order[starts[j] : starts[j] + counts[j]]
-
-        def matmul(a, m, n, offset, batch=batch):
-            w, gain = _apply(batch, table, rate, m, n, offset=offset)
-            if fold:
-                w = rotate(w.astype(mx.float32) * gain[..., None], inverse=True)
-                w = w.astype(mx.bfloat16)
-            # W2 can exceed the FP16 range even before applying the gain.
-            prod = mx.matmul(
-                a.astype(mx.float32), w.astype(mx.float32).swapaxes(-1, -2)
+def _expert_tile(x, bank, refs, rate, table, inter, quantize, offsets, gemv):
+    """One packed row per expert. x is [experts, padded hits, dim]."""
+    dim = x.shape[-1]
+    mixed = rate == "mixed"
+    if mixed:
+        args = [*bank, mixed_shifts(), refs]
+    elif refs is None:
+        args = list(bank)
+    else:
+        args = [bank, refs]
+    count = len(bank) if refs is None else -2 if offsets else -1
+    if rate == "mxfp4":
+        table = mx.array(_FP4, mx.float16)
+    else:
+        table = table.astype(mx.float16)
+    for down, rows in enumerate((inter, dim)):
+        batch, hits, n = x.shape
+        short = _fits_simd(rate, n) or (
+            not down
+            and n == 768
+            and (mixed or rate in _PERIODS)
+            and quantize
+            and x.dtype == mx.bfloat16
+        )
+        offset = down if mixed or not down else _matrix_bytes(rate, inter, dim)
+        z = _inputs(x, rate, quantize, short)
+        kernel = _projection(
+            rate,
+            rows,
+            n,
+            count,
+            offset,
+            not gemv,
+            not down,
+            short,
+            False,
+            False,
+        )
+        if gemv:
+            x = kernel(
+                inputs=[z, *args, table],
+                template=[("REPEAT", 1), ("T", x.dtype), ("BATCH", hits)],
+                grid=((rows + 15) // 16 * 512, batch, 1),
+                threadgroup=(512, 1, 1),
+                output_shapes=[(batch, hits, rows)],
+                output_dtypes=[x.dtype],
+            )[0]
+        else:
+            # Keep unpacking behind the previous projection. Without this
+            # dependency MLX can schedule every weight tile in the layer at once.
+            # MLX selects a different reduction for a single matrix.
+            # Keep singleton tails on the same batched path across arbitrary
+            # I/O splits. The padding matrix is zero, never a second decode.
+            matrices = max(2, batch)
+            w, gains = kernel(
+                inputs=[*args, mx.depends(table, z)],
+                template=[("T", mx.bfloat16)],
+                grid=(_unpack_grid(rows, n, short), batch, 1),
+                threadgroup=(512, 1, 1),
+                output_shapes=[(matrices, rows, n), (matrices, rows)],
+                output_dtypes=[mx.bfloat16, mx.float32],
+                init_value=0 if batch == 1 else None,
             )
-            if not fold:
-                prod = prod * gain[:, None, :]
-            return prod.astype(x.dtype)
-
-        first = matmul(z[mx.array(slots.clip(min=0) // k)], inter, dim, 0)
-        active = clamped_relu2(first, routed=True)
-        hidden = fp8_round(active) if fold else _inputs(active, rate, quantize)
-        out = matmul(hidden, dim, inter, _matrix_bytes(rate, inter, dim))
-        valid = np.flatnonzero(slots.ravel() >= 0)
-        out = out.reshape(-1, dim)[mx.array(valid, mx.int32)]
-        mx.eval(out)
-        outputs.append(out)
-        restore.append(slots.ravel()[valid])
-    return mx.concatenate(outputs)[
-        mx.array(np.argsort(np.concatenate(restore)), mx.int32)
-    ]
+            prod = mx.matmul(z.astype(mx.bfloat16), w.swapaxes(-1, -2))
+            x = (prod[:batch].astype(mx.float32) * gains[:batch, None]).astype(x.dtype)
+            if not down:
+                x = clamped_relu2(x, routed=True)
+    return x
 
 
-@lru_cache(None)
-def _two_matrix(rate, count):
-    """One group per active expert. Keep all 4096 intermediate values in SRAM."""
-    dim, inter = 768, 4096
-    args, bind = _bindings(count, 0, inter, dim, rate)
-    up, indices = _unpack(rate, dim)
-    up, vals, step = _register_rotation(
-        up, [f"tg_scalar_lut[{idx}]" for idx in indices], dim
-    )
-    down, indices = _unpack(rate, inter)
-    vals2 = [f"float(tg_scalar_lut[{idx}])" for idx in indices]
-    dot1 = "+".join(
-        f"dot(vec4[{i // 4}],float4({','.join(vals[i : i + 4])}))"
-        for i in range(0, step, 4)
-    )
-    dot2 = "+".join(
-        f"dot(vec4[{i // 4}],float4({','.join(vals2[i : i + 4])}))" for i in (0, 4)
-    )
-    return mx.fast.metal_kernel(
-        name=f"nano_pair_{rate}",
-        input_names=["x", "book", "signs"] + args,
-        output_names=["out"],
-        source=f"""
-            constexpr uint N = {dim}, M = {inter};
-            uint tid = thread_position_in_threadgroup.x;
-            uint route = threadgroup_position_in_grid.y;
-            uint lane = tid%32;
-            threadgroup half tg_scalar_lut[4096];
-            threadgroup float hidden[M];
-            for (uint i=tid; i<4096; i+=NT) tg_scalar_lut[i] = book[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            {bind}
-            auto vec4 = reinterpret_cast<const device float4*>(x+(route/REPEAT)*N+lane*{step});
-            for (uint row=tid/32; row<M; row+=NT/32) {{
-                auto row_data = raw + row*{_row_bytes(rate, dim)}u;
-                uint col = lane*{step};
-                {up}
-                float sum = simd_sum({dot1});
-                if (!lane) {{
-                    float z = max(0.f,float(T(16.f*tanh(float(T(sum))/16.f))));
-                    hidden[row] = float(T(z*z));
-                }}
-            }}
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i=tid; i<M; i+=NT) {{
-                float z = hidden[i];
-                float peak = simd_max(z)/448.0f;
-                float s = as_type<float>((as_type<uint>(peak)+0x7fffffu)&0x7f800000u);
-                float step = max(as_type<float>(as_type<uint>(z)&0x7f800000u)/8.f,
-                                 s==0 ? 1.f : s/512.f);
-                hidden[i] = rint(z/step)*step * signs[i];
-            }}
-            for (uint step=1; step<M; step*=2) {{
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint i=tid; i<M/2; i+=NT) {{
-                    uint j = (i/step)*(step*2) + i%step;
-                    float a=hidden[j], b=hidden[j+step];
-                    hidden[j]=a+b;
-                    hidden[j+step]=a-b;
-                }}
-            }}
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto w2 = raw + {_matrix_bytes(rate, inter, dim)}u;
-            auto scale2 = reinterpret_cast<const device half*>(w2+{dim * _row_bytes(rate, inter)}u);
-            for (uint row=tid/32; row<N; row+=NT/32) {{
-                auto row_data = w2+row*{_row_bytes(rate, inter)}u;
-                float acc = 0;
-                for (uint col=lane*8; col<M; col+=256) {{
-                    {down}
-                    auto vec4 = reinterpret_cast<const threadgroup float4*>(hidden+col);
-                    acc += {dot2};
-                }}
-                float sum = simd_sum(acc)*float(scale2[row])/64.f;
-                if (!lane) out[route*N+row] = T(sum);
-            }}
-        """,
-    )
+def _prefill(
+    x, records, ids, rate, table, inter, quantize, *, offsets=False, load=None
+):
+    """Bucket whole experts by occupancy, then restore token and router order.
 
-
-def _pair(x, batch, table, rate, repeat):
-    nt = 1024
-    return _two_matrix(rate, len(batch))(
-        inputs=[x, table.astype(mx.float16), _signs(4096, 0), *batch],
-        template=[("T", mx.bfloat16), ("NT", nt), ("REPEAT", repeat)],
-        grid=(nt, len(batch), 1),
-        threadgroup=(nt, 1, 1),
-        output_shapes=[(len(batch), 768)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    A loaded group can alias a reusable I/O buffer. Submit its projections
+    before requesting the next one. The loader fences only buffer reuse.
+    """
+    dim, top = x.shape[-1], ids.shape[-1]
+    flat = np.asarray(ids).reshape(-1)
+    experts, counts = np.unique(flat, return_counts=True)
+    order = np.argsort(flat, kind="stable")
+    bases = counts.cumsum() - counts
+    x = x.reshape(-1, dim)
+    if load is None:
+        sources = [(np.arange(len(experts)), records, experts)]
+    else:
+        sources = load(experts, counts)
+    outputs, restore = [], []
+    for subset, bank, refs in sources:
+        begin = len(outputs)
+        # MLX queues several projections before it releases their tiles.
+        # With 12 MiB per matrix the full 512-expert pass peaks below
+        # 384 MiB on M5 Max, including activations and route restoration.
+        bound = max(1, (12 << 20) // (2 * dim * inter))
+        by_count = np.argsort(-counts[subset])
+        start = 0
+        while start < len(subset):
+            high = counts[subset[by_count[start]]]
+            # On M5 Max the eight-row register tile wins for sparse
+            # experts. A 16-row tile spills registers at production width.
+            gemv = high <= 8
+            hits = 1 << max(2, (int(high) - 1).bit_length())
+            limit = max(1, (32 << 20) // (hits * inter * 4))
+            if not gemv:
+                limit = min(limit, bound)
+            if isinstance(bank, (dict, list)):
+                limit = min(limit, 16)
+            end = min(start + limit, len(subset))
+            # Don't pad a long tail of cold experts up to the hottest count.
+            floor = hits // 2 + 1 if hits > 4 else 1
+            while counts[subset[by_count[end - 1]]] < floor:
+                end -= 1
+            pick = by_count[start:end]
+            group = subset[pick]
+            pos = np.arange(hits)[None, :]
+            valid = pos < counts[group, None]
+            slots = order[bases[group, None] + np.where(valid, pos, 0)].astype(np.int32)
+            data = bank
+            if isinstance(bank, (dict, list)):
+                data = [bank[int(e)] for e in refs[pick]]
+                lookup = None
+            else:
+                lookup = mx.array(refs[pick], mx.uint64 if offsets else mx.uint32)
+            tokens = mx.array(slots // top)
+            if len(outputs) > begin:
+                tokens = mx.depends(tokens, outputs[-1])
+            out = _expert_tile(
+                x[tokens],
+                data,
+                lookup,
+                rate,
+                table,
+                inter,
+                quantize,
+                offsets,
+                gemv,
+            )
+            valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
+            packed = out.reshape(-1, dim)[valid_rows]
+            mx.async_eval(packed)
+            outputs.append(packed)
+            restore.append(slots[valid])
+            start = end
+        if load is not None:
+            # Only the final tile is needed to fence reuse of this I/O buffer.
+            mx.eval(outputs[-1])
+    index = mx.array(np.argsort(np.concatenate(restore)), mx.int32)
+    return mx.concatenate(outputs)[index].reshape(*ids.shape, dim)
 
 
 @lru_cache(None)
@@ -817,6 +899,70 @@ def _route_groups():
     )
 
 
+def _groups(ids):
+    return _route_groups()(
+        inputs=[ids],
+        template=[("R", ids.size)],
+        grid=(ids.size, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(ids.size,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+
+
+def mixed_moe(x, records, ids, books, inter):
+    """Decode packed rows with one grid per projection and no per-rate dispatch."""
+    slab, blocks, rates = records
+    routes = blocks if ids is None else ids
+    dim, top = x.shape[-1], routes.shape[-1]
+    if routes.shape[:-1] != x.shape[:-1] or not 0 < top <= 16:
+        raise ValueError("invalid mixed expert routing shape")
+    if x.size // dim >= 5:
+        if ids is None:
+            _, first, ids = np.unique(
+                np.asarray(blocks), return_index=True, return_inverse=True
+            )
+            ids = ids.reshape(blocks.shape)
+            locations = mx.array(first, mx.int32)
+            records = slab, blocks.reshape(-1)[locations], rates.reshape(-1)[locations]
+        return _prefill(x, records, ids, "mixed", books, inter, True)
+    args = [slab, blocks, rates, mixed_shifts()]
+    if ids is not None:
+        args.append(ids)
+    grouped = 2 <= x.size // dim <= 4
+    if grouped:
+        args.append(_groups(routes))
+    for down, rows in enumerate((inter, dim)):
+        n = x.shape[-1]
+        short = _fits_simd(MIXED_RATES[0], n) or (not down and n == 768)
+        z = _inputs(x, MIXED_RATES[0], True, short)
+        kernel = _projection(
+            "mixed",
+            rows,
+            n,
+            -2 if ids is None else -1,
+            down,
+            False,
+            not down,
+            short,
+            False,
+            grouped,
+        )
+        x = kernel(
+            inputs=[z, *args, books],
+            template=[
+                ("REPEAT", 1 if down else top),
+                ("T", x.dtype),
+                ("BATCH", 4 if grouped else 1),
+            ],
+            grid=(rows * 32, routes.size, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(*routes.shape, rows)],
+            output_dtypes=[x.dtype],
+        )[0]
+    return x
+
+
 def _record_groups(z, records, ids):
     # Standalone record lists have a Metal binding limit. Group *experts*,
     # not tokens, then undo the permutation before the routing reduction.
@@ -841,7 +987,7 @@ def _record_groups(z, records, ids):
 def moe(
     x, records, ids, rate, table, inter, *, quantize=True, pairs=None, offsets=False
 ):
-    """One output per route. Reuse each decoded row across up to four tokens."""
+    """Return one row per route, grouped by expert during prefill."""
     resident = isinstance(records, mx.array)
     if not resident:
         ids = np.asarray(ids, dtype=np.int32)
@@ -850,12 +996,8 @@ def moe(
         raise ValueError("invalid expert routing shape")
     if not ids.size or not dim or not inter:
         raise ValueError("empty expert input")
-    # For sparsely routed prompts, materializing both 3M-weight matrices per
-    # hit costs more than reading the packed rows directly. Use GEMM only
-    # once the batch offers meaningful reuse of each expert.
-    if x.size // dim >= 16 and ids.size >= 16 * len(np.unique(np.asarray(ids))):
-        out = _prefill(x, records, np.asarray(ids), rate, table, inter, quantize)
-        return out.reshape(*ids.shape, dim)
+    if x.size // dim >= 5:
+        return _prefill(x, records, ids, rate, table, inter, quantize, offsets=offsets)
     up = _fits_simd(rate, dim) or (
         dim == 768 and rate in _PERIODS and quantize and x.dtype == mx.bfloat16
     )
@@ -900,14 +1042,7 @@ def moe(
     if resident:
         groups = None
         if grouped:
-            groups = _route_groups()(
-                inputs=[ids],
-                template=[("R", ids.size)],
-                grid=(ids.size, 1, 1),
-                threadgroup=(64, 1, 1),
-                output_shapes=[(ids.size,)],
-                output_dtypes=[mx.uint32],
-            )[0]
+            groups = _groups(ids)
         out = project(z, records, top, groups)
     elif grouped:
         parts, order = [], []
@@ -916,15 +1051,7 @@ def moe(
             order.extend(positions)
         out = mx.concatenate(parts)[mx.array(np.argsort(order), mx.int32)]
     else:
-        parts = []
-        step = 16 // top
-        for i in range(0, len(z), step):
-            batch = [records[int(e)] for e in ids.reshape(-1, top)[i : i + step].flat]
-            if step > 1 and len(z) > 1 and up and dim == 768 and inter == 4096:
-                parts.append(_pair(z[i : i + step], batch, table, rate, top))
-            else:
-                parts.append(project(z[i : i + step], batch, top))
-        out = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+        out = project(z, [records[int(e)] for e in ids.flat], top)
     return out.reshape(*ids.shape, dim)
 
 
@@ -1289,6 +1416,188 @@ def _delta_kernel():
     )
 
 
+@lru_cache(None)
+def _conv_kernel():
+    return mx.fast.metal_kernel(
+        name="nano_causal_conv",
+        input_names=["inputs", "filters"],
+        output_names=["out"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            uint d = i % D, batch = i / (D * T);
+            uint start = i + batch * (K - 1) * D;
+            float sum = 0;
+            #pragma unroll
+            for (uint j=0; j<K; ++j)
+                sum += float(inputs[start+j*D]) * float(filters[d*K+j]);
+            out[i] = Out(sum / (1.f + exp(-sum)));
+        """,
+    )
+
+
+def causal_conv(inputs, conv):
+    b, n, d = inputs.shape
+    t = n - conv.shape[1] + 1
+    return _conv_kernel()(
+        inputs=[inputs, conv],
+        template=[("D", d), ("T", t), ("K", conv.shape[1]), ("Out", inputs.dtype)],
+        grid=(b * t * d, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, t, d)],
+        output_dtypes=[inputs.dtype],
+    )[0]
+
+
+@lru_cache(None)
+def _wy_factors():
+    # One SIMD group constructs a row of the strictly lower UT system.
+    # Interleave a read-only query after each triple of reflections. The
+    # fourth row reads the updated state and never contributes to an update.
+    return mx.fast.metal_kernel(
+        name="nano_wy_factors",
+        input_names=["gram", "g", "beta"],
+        output_names=["lower", "factors"],
+        source="""
+            uint batch = thread_position_in_grid.z, head = thread_position_in_grid.y;
+            uint local = thread_position_in_grid.x;
+            uint index = (batch*H+head)*C*1024 + local;
+            uint chunk = index / 1024, i = local / 32 % 32, j = local % 32;
+            uint t = (local/1024) * 8 + j/4;
+            uint pos = (batch*T + t)*H + head;
+            // A severe decay can erase later small terms in a prefix
+            // sum. Multiply only the factors inside each causal interval.
+            float decay = t < T ? exp(float(g[pos])) : 1.f;
+            float incoming=1.f, pair=1.f, outgoing=1.f;
+            #pragma unroll
+            for (uint u=0; u<8; ++u) {
+                float d=simd_broadcast(decay, ushort(4*u));
+                if (u<=j/4) incoming*=d;
+                if (j/4<u && u<=i/4) pair*=d;
+                if (u>j/4) outgoing*=d;
+            }
+            float inv = rsqrt(gram[chunk*1024 + j*33]+1.e-6f);
+            bool read = j%4==3;
+            float gain = t>=T ? 0.f : read ? rsqrt(float(D)) : -float(beta[pos*3+j%4]);
+            float a = simd_broadcast(gain*inv, ushort(i));
+            lower[index] = j<i && !read ? a * inv * gram[index] * pair : 0.f;
+            if (i==0) {
+                float last = simd_broadcast(incoming, 31);
+                uint offset = (chunk*32+j)*4;
+                factors[offset] = read ? 0.f : -gain;
+                factors[offset+1] = gain * inv * incoming;
+                factors[offset+2] = read ? 0.f : inv * outgoing;
+                factors[offset+3] = last;
+            }
+        """,
+    )
+
+
+@lru_cache(None)
+def _wy_kernel():
+    # Map an eight-token chunk (24 updates + 8 reads) to the 32 lanes.
+    # Solve all RHS columns in parallel with the state held in registers.
+    return mx.fast.metal_kernel(
+        name="nano_wy_apply",
+        input_names=["rows", "values", "lower", "factors", "state"],
+        output_names=["out", "final"],
+        source="""
+            uint lane = thread_index_in_simdgroup;
+            uint batch = thread_position_in_grid.z, head = thread_position_in_grid.y;
+            uint bh = batch*H+head, v = thread_position_in_grid.x / 32;
+            constexpr uint R = (D+31)/32;
+            float s[R];
+            #pragma unroll
+            for (uint r=0; r<R; ++r) {
+                uint d = r*32+lane;
+                s[r] = d<D ? state[(bh*D+d)*V+v] : 0.f;
+            }
+            for (uint c=0; c<C; ++c) {
+                uint start = (bh*C+c)*32;
+                auto f = factors+(start+lane)*4;
+                uint t = c*8+lane/4, pos = (batch*T+t)*H+head;
+                float u = 0;
+                #pragma unroll
+                for (uint j=0; j<32; ++j) {
+                    float p = 0;
+                    #pragma unroll
+                    for (uint r=0; r<R; ++r) {
+                        uint d = r*32+lane;
+                        if (d<D) p += float(rows[(start+j)*D+d])*s[r];
+                    }
+                    float dot = simd_sum(p);
+                    if (lane==j) u = dot*f[1];
+                }
+                if (lane%4!=3 && t<T)
+                    u += f[0]*float(values[(pos*3+lane%4)*V+v]);
+                // u = (I - lower)^-1 rhs, with query rows interleaved.
+                #pragma unroll
+                for (uint j=0; j<32; ++j)
+                    if (j%4!=3)
+                        u += lower[(start+lane)*32+j]*simd_broadcast(u, ushort(j));
+                if (lane%4==3 && t<T) out[pos*V+v] = Out(u);
+                float a = u*f[2];
+                #pragma unroll
+                for (uint r=0; r<R; ++r) s[r] *= f[3];
+                #pragma unroll
+                for (uint j=0; j<32; ++j) if (j%4!=3) {
+                    float weight = simd_broadcast(a, ushort(j));
+                    #pragma unroll
+                    for (uint r=0; r<R; ++r) {
+                        uint d = r*32+lane;
+                        if (d<D) s[r] += weight*float(rows[(start+j)*D+d]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint r=0; r<R; ++r) {
+                uint d = r*32+lane;
+                if (d<D) final[(bh*D+d)*V+v] = s[r];
+            }
+        """,
+    )
+
+
+def _chunk_delta(q, k, v, g, beta, state):
+    b, t, h, d = q.shape
+    width, chunks = v.shape[-1], (t + 7) // 8
+    rows = mx.concatenate([k, q[..., None, :]], -2).swapaxes(1, 2)
+    if t % 8:
+        rows = mx.pad(rows, [(0, 0), (0, 0), (0, 8 - t % 8), (0, 0), (0, 0)])
+    rows = mx.contiguous(rows.reshape(b * h * chunks, 32, d))
+    # The model's BF16 operands are exactly representable in TF32. Normalize
+    # *after* the Gram product. Split arbitrary FP32 inputs into high and
+    # residual parts to avoid reduced-precision products on M5.
+    z = rows.astype(mx.float32)
+    if rows.dtype == mx.float32:
+        hi = (z.view(mx.uint32) & 0xFFFFE000).view(mx.float32)
+        lo = z - hi
+        correction = mx.matmul(lo, hi.swapaxes(-1, -2))
+        gram = (
+            mx.matmul(hi, hi.swapaxes(-1, -2))
+            + correction
+            + correction.swapaxes(-1, -2)
+        )
+    else:
+        gram = mx.matmul(z, z.swapaxes(-1, -2))
+    dims = [("C", chunks), ("T", t), ("H", h), ("D", d)]
+    lower, factors = _wy_factors()(
+        inputs=[gram, g, beta],
+        template=dims,
+        grid=(chunks * 1024, h, b),
+        threadgroup=(256, 1, 1),
+        output_shapes=[gram.shape, (len(rows), 32, 4)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return _wy_kernel()(
+        inputs=[rows, v, lower, factors, state],
+        template=[*dims, ("V", width), ("Out", v.dtype)],
+        grid=(width * 32, h, b),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, t, h, width), state.shape],
+        output_dtypes=[v.dtype, mx.float32],
+    )
+
+
 def delta_product(q, k, v, g, beta, state):
     b, t, h, d = q.shape
     width = v.shape[-1]
@@ -1300,6 +1609,8 @@ def delta_product(q, k, v, g, beta, state):
         or state.shape != (b, h, d, width)
     ):
         raise ValueError("invalid three-step delta product shapes")
+    if t >= 16:
+        return _chunk_delta(q, k, v, g, beta, state)
     return _delta_kernel()(
         inputs=[q, k, v, g, beta, state],
         template=[("K", d), ("H", h), ("V", width), ("T", v.dtype)],
@@ -1313,6 +1624,12 @@ def delta_product(q, k, v, g, beta, state):
 @lru_cache(None)
 def _fp8_book():
     return mx.from_fp8(mx.arange(256).astype(mx.uint8), mx.float32)
+
+
+def clear_constants():
+    # Cached arrays retain their creating MLX stream (notably in the server).
+    for constant in (_paley, _signs, _fp8_book, mixed_shifts):
+        constant.cache_clear()
 
 
 def _cache_args(x):
@@ -1358,42 +1675,94 @@ def _index_kernel():
     )
 
 
-def index_topk(q, keys, weights, position, topk):
-    """Weighted ReLU scores, with chronological tie breaking even at zero."""
+def _prefix(cache, start, end):
+    if not isinstance(cache, tuple):
+        return cache[:, start:end].astype(mx.float32)
+    codes, scales = (v[:, start:end] for v in cache)
+    values = mx.from_fp8(codes, mx.float32).reshape(*scales.shape, -1)
+    return (values * scales[..., None]).reshape(codes.shape)
+
+
+@lru_cache(None)
+def _reduce_scores():
+    return mx.fast.metal_kernel(
+        name="nano_index_reduce",
+        input_names=["dots", "weights"],
+        output_names=["scores"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            uint n = dots_shape[3], t = dots_shape[1];
+            uint key = i%n, row = i/n;
+            float sum = 0;
+            #pragma unroll
+            for (uint h=0; h<H; ++h)
+                sum += max(0.f, dots[(row*H+h)*n+key])*weights[row*H+h];
+            scores[i] = key <= n-t+row%t ? sum : -INFINITY;
+        """,
+    )
+
+
+def _index_scores(q, keys, weights, position):
     b, t, h, d = q.shape
     n = position + t
-    if n <= topk:
-        return None
-    args = _cache_args(keys)
-    fp8 = isinstance(keys, tuple)
-    if args[0].shape[1] < n or args[0].shape[-1] != d or weights.shape != (b, t, h):
-        raise ValueError("invalid index cache shape")
-    # At million-token contexts a full [512, length] sort alone consumes
-    # gigabytes. Limit each score matrix to 32 MiB and keep only the winners.
-    chunk = max(1, (8 << 20) // (b * n))
-    if t > chunk:
-        parts = []
-        for start in range(0, t, chunk):
-            end = min(start + chunk, t)
-            winners = index_topk(
-                q[:, start:end], keys, weights[:, start:end], position + start, topk
-            )
-            if winners is None:
-                winners = mx.broadcast_to(
-                    mx.arange(topk, dtype=mx.uint32), (b, end - start, topk)
-                )
-            mx.eval(winners)
-            parts.append(winners)
-        return mx.concatenate(parts, axis=1)
-    scores = _index_kernel()(
-        inputs=[q, *args, _fp8_book(), weights, mx.array([position], mx.uint32)],
-        template=[("D", d), ("H", h), ("FP8", fp8)],
-        grid=(32 * n, b * t, 1),
+    # For a short query or very long context, read the packed keys in
+    # place. The query tiler makes these cases small in the time axis.
+    if t <= 4 or b * n * d > 1 << 19 or b * t * h * n > 2 << 20:
+        return _index_kernel()(
+            inputs=[
+                q,
+                *_cache_args(keys),
+                _fp8_book(),
+                weights,
+                mx.array([position], mx.uint32),
+            ],
+            template=[("D", d), ("H", h), ("FP8", isinstance(keys, tuple))],
+            grid=(32 * n, b * t, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(b, t, n)],
+            output_dtypes=[mx.float32],
+        )[0]
+    query = q.astype(mx.float32).reshape(b, t * h, d)
+    bank = _prefix(keys, 0, n)
+    dots = mx.matmul(query, bank.swapaxes(1, 2)).reshape(b, t, h, n)
+    return _reduce_scores()(
+        inputs=[dots, weights],
+        template=[("H", h)],
+        grid=(b * t * n, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(b, t, n)],
         output_dtypes=[mx.float32],
     )[0]
-    return mx.contiguous(mx.argsort(-scores, axis=-1)[..., :topk])
+
+
+def index_topk(q, keys, weights, position, topk):
+    """Partition only visible scores. Bound scratch across query and key axes."""
+    b, t, h, d = q.shape
+    n = position + t
+    if n <= topk:
+        return None
+    data = _cache_args(keys)[0]
+    if data.shape[1] < n or data.shape[-1] != d or weights.shape != (b, t, h):
+        raise ValueError("invalid index cache shape")
+    # Leave room for partition indices, key tiles and FP32 reductions.
+    chunk = max(1, (3 << 17) // (b * n))
+    parts = []
+    for start in range(0, t, chunk):
+        end = min(start + chunk, t)
+        if position + end <= topk:
+            winners = mx.broadcast_to(
+                mx.arange(topk, dtype=mx.uint32), (b, end - start, topk)
+            )
+        else:
+            scores = _index_scores(
+                q[:, start:end], keys, weights[:, start:end], position + start
+            )
+            order = mx.argpartition(-scores, kth=topk, axis=-1)
+            winners = mx.contiguous(order[..., :topk])
+        if t > chunk:
+            mx.eval(winners)
+        parts.append(winners)
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
 
 
 @lru_cache(None)
@@ -1479,6 +1848,31 @@ def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None):
         raise ValueError("incompatible K/V cache")
     if indices is not None and indices.shape[:2] != (b, t):
         raise ValueError("incompatible sparse attention indices")
+    if indices is None and t > 1 and cursor is None:
+        # MLX aligns the last query with the last key for "causal". Slice
+        # away unused cache capacity, including on a resumed prompt.
+        end = position + t
+        query = q.swapaxes(1, 2).astype(mx.float32)
+        k_t = _prefix(keys, 0, end)[:, None]
+        v_t = _prefix(values, 0, end)[:, None]
+        # The M5 tensor path can round FP32 operands to TF32. For FP32
+        # callers request the full-precision vector path (<=32 queries per
+        # KV head). The model's BF16 prefill uses the full FlashAttention tile.
+        vector = q.dtype == mx.float32 and d in (64, 96, 128, 192, 256, 512)
+        step = max(1, 32 // h) if vector else t
+        parts = []
+        for start in range(0, t, step):
+            stop = min(t, start + step)
+            parts.append(
+                mx.fast.scaled_dot_product_attention(
+                    query[:, :, start:stop],
+                    k_t[:, :, : position + stop],
+                    v_t[:, :, : position + stop],
+                    scale=d**-0.5,
+                    mask="causal",
+                )
+            )
+        return mx.concatenate(parts, 2).swapaxes(1, 2).astype(q.dtype)
     ids = (
         mx.zeros((1, 1, 1), mx.uint32) if indices is None else indices.astype(mx.uint32)
     )

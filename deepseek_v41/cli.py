@@ -164,7 +164,7 @@ def dispatch(argv, *, cuda=False):
     ):
         return None
     command = argv[0]
-    if command in ("run", "benchmark", "serve", "generate") or (
+    if command in ("run", "bench", "benchmark", "serve", "generate") or (
         cuda and command == "download"
     ):
         # Match the model, never another argument such as a prompt or adapter.

@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 
 import torch
+from safetensors.torch import load_file
 
-from runtime_mlx.mistral5 import FORMAT, MENUS
+from runtime_mlx.mistral5.layout import validate_affine, validate_books, validate_layers
 
 from . import codecs as codec
 from .arch import Mistral5NanoConfig
@@ -50,24 +51,29 @@ def raw(tensor):
 
 
 def packed_matrix(data, name, meta, device):
-    return dict(
-        meta,
-        codes=data[name + ".codes"].to(device),
-        scales=data[name + ".scales"].to(device),
-    )
+    fields = ("codes", "scales")
+    if meta["rate"] == "q4_g64":
+        fields += ("biases",)
+        if any(name + "." + k not in data for k in fields):
+            raise ValueError(f"incomplete q4_g64 matrix {name}")
+        validate_affine(
+            name,
+            meta,
+            *(data[name + "." + k] for k in fields),
+            torch.int32,
+            torch.bfloat16,
+        )
+    return dict(meta, **{k: data[name + "." + k].to(device) for k in fields})
 
 
 def verify_tier(root, manifest=None, *, defer_expert_hashes=False):
     root = Path(root)
     if manifest is None:
         manifest = read_json(root / "manifest.json")
-    files = manifest["files"]
-    if manifest["format"] != FORMAT or manifest["tier"] not in MENUS:
-        raise ValueError("unknown Nano tier")
     c = config(root)
     layers = c.moe_indices
-    if set(manifest["layers"]) != {str(i) for i in layers}:
-        raise ValueError("missing or unexpected layer")
+    sizes = validate_layers(manifest, c, layers, codec.expert_bytes)
+    files = manifest["files"]
     required = {
         "codebooks.pt",
         "spine.safetensors",
@@ -80,11 +86,20 @@ def verify_tier(root, manifest=None, *, defer_expert_hashes=False):
     for name, stat in files.items():
         if not (defer_expert_hashes and name.startswith("experts_layer_")):
             check_file(root / name, stat)
+    if sizes is not None:
+        validate_books(load_pt(root / "codebooks.pt"))
+        data = load_file(root / "spine.safetensors")
+        for name, meta in manifest["spine"]["matrices"].items():
+            packed_matrix(data, name, meta, "cpu")
     for i in layers:
-        rate = manifest["layers"][str(i)]["rate"]
-        if rate not in MENUS[manifest["tier"]] or files[expert_path(i)]["bytes"] != (
-            c.experts * codec.expert_bytes(c.latent, c.expert_hidden, rate)
-        ):
+        layer = manifest["layers"][str(i)]
+        if sizes is not None:
+            expected = sum(sizes[r] for r in layer["expert_rate_ids"])
+        else:
+            expected = c.experts * codec.expert_bytes(
+                c.latent, c.expert_hidden, layer["rate"]
+            )
+        if files[expert_path(i)]["bytes"] != expected:
             raise ValueError("invalid layer rate or length")
     if files["embed_bf16/embed.bin"]["bytes"] != 2 * c.vocab_size * c.dim:
         raise ValueError("incorrect embedding length")
@@ -93,6 +108,7 @@ def verify_tier(root, manifest=None, *, defer_expert_hashes=False):
         expert_bytes
         + files["spine.safetensors"]["bytes"]
         + files["codebooks.pt"]["bytes"]
+        + (manifest.get("expert_index_bytes", 0) if sizes is not None else 0)
     )
     disk = (
         sum(f["bytes"] for f in files.values())

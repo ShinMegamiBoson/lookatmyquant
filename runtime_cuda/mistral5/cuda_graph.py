@@ -10,7 +10,7 @@ from weakref import proxy
 import torch
 import torch.nn.functional as F
 
-from runtime_mlx.mistral5.cache import prompt_spans
+from runtime_mlx.mistral5.cache import MIXER_CHUNK, prefill_window, prompt_spans
 
 from . import triton_kernels as kernels
 from .arch import DSA
@@ -265,10 +265,10 @@ class StreamingSlots:
             self.transient = False
         self.live.clear()
 
-    def cpu_records(self, ids):
+    def cpu_records(self, i, ids):
         ordinal = {e: j for j, e in enumerate(self.live)}
         remap = torch.tensor([ordinal[e] for e in ids.flatten().tolist()]).view_as(ids)
-        return torch.stack(list(self.live.values())), remap
+        return self.bank.compact(i, self.live), remap
 
 
 class FastBank:
@@ -283,11 +283,16 @@ class FastBank:
         if self.slots is not None:
             self.slots.live.clear()
             self.slots.history.clear()
+            # The engine can still hold a reference to these slots after close.
+            self.slots.slot_addr = self.slots.had_miss = self.slots.stream = None
             self.slots = None
 
     def routed(self, prefix, ids, weights):
         i = int(prefix.split(".")[1])
         if i not in self.bank.rates:
+            return
+        if ids.size(-2) >= 5:
+            self.bank.prefetch(prefix, ids, weights)
             return
         ticket = self.slots.ticket(i, ids)
         if self.cut is not None:
@@ -296,7 +301,7 @@ class FastBank:
             self.slots.prefetch(i, ticket)
 
     def mixed(self, i, event):
-        if i in self.bank.rates and event == "end":
+        if i in self.bank.rates and event == "end" and i not in self.bank.pending:
             if self.cut is not None:
                 self.cut(i, None)
             elif not self.recording:
@@ -304,25 +309,43 @@ class FastBank:
 
     def __call__(self, prefix, x, ids):
         i = int(prefix.split(".")[1])
-        rate = self.bank.rates[i]
-        table = self.bank.tables[rate]
         if self.slots is None:
+            if self.bank.mixed:
+                return self.bank.mixed.run(self.bank.slabs[i], x, ids)
+            rate = self.bank.rates[i]
             return kernels.moe(
-                x, ids, self.c, rate, records=self.bank.slabs[i], table=table
+                x,
+                ids,
+                self.c,
+                rate,
+                records=self.bank.slabs[i],
+                table=self.bank.tables[rate],
             )
+        if ids.size(-2) >= 5:
+            return self.bank.prefill(i, x, ids)
+        records = addr = None
         if x.is_cuda:
+            # Replay uses stable address and rate tables. A transfer can change
+            # the record pointer without changing any captured kernel arguments.
+            addr = self.slots.slot_addr[self.slots.layers[i]]
+            if self.bank.mixed:
+                records = (None, None, self.bank.rate_ids[i])
+        else:
+            records, ids = self.slots.cpu_records(i, ids)
+        if self.bank.mixed:
+            out = self.bank.mixed.run(records, x, ids, slot_addr=addr)
+        else:
+            rate = self.bank.rates[i]
             out = kernels.moe(
                 x,
                 ids,
                 self.c,
                 rate,
-                slot_addr=self.slots.slot_addr[self.slots.layers[i]],
+                records=records,
+                slot_addr=addr,
                 live=self.slots.live,
-                table=table,
+                table=self.bank.tables[rate],
             )
-        else:
-            records, remap = self.slots.cpu_records(ids)
-            out = kernels.moe(x, remap, self.c, rate, records=records, table=table)
         if not self.recording:
             self.slots.release()
         return out
@@ -356,10 +379,13 @@ class _Segments:
     def __init__(self, bank):
         self.bank = bank
         self.parts = []
+        # Segments always replay in capture order. Reuse one graph pool
+        # instead of reserving an allocator segment at each of the 56 cuts.
+        self.pool = torch.cuda.graph_pool_handle()
 
     def _begin(self):
         self.current = torch.cuda.CUDAGraph()
-        self.current.capture_begin()
+        self.current.capture_begin(pool=self.pool)
 
     def _cut(self, i, ticket):
         self.current.capture_end()
@@ -421,9 +447,12 @@ class FastDecodeEngine:
         last, hidden = [], []
         for i, prompt in enumerate(prompts):
             row = batch.row(i)
+            row.mixer_chunk = min(chunk_size, MIXER_CHUNK)
             pieces = []
             tokens = torch.as_tensor(prompt, dtype=torch.long)
-            for start, end in prompt_spans(tokens.tolist(), chunk_size=chunk_size):
+            for start, end in prompt_spans(
+                tokens.tolist(), chunk_size=prefill_window(chunk_size)
+            ):
                 ids = tokens[start:end]
                 row.visible = end
                 h = model.run_embeddings(model.embed(ids[None]), row)

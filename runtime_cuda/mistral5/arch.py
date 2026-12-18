@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from runtime_mlx.mistral5.cache import prompt_spans
+from runtime_mlx.mistral5.cache import MIXER_CHUNK, prefill_window, prompt_spans
 
 
 @dataclass(frozen=True)
@@ -655,7 +656,29 @@ class DecoderBlock(nn.Module):
             route = self.mlp.route(w.norm(shortcut, p + "shortcut_moe_pre_norm"))
             if w.on_mixer is not None:
                 w.on_mixer(self.i, "start")
-        if isinstance(self.mixer, GDP):
+        width = getattr(state, "mixer_chunk", MIXER_CHUNK)
+        if x.size(1) > max(4, width):
+            # The shortcut sees the whole window. Only the mixer advances
+            # through it in temporal order, using the same cache per layer.
+            updates = []
+            chunks = list(x.split(width, dim=1))
+            if indices is None:
+                indices = [None] * len(chunks)
+            work = copy(state)
+            for j, part in enumerate(chunks):
+                start = j * width
+                work.position = state.position + start
+                if state.cursor is not None:
+                    work.cursor = state.cursor + start
+                if getattr(state, "visible", None) is not None:
+                    work.visible = work.position + part.size(1)
+                if isinstance(self.mixer, GDP):
+                    updates.append(self.mixer(part, work))
+                else:
+                    result, indices[j] = self.mixer(part, work, indices[j])
+                    updates.append(result)
+            update = torch.cat(updates, 1)
+        elif isinstance(self.mixer, GDP):
             update = self.mixer(x, state)
         else:
             update, indices = self.mixer(x, state, indices)
@@ -785,9 +808,9 @@ class Mistral5NanoModel(nn.Module):
             state.cursor = torch.tensor(
                 [state.position], device=self.device, dtype=torch.long
             )
-        # Identical GEMV/reduction geometry for exact split testing. Fast evaluation
-        # batches the projections but runs precisely the same recurrent kernel.
-        width = 1 if self.reproducible else chunk_size
+        # Keep single-row geometry for explicit reproducibility checks.
+        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
+        width = 1 if self.reproducible else prefill_window(chunk_size)
         chunks = []
         embeddings = self.embed(ids)
         spans = (

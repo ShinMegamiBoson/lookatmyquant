@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from runtime_mlx.mistral5 import FORMAT as NANO_FORMAT
+from runtime_mlx.mistral5 import FORMATS as NANO_FORMATS
 from runtime_mlx.vision_common import DEFAULT_VISION_VARIANT, _normalize_vision_variant
 
 from .downloads import hub_request, resolve_with_hub_cache
@@ -57,7 +57,7 @@ def inspect_pack(path_or_repo: str | Path, *, revision: str | None = None) -> di
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     fmt = manifest.get("format")
-    if fmt == NANO_FORMAT:
+    if fmt in NANO_FORMATS:
         if "variants" in manifest:
             return {"format": fmt, "variants": list(manifest["variants"])}
         params_path = directory / "params.json"

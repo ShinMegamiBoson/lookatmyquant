@@ -69,7 +69,7 @@ from runtime_cuda.cli import (
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .bounded_kv_config import BOUNDED_HELP
-from .mistral5 import FORMAT as NANO_FORMAT
+from .mistral5 import FORMATS as NANO_FORMATS
 from .mistral5.bundle import add_args as add_nano_args
 from .runtime import chat_query_start, opening_query_options
 
@@ -1113,7 +1113,7 @@ class Engine:
         path = resolve_path(args.model)
         fmt = detect_format(path)
         self.fmt = fmt
-        if fmt == NANO_FORMAT:
+        if fmt in NANO_FORMATS:
             from .mistral5.session import NanoSession
 
             self.nano = NanoSession(path, args)
@@ -1594,7 +1594,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
     expected_auth = f"Bearer {api_key}".encode() if api_key else None
     expected_xkey = api_key.encode() if api_key else None
     max_body = MAX_REQUEST_BYTES
-    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", NANO_FORMAT):
+    if getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", *NANO_FORMATS):
         from .vision_common import MAX_IMAGE_BYTES
         max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 

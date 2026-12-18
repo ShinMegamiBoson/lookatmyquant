@@ -8,6 +8,37 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 
 ## Published models
 
+### Mistral 5 Nano (95B, 24 GB to 38 GB resident, down to 10.3 GB Mac streaming)
+
+[The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/mistral-5-nano-lookatmyquant-6b24b44f638d3be5618e99c8) includes `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95.2B total parameters, 6.7B active, 58.1 GB native weights on disk) in three text builds with shared speculative drafting and Pixtral vision companions (`lookatmyquant >= 0.8.8`). The 38 GB and 32 GB builds allocate one trellis rate per layer across all 28 MoE layers. The 24 GB build allocates trellis rates per individual expert (1.75-bit minimum) across all 14,336 experts and pairs them with a leaner 3.23 GB spine (6-bit linear layers plus native 4-bit shared and feed-forward layers), cutting active bytes per token by 22% (from 4.69 to 3.66 GB). All three builds retain the 1.61 GB 16-bit token embedding table on disk (`0 MB` RAM) and support native 8-bit sparse KV caching across a 128K context window on both Apple Silicon (torch-free MLX) and standalone NVIDIA CUDA.
+
+Across the frozen 4-part H100 evaluation — 240 unclipped 32,768-token maximum-effort rollouts across AIME 2025 (60), GPQA Diamond (80), and LiveCodeBench v6 (100), 200 closed-book TriviaQA questions, 24 multi-needle and 3-hop retrieval prompts ranging from 32K to 128K tokens, and 50 ChartQA and DocVQA images — all three compressed builds match the untouched 58.2 GB model on reasoning and long-context recall (exact McNemar `p = 0.12`, `0.11`, and `0.66` against the original):
+
+| Build | Resident weights (GB) | Disk size (GB) | Reasoning & coding (240) | TriviaQA (200) | 32K–128K recall (24) | M5 Max resident (tok/s) | B200 batch 1 / 8 (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Original MXFP4** | 58.2 | 58.1 | 77.5% | 80.5% | 23 / 24 | — | 65.3 / 418 |
+| **[38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB)** | 38.4 | 40.0 | 80.4% | 80.5% | 24 / 24 | — | 40.5 / 201 |
+| **[32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB)** | 32.5 | 34.1 | 81.2% | 77.0% | 23 / 24 | 59.4 | 40.7 / 202 |
+| **[24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB)** | 24.0 | 25.7 | 76.2% | 74.0% | 24 / 24 | 67.4 | 50.3 / 163 |
+
+On NVIDIA H100, the 24 GB build loads in 22.4 GiB (24.1 GB) of VRAM and decodes at 22.7 GiB peak, fully resident on a single 24 GiB GPU with `0.0` CUDA Graph replay difference (`46.7 / 152` tok/s at batch sizes 1 and 8 on H100). On Apple Silicon, passing `--preset 24gb_mac`, `--preset 16gb`, `--preset 12gb`, or `--cache-gb N` streams cold experts directly from SSD into a single reusable Metal slab pool while bypassing the operating system file cache. On an Apple M5 Max, the 24 GB build decodes at 46.2 tok/s at 16.2 GB peak RAM (`97.9%` cache hit rate, `10.4 MB/tok` SSD), 40.1 tok/s at 13.3 GB RAM (`93.6%` hits), and 36.1 tok/s at 10.3 GB RAM (`87.5%` hits) with bit-for-bit identical tokens across presets. Grouped expert prefill, chunkwise parallel linear-attention updates, and macro-window streaming lift 512–8,192-token prefill on the 24 GB build to 332–511 tok/s resident and 302–386 tok/s in `24gb_mac` mode on Apple M5 Max (and 1,010–1,852 tok/s in `16gb` mode on NVIDIA H100, cutting 8K host-to-GPU transfers from 171.4 to 29.2 GB).
+
+Two shared companion repositories work across all three text builds: [3-step Multi-Token Prediction drafters](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-mtp) (`mtp_rtr2` 0.88 GB, `mtp_stock` 1.80 GB) and [four-tier Pixtral vision encoders](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-vision) (`bf16` 3.34 GB, `5.5bpw` 1.15 GB, `4.0bpw` 0.83 GB, `2.5bpw` 0.52 GB), scoring 30–32/50 on ChartQA and DocVQA against 32/50 for the original. Both `lamq generate` and the OpenAI-compatible `lamq serve` endpoint support exact multi-turn prompt prefix caching, reasoning separation (`reasoning_content`), and image inputs.
+
+```sh
+# 24 GB build on a 24 GB Mac (16.2 GB peak RAM, 97.9% expert cache hit rate)
+lamq generate shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    --preset 24gb_mac -p "What is 17 times 23?" --stats
+
+# OpenAI-compatible local server with exact prefix caching, speculative drafter, and vision
+lamq serve shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    --preset 24gb_mac --drafter auto --vision auto --port 8080
+
+# Resident on a 24 GiB+ NVIDIA GPU (22.4 GiB loaded VRAM)
+lamq generate shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    --device cuda --preset all -p "What is 17 times 23?" --stats
+```
+
 ### DeepSeek-V4.1-Flash-1214
 
 [The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/deepseek-v41-flash-1214-lookatmyquant-6b20be2de33cc9d1f2403d3e) has six model sizes and four shared downloads. Choose a model by available memory. The smallest tier streams experts from disk or host memory, so it still needs 177 GB of storage before embeddings and Engram tables.

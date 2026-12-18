@@ -1,4 +1,4 @@
-"""Nano packed projections. A launch sees one format and one pair of matrices.
+"""Nano packed projections. One launch can read all seven expert rates.
 
 Decode and verification rotate activations, then read packed tiles into registers.
 Prefill can amortize unpacking one rotated matrix across many activation rows.
@@ -11,6 +11,8 @@ from math import prod
 
 import torch
 import torch.nn.functional as F
+
+from runtime_mlx.mistral5 import MIXED_RATES
 
 from . import codecs as codec
 from .arch import clamped_relu2, dequant_mxfp4, fp8_round
@@ -60,6 +62,58 @@ if torch.cuda.is_available():
         tl.store(Y + off, z * ((H * P) ** -0.5))
 
     @triton.jit
+    def _affine_tile(W, S, B, rows, start, K: tl.constexpr, BK: tl.constexpr):
+        # One word holds eight low-to-high nibbles. Reconstruct in FP32,
+        # rounding the weight exactly once, as in the builder's decoder.
+        col = start // 8 + tl.arange(0, BK // 8)
+        word = tl.load(W + rows[:, None] * (K // 8) + col[None, :]).to(tl.uint32)
+        group = rows[:, None] * (K // 64) + col[None, :] // 8
+        scale = tl.load(S + group).to(tl.float32)
+        bias = tl.load(B + group).to(tl.float32)
+        shift = (4 * tl.arange(0, 8)).to(tl.uint32)
+        q = ((word[:, :, None] >> shift[None, None, :]) & 15).to(tl.float32)
+        value = q * scale[:, :, None] + bias[:, :, None]
+        return tl.reshape(value, (rows.shape[0], BK)).to(tl.bfloat16)
+
+    @triton.jit
+    def _affine(
+        X,
+        W,
+        S,
+        B,
+        Y,
+        K: tl.constexpr,
+        N: tl.constexpr,
+        M: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        rows = tl.program_id(0).to(tl.int64) * BN + tl.arange(0, BN)
+        safe = tl.minimum(rows, N - 1)
+        if X is None:
+            start = tl.program_id(1) * BK
+            weight = _affine_tile(W, S, B, safe, start, K, BK)
+            dest = Y + rows[:, None] * K + start + tl.arange(0, BK)[None, :]
+            tl.store(dest, weight, mask=(rows < N)[:, None])
+        else:
+            m = tl.arange(0, BM)
+            acc = tl.full((BM, BN, BK), 0.0, tl.float32)
+            for start in range(0, K, BK):
+                weight = _affine_tile(W, S, B, safe, start, K, BK)
+                x = tl.load(
+                    X + m[:, None] * K + start + tl.arange(0, BK)[None, :],
+                    mask=(m < M)[:, None],
+                    other=0.0,
+                )
+                acc += x[:, None, :].to(tl.float32) * weight[None, :, :].to(tl.float32)
+            tl.store(
+                Y + m[:, None] * N + rows[None, :],
+                tl.sum(acc, 2),
+                mask=(m < M)[:, None] & (rows < N)[None, :],
+            )
+
+    @triton.jit
     def _weights(
         W,
         Sc,
@@ -68,7 +122,7 @@ if torch.cuda.is_available():
         rows,
         start,
         K: tl.constexpr,
-        ROW: tl.constexpr,
+        ROW,
         FMT: tl.constexpr,
         BK: tl.constexpr,
     ):
@@ -96,6 +150,12 @@ if torch.cuda.is_available():
                     shift[None, :] > 20, hi << ((32 - shift[None, :]) & 31), 0
                 )
                 idx = ((lo >> shift[None, :]) | carry).to(tl.int32) & 4095
+                if K % 128 != 0:
+                    # A partial high word may have arbitrary padding. The final
+                    # four symbols give the bit count of one complete period.
+                    total = (tl.load(Bits + K - 5) * K) // 4
+                    valid = tl.minimum(12, total - pos)
+                    idx &= ((1 << valid) - 1)[None, :]
             return tl.load(Table + idx).to(tl.float32)
 
     @triton.jit
@@ -129,7 +189,10 @@ if torch.cuda.is_available():
         Tiles,
         Ends,
         Addr,
+        Offsets,
+        Rates,
         Y,
+        DOWN: tl.constexpr,
         K: tl.constexpr,
         N: tl.constexpr,
         M,
@@ -174,25 +237,44 @@ if torch.cuda.is_available():
                 # Warmup may have cold slots. A real launch follows the fill fence.
                 tl.store(dest, 0.0, mask=live[:, None])
                 return
-            # WS and SS are byte offsets for streaming. Only trellis codes
-            # use word indices, and only MXFP4 stores byte exponents.
-            if FMT == 0:
-                w = (ptr + WS).to(tl.pointer_type(tl.int32))
+        if Rates is not None:
+            r = tl.load(Rates + expert).to(tl.int32)
+            if Addr is None:
+                base = W + tl.load(Offsets + expert).to(tl.int64)
             else:
-                w = (ptr + WS).to(tl.pointer_type(tl.uint8))
-            if FMT == 4:
-                scale = (ptr + SS).to(tl.pointer_type(tl.uint8))
-            else:
-                scale = (ptr + SS).to(tl.pointer_type(tl.float16))
+                base = ptr.to(tl.pointer_type(tl.uint8))
+            # Both shipped widths are multiples of 128. Small fixtures can
+            # have partial words at the high end of a packed row.
+            stride = (K * (4 + r) + 127) // 128
+            if DOWN:
+                base = base + K * ((N * (4 + r) + 127) // 128) * 4 + 2 * K
+            w = base.to(tl.pointer_type(tl.int32))
+            scale = (base + N * stride * 4).to(tl.pointer_type(tl.float16))
+            lut = Table + r * 4096
+            shifts = Bits + r * K
         else:
-            w = W + expert * WS
-            scale = Sc + expert * SS
+            stride = ROW
+            lut, shifts = Table, Bits
+            if Addr is not None:
+                # WS and SS are byte offsets for streaming. Only trellis codes
+                # use word indices, and only MXFP4 stores byte exponents.
+                if FMT == 0:
+                    w = (ptr + WS).to(tl.pointer_type(tl.int32))
+                else:
+                    w = (ptr + WS).to(tl.pointer_type(tl.uint8))
+                if FMT == 4:
+                    scale = (ptr + SS).to(tl.pointer_type(tl.uint8))
+                else:
+                    scale = (ptr + SS).to(tl.pointer_type(tl.float16))
+            else:
+                w = W + expert * WS
+                scale = Sc + expert * SS
         if BM <= 4:
             acc = tl.full((BM, BN, BK), 0.0, tl.float32)
         else:
             acc = tl.full((BM, BN), 0.0, tl.float32)
         for k in range(0, K, BK):
-            weight = _weights(w, scale, Table, Bits, rows, k, K, ROW, FMT, BK)
+            weight = _weights(w, scale, lut, shifts, rows, k, K, stride, FMT, BK)
             x = tl.load(
                 X + (slots[:, None] // REPEAT) * K + k + tl.arange(0, BK)[None, :],
                 mask=live[:, None],
@@ -295,21 +377,30 @@ def _launch(
     addr=None,
     sections=None,
     clamp=None,
+    mixed=None,
+    down=False,
 ):
     k = x.size(-1)
-    if n % 8 or k % 64:
+    if n % 8 or k % (32 if mixed is not None else 64):
         raise ValueError("unsupported Nano tile dimensions")
-    fmt, bits = _format(rate, k, x.device)
-    if addr is None:
-        row = w.size(-1)
-        ws, ss = (0, 0) if ids is None else (w.stride(0), scales.stride(0))
+    if mixed is not None:
+        offsets, rates, bits = mixed
+        fmt = row = ws = ss = 0
     else:
-        (ws, row), (ss, _) = sections
+        offsets = rates = None
+        fmt, bits = _format(rate, k, x.device)
+        if addr is None:
+            row = w.size(-1)
+            ws, ss = (0, 0) if ids is None else (w.stride(0), scales.stride(0))
+        else:
+            (ws, row), (ss, _) = sections
     if ids is None:
         m, e = x.numel() // k, 0
         shape, blocks = x.shape[:-1], triton.cdiv(m, bm)
     else:
-        m, e = ids.numel(), len(addr) if addr is not None else len(w)
+        m = ids.numel()
+        bank = addr if addr is not None else w
+        e = len(rates) if mixed is not None else len(bank)
         shape, blocks = ids.shape, m if bm == 1 else groups[2].numel()
     out = torch.empty(
         (*shape, n), device=x.device, dtype=torch.float32 if head else torch.bfloat16
@@ -326,7 +417,10 @@ def _launch(
         ids,
         *groups,
         addr,
+        offsets,
+        rates,
         out,
+        down,
         k,
         n,
         m,
@@ -341,14 +435,46 @@ def _launch(
         head,
         bm,
         bn,
-        64,
+        64 if k % 64 == 0 else 32,
         num_warps=4,
     )
     return out
 
 
+def _affine_linear(x, p, head):
+    n, k = p["shape"]
+    if x.size(-1) != k:
+        raise ValueError("q4_g64 projection shape mismatch")
+    dtype = torch.float32 if head else x.dtype
+    if not x.is_cuda:
+        return F.linear(x.to(dtype), codec.decode_dense_matrix(p, dtype=dtype))
+    m = x.numel() // k
+    w, s, b = p["codes"], p["scales"], p["biases"]
+    bk = 128 if k % 128 == 0 else 64
+    if m <= 8:
+        out = torch.empty((*x.shape[:-1], n), dtype=dtype, device=x.device)
+        _affine[(triton.cdiv(n, 8),)](
+            x.contiguous(), w, s, b, out, k, n, m, triton.next_power_of_2(m), 8, bk
+        )
+        return out
+    # Bound the lifetime and size of the prefill workspace to 16 MiB.
+    block = max(1, (1 << 23) // k)
+    parts = []
+    for start in range(0, n, block):
+        rows = min(n - start, block)
+        tile = torch.empty((rows, k), device=x.device, dtype=torch.bfloat16)
+        _affine[(triton.cdiv(rows, 16), k // bk)](
+            None, w[start:], s[start:], b[start:], tile, k, rows, 0, 1, 16, bk
+        )
+        parts.append(F.linear(x.to(dtype), tile.to(dtype)))
+        del tile
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+
+
 def dense(x, packed, table, head=False):
     rate = packed["rate"]
+    if rate == "q4_g64":
+        return _affine_linear(x, packed, head)
     if rate not in (_CUDA_RATES if x.is_cuda else codec.RATES):
         raise ValueError(f"unsupported packed format {rate!r}")
     if rate != "mxfp4" and table is None:
@@ -385,7 +511,15 @@ def _reference(x, ids, c, parts, records, rate, table):
     return z
 
 
-def _prefill_experts(x, ids, c, parts, table, rate, groups, addr, live, sections):
+def expert_input(x, c, rate):
+    if c.mx_activations:
+        x = fp8_round(x, 32)
+    return x if rate == "mxfp4" else rotate(x)
+
+
+def _prefill_experts(
+    x, ids, c, parts, table, rate, groups, addr, live, sections, prepared
+):
     """Amortize explicit unpacking only for experts with >=16 routed rows.
 
     All shorter runs share one fixed-grid kernel per projection. Removing hot
@@ -413,10 +547,8 @@ def _prefill_experts(x, ids, c, parts, table, rate, groups, addr, live, sections
     z = x
     for i, (w, s) in enumerate(parts):
         repeat = 1 if i else c.top_k
-        if c.mx_activations:
-            z = fp8_round(z, 32)
-        if rate != "mxfp4":
-            z = rotate(z)
+        if i or not prepared:
+            z = expert_input(z, c, rate)
         y = _launch(
             z,
             w,
@@ -449,7 +581,18 @@ def _prefill_experts(x, ids, c, parts, table, rate, groups, addr, live, sections
 
 
 def moe(
-    x, ids, c, rate, *, records=None, table=None, pairs=None, slot_addr=None, live=None
+    x,
+    ids,
+    c,
+    rate,
+    *,
+    records=None,
+    table=None,
+    pairs=None,
+    slot_addr=None,
+    live=None,
+    block=None,
+    prepared=False,
 ):
     """Return unreduced [B,T,top_k,latent] in router order. One format per layer."""
     if sum(v is not None for v in (records, pairs, slot_addr)) != 1:
@@ -469,7 +612,7 @@ def moe(
         pairs = ((w1, s1), (w2, s2))
     elif slot_addr is not None:
         pairs = ((None, None),) * 2
-    bm = _shape(ids.numel() // c.top_k)
+    bm = block if block and not serial_rows.get() else _shape(ids.numel() // c.top_k)
     experts = len(slot_addr) if slot_addr is not None else len(pairs[0][0])
     groups = _groups(ids, experts, bm)
     if (
@@ -478,14 +621,12 @@ def moe(
         and (slot_addr is None or live is not None)
     ):
         return _prefill_experts(
-            x, ids, c, pairs, table, rate, groups, slot_addr, live, sections
+            x, ids, c, pairs, table, rate, groups, slot_addr, live, sections, prepared
         )
     z = x
     for i, (w, s) in enumerate(pairs):
-        if c.mx_activations:
-            z = fp8_round(z, 32)
-        if rate != "mxfp4":
-            z = rotate(z)
+        if i or not prepared:
+            z = expert_input(z, c, rate)
         z = _launch(
             z,
             w,
@@ -502,3 +643,73 @@ def moe(
             clamp=None if i else c.clamp,
         )
     return z
+
+
+class MixedBank:
+    """A single set of lookup tables for resident, compacted and replayed routes."""
+
+    def __init__(self, c, tables):
+        self.c = c
+        self.tables = torch.stack([tables[r] for r in MIXED_RATES])
+        self.bits = {
+            k: torch.stack([_offsets(r, k, "cpu") for r in MIXED_RATES]).to(
+                self.tables.device
+            )
+            for k in {c.latent, c.expert_hidden}
+        }
+
+    def _reference(self, x, ids, slab, offsets, rates):
+        c = self.c
+        result = x.new_empty(ids.numel(), c.latent)
+        for e in ids.unique().tolist():
+            r = int(rates[e])
+            start = int(offsets[e])
+            rate = MIXED_RATES[r]
+            size = codec.expert_bytes(c.latent, c.expert_hidden, rate)
+            matrices = codec.decode_batch(
+                slab[None, start : start + size],
+                c.latent,
+                c.expert_hidden,
+                rate,
+                table=self.tables[r],
+                dtype=x.dtype,
+            )
+            slots = (ids.flatten() == e).nonzero().flatten()
+            z = x.reshape(-1, c.latent)[slots // ids.size(-1)]
+            for down, w in enumerate(matrices):
+                if c.mx_activations:
+                    z = fp8_round(z, 32)
+                z = F.linear(z.float(), w[0].float()).to(x.dtype)
+                if not down:
+                    z = clamped_relu2(z, c.clamp, routed=True)
+            result[slots] = z
+        return result.view(*ids.shape, c.latent)
+
+    def run(self, layer, x, ids, *, slot_addr=None, block=None, prepared=False):
+        slab, offsets, rates = layer
+        if not x.is_cuda:
+            return self._reference(x, ids, slab, offsets, rates)
+        c = self.c
+        ids = ids.contiguous()
+        bm = 1 if serial_rows.get() else block or (1 if ids.numel() <= 128 else 16)
+        groups = _groups(ids, len(rates), bm)
+        for down, rows in enumerate((c.expert_hidden, c.latent)):
+            if down or not prepared:
+                x = expert_input(x, c, None)
+            x = _launch(
+                x,
+                slab,
+                None,
+                self.tables,
+                None,
+                rows,
+                bm,
+                ids=ids,
+                repeat=1 if down else ids.size(-1),
+                groups=groups,
+                addr=slot_addr,
+                mixed=(offsets, rates, self.bits[x.size(-1)]),
+                down=bool(down),
+                clamp=None if down else c.clamp,
+            )
+        return x

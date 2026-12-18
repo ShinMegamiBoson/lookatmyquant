@@ -67,9 +67,84 @@ if torch.cuda.is_available():
         )
 
 
+def _chunk_delta(q, k, v, g, beta, state):
+    """Inputs are FP32 with normalized queries and keys. Never invert a decay.
+
+    For reflection i, the additive update k_i u_i^T depends on all earlier
+    updates j via L_ij = beta_i <k_i,k_j> exp(G_i - G_j). G is the cumulative
+    log decay, identical for all reflections of one token. Solve the unit lower
+    triangular system once for [V, K] so u = V' - K' S_in. Only S passes from
+    one chunk to the next. Zero padding has zero decay exponent and zero beta.
+    """
+    b, t, h, d = q.shape
+    r, width = k.shape[-2], v.shape[-1]
+    c = min(32, t)
+    count = (t + c - 1) // c
+    m = c * r
+
+    def blocks(a, *shape):
+        if t < count * c:
+            a = torch.cat([a, torch.zeros_like(a[:, : count * c - t])], 1)
+        return (
+            a.reshape(b, count, c, h, *a.shape[3:])
+            .swapaxes(2, 3)
+            .reshape(b, count, h, *shape)
+        )
+
+    q, k, v = blocks(q, c, d), blocks(k, m, d), blocks(v, m, width)
+    beta = blocks(beta, m, 1)
+    # Form each interval product directly. Differencing log prefixes
+    # loses small decays after a very negative gate in the same chunk.
+    steps = blocks(g, c).exp()
+    past = steps.cumprod(-1)[..., None]
+    positions = torch.arange(c, device=g.device)
+    after = positions[:, None] < positions[None, :]
+    intervals = torch.where(after, steps[..., None, :], 1.0).cumprod(-1)
+    decay = intervals.swapaxes(-1, -2).tril()
+    kt = k.swapaxes(-2, -1)
+    gram = (k @ kt).reshape(b, count, h, c, r, c, r)
+    gram = (gram * decay[..., :, None, :, None]).reshape(b, count, h, m, m)
+    lower = torch.tril(gram, -1) * beta
+    incoming = (k.reshape(b, count, h, c, r, d) * past[..., None, :]).reshape(k.shape)
+    wy = torch.linalg.solve_triangular(
+        lower, torch.cat([v, incoming], -1) * beta, upper=False, unitriangular=True
+    )
+    read = (q @ kt).reshape(b, count, h, c, c, r) * decay[..., None]
+    read = read.reshape(b, count, h, c, m)
+    outgoing = k.reshape(b, count, h, c, r, d) * decay[..., -1, :, None, None]
+    outgoing = outgoing.reshape(k.shape).swapaxes(-2, -1)
+    query = q * past
+    outputs = []
+    for j in range(count):
+        updates = wy[:, j, ..., :width] - wy[:, j, ..., width:] @ state
+        outputs.append(query[:, j] @ state + read[:, j] @ updates)
+        state = past[:, j, :, -1:, :] * state + outgoing[:, j] @ updates
+    return torch.cat(outputs, 2)[:, :, :t].swapaxes(1, 2), state
+
+
 def cuda_delta(q, k, v, g, beta, state):
     b, t, h, d = q.shape
     e, r = v.size(-1), k.size(-2)
+    if t >= 16:
+
+        def unit(x):
+            x = x.float()
+            return x * torch.rsqrt(x.square().sum(-1, True) + 1e-6)
+
+        out, final = _chunk_delta(
+            unit(q) * d**-0.5,
+            unit(k),
+            v.float(),
+            g.float(),
+            beta.float(),
+            state,
+        )
+        state.copy_(final)
+        return out.to(v.dtype), state
+    if not q.is_cuda:
+        from .arch import delta_product
+
+        return delta_product(q, k, v, g, beta, state)
     out = q.new_empty(b, t, h, e)
     _delta[(b * h, e // 8)](
         q.contiguous(),
