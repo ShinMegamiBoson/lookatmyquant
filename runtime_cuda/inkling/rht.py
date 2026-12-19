@@ -6,7 +6,7 @@ Three exact paths:
    FWHT across warps -> ~2 us/launch, `rel_err ~ 1e-7`).
 2. Power-of-2 fallback without `nvcc`: Stockham Triton FWHT (`_fwht_pow2_kernel`).
 3. General Hadamard sizes (`H = A ⊗ B`, e.g. `1152, 2304, 3072` with Paley factors): Kronecker tensor-core
-   Triton kernel (`_rht_kernel`) with `tf32x3` precision (`rel_err ~ 1e-7`).
+   Triton kernel (`_rht_kernel`) with `tf32x3` precision (`rel_err ~ 1e-7`); HIP uses `bf16x3`.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .. import _backend
 from .formats import _rht_in, _rht_out, hadamard_factors_np
 
 _CUDA_FWHT_SRC = r"""
@@ -209,7 +210,8 @@ def _fwht_pow2_kernel(
 @triton.jit
 def _rht_kernel(
     X, S, A, B, Y, T, stride_x, stride_y, stride_s, inv_sqrt_n,
-    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr, Mask=None,
+    a: tl.constexpr, b: tl.constexpr, BP: tl.constexpr, IB: tl.constexpr, KC: tl.constexpr, OUT: tl.constexpr,
+    PREC: tl.constexpr, Mask=None,
 ):
     r = tl.program_id(0).to(tl.int64)
     jb = tl.program_id(1)
@@ -238,12 +240,12 @@ def _rht_kernel(
         V = tl.load(X + r * stride_x + vidx, mask=kb_ok[None, :], other=0.0).to(tl.float32)
         if not OUT:
             V = V * tl.load(S + s_row * stride_s + vidx, mask=kb_ok[None, :], other=0.0)
-        W = tl.dot(V, Bp, input_precision="tf32x3")
+        W = tl.dot(V, Bp, input_precision=PREC)
         if OUT:
             Ap = tl.load(A + kr[None, :] * a + i[:, None])
         else:
             Ap = tl.load(A + i[:, None] * a + kr[None, :])
-        acc = tl.dot(Ap, W, acc, input_precision="tf32x3")
+        acc = tl.dot(Ap, W, acc, input_precision=PREC)
     z = acc * inv_sqrt_n
     if OUT:
         z = z * tl.load(S + s_row * stride_s + oidx, mask=j_ok[None, :], other=0.0)
@@ -286,7 +288,7 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool, mask: torch.Tensor | No
     t_div = T if signs.shape[0] > 1 else S * T
 
     if n in (256, 512, 1024, 2048, 4096, 8192):
-        mod = _get_cuda_fwht()
+        mod = None if _backend.IS_HIP else _get_cuda_fwht()
         if mod is not None:
             with torch.cuda.device(x.device):
                 mod.launch_fwht_pow2(x2, signs, y, int(t_div), float(1.0 / math.sqrt(n)), bool(out), mask)
@@ -321,7 +323,8 @@ def rht(x: torch.Tensor, signs: torch.Tensor, out: bool, mask: torch.Tensor | No
     with torch.cuda.device(x.device):
         _rht_kernel[(S * T, triton.cdiv(b, 16), a // IB)](
             x2, signs, A, B, y, t_div, x2.stride(0), y.stride(0), signs.stride(0),
-            1.0 / math.sqrt(n), a=a, b=b, BP=max(16, triton.next_power_of_2(b)), IB=IB, KC=min(a, 32), OUT=out, Mask=mask,
+            1.0 / math.sqrt(n), a=a, b=b, BP=max(16, triton.next_power_of_2(b)), IB=IB, KC=min(a, 32), OUT=out,
+            PREC=_backend.pick("tf32x3", "bf16x3"), Mask=mask,
             num_warps=4,
         )
     return y.reshape(shape)

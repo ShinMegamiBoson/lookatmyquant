@@ -17,11 +17,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 import torch
+
+if not __package__:  # run by path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from runtime_cuda import _backend  # noqa: E402
 
 TABLE_DIR = Path(__file__).with_name("tuning")
 
@@ -43,17 +48,29 @@ class GpuInfo:
     smem_per_block_optin: int
     l1_per_sm: int  # unified L1/shared bytes per SM
     mem_gbs: float  # theoretical DRAM bandwidth
+    vendor: str = "nvidia"
+    arch: str = ""  # gfx target on AMD; `cc` cannot name it, since gfx1200 reports (12, 0) like NVIDIA's sm120
 
     @property
     def key(self) -> str:
-        """File-name key, e.g. `nvidia-rtx-a4500_sm86_56sm`."""
+        """File-name key, e.g. `nvidia-rtx-a4500_sm86_56sm` or `amd-radeon-rx-9060-xt_gfx1200_16cu`."""
         slug = re.sub(r"[^a-z0-9]+", "-", self.name.lower()).strip("-")
+        if self.vendor == "amd":
+            return f"{slug}_{self.arch}_{self.sms}cu"
         return f"{slug}_sm{self.cc[0]}{self.cc[1]}_{self.sms}sm"
 
 
 def gpu_info(device: torch.device | int | str | None = None) -> GpuInfo:
     p = torch.cuda.get_device_properties(torch.device("cuda", torch.cuda.current_device()) if device is None else device)
     cc = (p.major, p.minor)
+    if _backend.IS_HIP:
+        arch = p.gcnArchName.split(":")[0]
+        transfers = 16 if arch in ("gfx1200", "gfx1201") else 2  # matches the clock HIP reports for these cards
+        mem = transfers * p.memory_clock_rate * 1e3 * p.memory_bus_width / 8 / 1e9
+        optin = getattr(p, "shared_memory_per_block_optin", p.shared_memory_per_block)  # absent on HIP
+        return GpuInfo(p.name, cc, p.multi_processor_count, p.L2_cache_size, p.shared_memory_per_multiprocessor,
+                       optin, p.shared_memory_per_multiprocessor, round(mem, 1),
+                       vendor="amd", arch=arch)
     l1 = L1_PER_SM_KB.get(cc, round(p.shared_memory_per_multiprocessor / 1024 * 1.28)) * 1024
     mem = 2 * p.memory_clock_rate * 1e3 * p.memory_bus_width / 8 / 1e9  # DDR: two transfers a clock
     return GpuInfo(p.name, cc, p.multi_processor_count, p.L2_cache_size, p.shared_memory_per_multiprocessor,
@@ -112,9 +129,12 @@ def rule_based(info: GpuInfo, tables: list[dict] | None = None) -> Tuning:
     stay fast in (`l1_fit_fraction`). Attention split: the A4500's 16 splits x 8 KV heads over 56 SMs, scaled to
     the card's SM count.
     """
-    frac, why = l1_fit_fraction(tables)
+    frac, why = l1_fit_fraction(_same_vendor(_load_tables() if tables is None else tables, info))
     t = Tuning(gemv=dict(DEFAULT_GEMV), source=f"rules for sm{info.cc[0]}{info.cc[1]}, {info.l1_per_sm // 1024} KB L1, {info.sms} SMs; {why}")
-    t.multitable = {f: 2 for f, b in MULTITABLE_BYTES.items() if b <= frac * info.l1_per_sm}
+    limit = frac * info.l1_per_sm
+    if info.vendor == "amd":  # a table that just fits was slower on the measured card
+        limit -= 1
+    t.multitable = {f: 2 for f, b in MULTITABLE_BYTES.items() if b <= limit}
     t.attn_nsplit = scaled_nsplit(16, 56, info.sms)
     return t
 
@@ -129,6 +149,11 @@ def _load_tables() -> list[dict]:
     if not TABLE_DIR.exists():
         return []
     return [json.loads(p.read_text()) for p in sorted(TABLE_DIR.glob("*.json"))]
+
+
+def _same_vendor(tables: list[dict], info: GpuInfo) -> list[dict]:
+    """Tables measured on this card's vendor; tables without the field are NVIDIA's."""
+    return [e for e in tables if e["gpu"].get("vendor", "nvidia") == info.vendor]
 
 
 def _from_table(entry: dict, info: GpuInfo, how: str) -> Tuning:
@@ -148,7 +173,7 @@ def _from_table(entry: dict, info: GpuInfo, how: str) -> Tuning:
 
 def resolve(info: GpuInfo, tables: list[dict] | None = None) -> Tuning:
     """The tuning for a card described by `info` (it need not be present: tuning_coverage.py uses this)."""
-    tables = _load_tables() if tables is None else tables
+    tables = _same_vendor(_load_tables() if tables is None else tables, info)
     for e in tables:
         if e["gpu"]["key"] == info.key:
             return _from_table(e, info, f"measured on this card ({e['gpu']['key']}, {e.get('measured', '?')})")

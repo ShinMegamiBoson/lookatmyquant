@@ -373,6 +373,9 @@ def benchmark(args):
     if getattr(args, "command", None) == "bench" and args.tokens is None and args.prompt is None:
         args.prompt = args.text or "What is 17 times 23?"
     if args.check_telemetry:
+        from . import _backend
+
+        _backend.require_nvidia("--check-telemetry")
         if args.device == "mlx":
             raise ValueError("--check-telemetry requires an NVIDIA CUDA device")
         from . import _ordinal
@@ -397,6 +400,9 @@ def benchmark(args):
 
 
 def telemetry(args):
+    from . import _backend
+
+    _backend.require_nvidia("check-telemetry")
     from .inkling_cuda.telemetry import read_sample, report
 
     samples = []

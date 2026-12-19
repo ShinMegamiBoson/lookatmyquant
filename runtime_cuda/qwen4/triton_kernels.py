@@ -22,6 +22,7 @@ import torch.nn.functional as F
 try:
     import triton
     import triton.language as tl
+    import triton.language.extra.libdevice  # noqa: F401  (binds tl.extra.libdevice)
 
     HAS_TRITON = True
 except Exception:
@@ -54,7 +55,7 @@ if HAS_TRITON:
         # ATen divides by a CPU scalar using its FP32 reciprocal. Its tensor/tensor
         # division uses FP32 division. Substituting a reciprocal there can change ties.
         scale = tl.maximum(amax, 1e-8, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
-        q = tl.extra.cuda.libdevice.rint(tl.div_rn(x, scale))
+        q = tl.extra.libdevice.rint(tl.div_rn(x, scale))
         return tl.clamp(q, -127.0, 127.0, propagate_nan=tl.PropagateNan.ALL).to(tl.int8), scale.to(tl.float16)
 
     @triton.jit(do_not_specialize=["start_pos"])
@@ -1278,7 +1279,10 @@ _UVA_PROBE_LOCK = threading.Lock()
 
 def probe_cuda_uva(device) -> bool:
     """Test Triton's mapped pinned-memory reads and writes once per CUDA device."""
-    if not HAS_TRITON or os.environ.get("LAMQ_QWEN4_HOST_KV_STAGED") == "1":
+    from .. import _backend
+
+    # HIP always uses the staged host-KV path, so the probe kernel never launches.
+    if not HAS_TRITON or _backend.IS_HIP or os.environ.get("LAMQ_QWEN4_HOST_KV_STAGED") == "1":
         return False
     try:
         device = torch.device(device)

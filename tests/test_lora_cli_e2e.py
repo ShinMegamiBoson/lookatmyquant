@@ -361,6 +361,7 @@ def test_turbo4_adapter_targets_engine(device, tiny, tmp_path):
     else:
         torch = pytest.importorskip("torch")
         with (
+            patch("runtime_cuda._backend.IS_HIP", False),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch("transformers.AutoTokenizer.from_pretrained"),
             patch("runtime_cuda.turbo4.Turbo4CUDAEngine") as create,

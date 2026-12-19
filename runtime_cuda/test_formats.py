@@ -85,7 +85,7 @@ def test_fixed_width_trellis_compatibility():
         np.testing.assert_array_equal(fixed, decode_trellis_np(codes, scales, lut, 128, f"rtr{k}"))
 
 
-@pytest.mark.skipif(DEV.type != "cuda", reason="requires NVIDIA hardware and Triton")
+@pytest.mark.skipif(DEV.type != "cuda", reason="requires a CUDA or HIP GPU and Triton")
 @pytest.mark.parametrize("fmt", ["rtr2p75", "lm4", "lm5"])
 def test_large_prefill_with_output_rotation(fmt):
     from runtime_cuda.inkling.packed_modules import FastPackedLinear
@@ -124,7 +124,7 @@ def test_grouped_prefill_retry_preserves_pairs(monkeypatch):
     assert kernels.prefill_block_t("nvfp4", x.device) == 16
 
 
-@pytest.mark.skipif(DEV.type != "cuda", reason="requires NVIDIA hardware and Triton")
+@pytest.mark.skipif(DEV.type != "cuda", reason="requires a CUDA or HIP GPU and Triton")
 @pytest.mark.parametrize("n", [256, 512, 2048])
 def test_periodic_cuda_stages_and_graph(n):
     """Route eight slabs for one and five tokens, then replay with different experts."""
