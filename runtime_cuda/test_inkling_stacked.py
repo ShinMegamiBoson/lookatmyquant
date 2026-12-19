@@ -606,7 +606,8 @@ def test_projection_preserves_mixed_format_order(monkeypatch):
     for t in (1, 2, 16):
         xs = [torch.randn(t, n, generator=rng) for _ in linears]
         actual = projection(*xs)
-        # Match the old batched rotation and ungrouped projection exactly.
+        # Match the old batched rotation and ungrouped projection. Grouping changes each matrix's place
+        # in the batch, and some CPU BLAS builds then round the last FP32 bits differently.
         rot = rht_in_stack(torch.stack(xs), torch.stack(signs))
         baseline = original(rot[:, 0])[None] if t == 1 else original(rot)
         for expected, out, y in zip(
@@ -614,7 +615,7 @@ def test_projection_preserves_mixed_format_order(monkeypatch):
         ):
             if out is not None:
                 expected = rht_out(expected, out)
-            torch.testing.assert_close(y, expected, rtol=0, atol=0)
+            torch.testing.assert_close(y, expected, rtol=2e-6, atol=2e-6)
 
 
 def test_end_to_end(tiny):
