@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import weakref
 from functools import lru_cache, partial
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
@@ -1006,6 +1008,20 @@ class PackedQwen4LMHeadMLX:
 
 
 _MAX_ROUTED_SLOTS = 256  # The grouped Metal kernel encodes each slot index in one byte.
+# Split checkpoints: a small thread pool reads cold experts ahead while the GPU runs the experts already in RAM.
+# LAMQ_COLD_READ_AHEAD sets the reads in flight per MoE call; 0 restores one blocking read per expert.
+_COLD_READ_AHEAD = int(os.getenv("LAMQ_COLD_READ_AHEAD", "64"))
+_COLD_READ_THREADS = 8   # 4, 8 and 16 threads measured the same on an M4 Pro SSD
+_COLD_EVAL_GROUP = 64    # cold experts evaluated together: bounds the weights a lazy graph keeps alive
+_ASYNC_GROUP = 4         # experts per async_eval when each expert sees several rows (1: 22.3, 4: 23.2 tok/s MTP)
+_COLD_READ_POOL: ThreadPoolExecutor | None = None
+
+
+def _cold_read_pool() -> ThreadPoolExecutor:
+    global _COLD_READ_POOL
+    if _COLD_READ_POOL is None:
+        _COLD_READ_POOL = ThreadPoolExecutor(max_workers=_COLD_READ_THREADS, thread_name_prefix="lamq-cold")
+    return _COLD_READ_POOL
 
 
 @lru_cache(maxsize=_MAX_ROUTED_SLOTS)
@@ -1362,7 +1378,7 @@ class PackedQwen4MoEMLX:
     def _build_cold_expert(self, raw):
         return build_expert_slabs(raw, self.H, self.I, mx.array, self._disabled_out_rot)
 
-    def _expert_weights(self, e):
+    def _expert_weights(self, e, cold=None):
         gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
         if self._fast_moe:
             gu = self._unified_weights(e, gf, self._gu_side, self._gu_s_blk_all, self._gu_s_out_all, self._gu_out_mask)
@@ -1372,13 +1388,13 @@ class PackedQwen4MoEMLX:
             gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
             dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
         else:
-            slabs = self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
+            slabs = cold if cold is not None else self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
             gu = {k: v[0] for k, v in slabs["gu"].items()}
             dn = {k: v[0] for k, v in slabs["dn"].items()}
         return gf, df, gu, dn
 
-    def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int):
-        gf, df, gu, dn = self._expert_weights(e)
+    def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int, cold=None):
+        gf, df, gu, dn = self._expert_weights(e, cold)
 
         def project(side, fmt, weights, x, xr, m, n, tables):
             signs = weights.get("s_out")
@@ -1524,6 +1540,8 @@ class PackedQwen4MoEMLX:
         # Stream one expert at a time, then restore router order for the same reduction as whole packs.
         ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
+        if _COLD_READ_AHEAD > 0 and getattr(self, "cold_store", None) is not None and not self._training_mode:
+            return self._stream_experts_ahead(x, ids, k, xr_all, top_w, sh, routed_slots or N * k)
         positions, outputs, gates = [], [], []
         pending = []
         for e in self._active_experts(ids):
@@ -1552,6 +1570,71 @@ class PackedQwen4MoEMLX:
         routed = mx.concatenate(outputs)[order]
         if self._training_mode:
             return routed, mx.concatenate(gates)[order]
+        return _moe_reduce_c(routed, top_w, sh, N, k, H)
+
+    def _stream_experts_ahead(self, x, ids, k, xr_all, top_w, sh, routed_slots):
+        """Split inference path of `_stream_experts`, with the same math and output. Cold experts are read by a
+        thread pool, up to _COLD_READ_AHEAD ahead of use, instead of one blocking pread each; experts already in RAM
+        are built first so the GPU works while reads finish; every expert is submitted with async_eval as soon as it
+        is built. Reads go through the cold store's cache (cached_expert / insert_expert)."""
+        N, H = x.shape
+        store, layer = self.cold_store, self.layer_idx
+        ready, cold, cached = [], [], {}
+        for e in self._active_experts(ids):
+            if self.gu_slot[e] >= 0:
+                ready.append(e)
+            elif (hit := store.cached_expert(layer, e, self._build_cold_expert)) is not None:
+                cached[e] = hit
+                ready.append(e)
+            else:
+                cold.append(e)
+        pool = _cold_read_pool()
+        reads: dict[int, Any] = {}
+        submitted = 0
+
+        def read_ahead():
+            nonlocal submitted
+            while len(reads) < _COLD_READ_AHEAD and submitted < len(cold):
+                e = cold[submitted]
+                reads[e] = pool.submit(store.read_expert, layer, e)
+                submitted += 1
+
+        read_ahead()
+        mx.async_eval(xr_all, sh, top_w)  # the shared expert and the rotation run while the first reads finish
+        single = N == 1  # one-token decode: every routed expert sees the whole input
+        positions, outputs, pending, batch = [], [], [], []
+        for e in ready + cold:
+            weights = cached.get(e)
+            from_disk = e in reads
+            if from_disk:
+                weights = store.insert_expert(layer, e, reads.pop(e).result(), self._build_cold_expert)
+                read_ahead()
+            pos = np.flatnonzero(ids == e)
+            if single:
+                xe, xre = x, xr_all
+            else:
+                tok = mx.array(pos // k, dtype=mx.int32)
+                xe, xre = x[tok], xr_all[tok]
+            y = self._run_one_expert(e, xe, xre, routed_slots, cold=weights)[0].astype(mx.float32)
+            if single:
+                mx.async_eval(y)  # only eight experts a layer: start each at once
+            else:
+                batch.append(y)
+                if len(batch) >= _ASYNC_GROUP:
+                    mx.async_eval(*batch)
+                    batch = []
+            if from_disk:
+                pending.append(y)
+                if len(pending) >= _COLD_EVAL_GROUP:
+                    mx.eval(*pending)
+                    pending.clear()
+            positions.append(pos)
+            outputs.append(y)
+        if batch:
+            mx.async_eval(*batch)
+        # The last cold group stays lazy: the host routes the next layer while the GPU finishes these experts.
+        order = mx.array(np.argsort(np.concatenate(positions)), dtype=mx.int32)
+        routed = mx.concatenate(outputs)[order]
         return _moe_reduce_c(routed, top_w, sh, N, k, H)
 
 
