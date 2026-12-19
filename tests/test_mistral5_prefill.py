@@ -236,7 +236,12 @@ def test_mlx_window(mixed, preset):
 
     with load_tier(mixed) as model:
         ref = model.prefill(NEXT, last_only=True)[0]
-        mx.eval(ref)
+        # An explicit checkpoint reproduces the same reduction boundaries
+        # as an incremental continuation, including the short final tile.
+        split = model.prefill_prompt(
+            NEXT, prompt_cache=PromptCache(), checkpoint_prefix=len(FIRST)
+        )[0]
+        mx.eval(ref, split)
     cache = PromptCache()
     with load_tier(mixed, preset=preset) as model:
         arena = model.cache
@@ -245,11 +250,12 @@ def test_mlx_window(mixed, preset):
         hot = dict(arena.offsets)
         last, state, _, hit = model.prefill_prompt(NEXT, prompt_cache=cache)
         assert state.position == len(NEXT) and hit == len(FIRST)
-        assert mx.array_equal(model.logits(last), ref).item()
+        assert mx.array_equal(last, split).item()
         assert all(arena.offsets.get(k) == v for k, v in hot.items())
         assert arena.used <= arena.capacity
         cold = model.prefill_prompt(NEXT)[0]
-        assert mx.array_equal(last, cold).item()
+        assert mx.array_equal(model.logits(cold), ref).item()
+        assert mx.argmax(model.logits(last)).item() == mx.argmax(ref).item()
         assert model.prefill_prompt(NEXT, prompt_cache=cache)[3] == len(NEXT)
     assert model.target is model.cache is None and not arena.jobs
 

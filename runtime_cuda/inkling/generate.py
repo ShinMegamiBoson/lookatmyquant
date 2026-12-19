@@ -11,6 +11,7 @@ import time
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import torch
+from runtime_mlx.runtime import match_prompt, prefill_checkpoints, store_prompt
 
 if TYPE_CHECKING:
     from .model import Inkling2Cache, Inkling2LoopPacked
@@ -71,21 +72,23 @@ class GreedyDecodeGraph:
         self.step.add_(1)
 
 
-def prefill_prompt(model, cache, ids, prompt_cache):
+def prefill_prompt(model, cache, ids, prompt_cache, checkpoint_prefix=None):
     """Restore a shared prefix, leaving the last token for fresh logits."""
     reused = 0
     if prompt_cache is not None and len(ids) > 1:
         key = (f"{model.packed_dir.resolve()}|kv={cache.global_kv_mode}"
                f"|plan={cache.global_kv_plan_str}|shared={cache.shared_loop_kv}|adapter={cache.adapter_id}")
-        hit = prompt_cache.match(ids, model_key=key)
+        hit = match_prompt(prompt_cache, ids, key, checkpoint_prefix)
         if hit is not None:
             saved_toks, snap = hit
             cache.restore_from_snapshot(snap)
             reused = len(saved_toks)
-        if reused < len(ids) - 1:
-            model.prefill(ids[reused:-1], cache)
-            prompt_cache.store(ids[:-1], cache.snapshot_cpu(), model_key=key)
-            return model.prefill(ids[-1:], cache), reused
+        start = reused
+        for end in prefill_checkpoints(start, len(ids), checkpoint_prefix):
+            model.prefill(ids[start:end], cache)
+            store_prompt(prompt_cache, ids, key, end, cache.snapshot_cpu())
+            start = end
+        return model.prefill(ids[start:], cache), reused
     return model.prefill(ids[reused:], cache), reused
 
 
@@ -100,6 +103,7 @@ def stream_serial(
     sync_every: int = 8,
     blocked: Sequence[int] = (),
     prompt_cache: Any = None,
+    checkpoint_prefix: int | None = None,
     stats_out: dict[str, Any] | None = None,
     automaton_profile: str | None = None,
     tokenizer=None,
@@ -138,7 +142,9 @@ def stream_serial(
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
     t0 = time.perf_counter()
-    logits, reused = prefill_prompt(model, cache, ids, prompt_cache)
+    logits, reused = prefill_prompt(model, cache, ids, prompt_cache, checkpoint_prefix)
+    if stats_out is not None:
+        stats_out["prompt_cached_tokens"] = reused
     if controller is not None:
         def feed(token):
             with torch.no_grad():

@@ -653,10 +653,13 @@ def dense(x, p, table):
     # matmuls can reduce the precision of the rotated input on this GPU.
     if x.dtype != mx.float32 and x.size // n >= 8:
         # BF16 preserves the exponent range needed by squared-ReLU W2.
-        # Keep each decoded weight tile under 16 MiB.
+        # The GDP projections fit in one 54 MiB tile. Avoiding the
+        # concatenation also lowers the peak of the concurrent Q/K/V pass.
         z = z.astype(mx.bfloat16)
         blocks = []
         tile = max(1, (1 << 23) // n)
+        if p["rate"] == "lm6" and n in (1536, 3072) and rows <= 9216:
+            tile = rows
         for start in range(0, rows, tile):
             end = min(start + tile, rows)
             part = {key: p[key][start:end] for key in ("codes", "scales")}
@@ -666,7 +669,7 @@ def dense(x, p, table):
             prod = mx.matmul(z, w[0].T)
             out = (prod.astype(mx.float32) * scale[0]).astype(x.dtype)
             blocks.append(out)
-        return mx.concatenate(blocks, axis=-1)
+        return blocks[0] if len(blocks) == 1 else mx.concatenate(blocks, axis=-1)
     y = _apply(p, table, p["rate"], rows, n, x=z, dtype=x.dtype, short=short)
     return y.reshape(*x.shape[:-1], rows)
 
@@ -721,9 +724,141 @@ def _inputs(x, rate, quantize, short=False):
     return x.astype(mx.float32) if rate == "mxfp4" else rotate(x)
 
 
-def _expert_tile(x, bank, refs, rate, table, inter, quantize, offsets, gemv):
+@lru_cache(None)
+def _trellis_gemm(rate, down, offsets):
+    """Packed Nano experts. Only activations and final projections leave the tile."""
+    n, rows = (4096, 768) if down else (768, 4096)
+    if rate == "mixed":
+        names, bind, body, vals = _mixed_bindings(rows, n, down, False)
+        stride = "stride"
+    else:
+        offset = _matrix_bytes(rate, n, rows) if down else 0
+        names, bind = _bindings(-2 if offsets else -1, offset, rows, n, rate)
+        body, indices = _unpack(rate, n)
+        vals = [f"book[{idx}]" for idx in indices]
+        stride = _row_bytes(rate, n)
+    setup = f"""
+        constexpr uint N = {n}, M = {rows};
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid%32, sg = tid/32;
+        uint route = threadgroup_position_in_grid.y;
+        uint first = threadgroup_position_in_grid.z * B;
+        uint r0 = ((lane>>2)&4) + ((lane>>1)&3);
+        uint c0 = ((lane>>2)&2)*2 + (lane&1)*2;
+        {bind}
+        auto z = x + route*x_shape[1]*N;
+        auto dst = out + route*x_shape[1]*M;
+    """
+    if not down:
+        # One SIMD group per packed row. Invert the signed Paley transform
+        # before BF16 rounding, exactly as for the decode projection.
+        body, vals, step = _register_rotation(body, vals, n)
+        store = "".join(f"tile[sg*N+col+{j}] = T({v});" for j, v in enumerate(vals))
+        source = f"""
+            uint base = threadgroup_position_in_grid.x*8;
+            uint row = base+sg, col = lane*{step};
+            auto row_data = raw + row*{stride};
+            {body}
+            threadgroup T tile[8*N];
+            {store}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u=sg*8; u<B; u+=64) {{
+                uint token = first+u;
+                if (token>=x_shape[1]) break;
+                auto acc = make_filled_simdgroup_matrix<float,8,8>(0.f);
+                #pragma clang loop unroll_count(4)
+                for (uint k=0; k<N; k+=8) {{
+                    simdgroup_matrix<T,8,8> A, W;
+                    simdgroup_load(A,z+token*N+k,N);
+                    simdgroup_load(W,tile+k,N,ulong2(0),true);
+                    simdgroup_multiply_accumulate(acc,A,W,acc);
+                }}
+                #pragma unroll
+                for (uint j=0; j<2; ++j) {{
+                    float a = float(T(acc.thread_elements()[j]));
+                    float v = float(T(16.f*tanh(a*(1.f/16.f))));
+                    dst[(token+r0)*M+base+c0+j] = T(v>0 ? v*v : 0.f);
+                }}
+            }}
+        """
+    else:
+        # Four SIMD groups each own eight output rows. Decode a 32x32
+        # trellis tile cooperatively and reuse it for the full token block.
+        store = "".join(f"tile[tid*8+{j}] = T({v});" for j, v in enumerate(vals))
+        source = f"""
+            uint base = threadgroup_position_in_grid.x*32;
+            uint row = base+tid/4;
+            auto row_data = raw + row*{stride};
+            threadgroup T tile[32*32];
+            simdgroup_float8x8 acc[B/8];
+            #pragma unroll
+            for (uint i=0; i<B/8; ++i)
+                acc[i] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            #pragma clang loop unroll(disable)
+            for (uint k=0; k<N; k+=32) {{
+                uint col = k+(tid%4)*8;
+                {body}
+                {store}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint j=0; j<32; j+=8) {{
+                    simdgroup_matrix<T,8,8> W;
+                    simdgroup_load(W,tile+sg*8*32+j,32,ulong2(0),true);
+                    #pragma unroll
+                    for (uint i=0; i<B/8; ++i) {{
+                        simdgroup_matrix<T,8,8> A;
+                        uint token = min(first+i*8,uint(x_shape[1])-8);
+                        simdgroup_load(A,z+token*N+k+j,N);
+                        simdgroup_multiply_accumulate(acc[i],A,W,acc[i]);
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            #pragma unroll
+            for (uint i=0; i<B/8; ++i) {{
+                uint token = first+i*8+r0;
+                #pragma unroll
+                for (uint j=0; j<2; ++j) {{
+                    uint outcol = base+sg*8+c0+j;
+                    if (token<x_shape[1])
+                        dst[token*M+outcol] = T(float(T(acc[i].thread_elements()[j])) * float(scale[outcol]));
+                }}
+            }}
+        """
+    return mx.fast.metal_kernel(
+        name=f"nano_gemm_{rate}_{int(down)}",
+        input_names=["x", *names, "book"],
+        output_names=["out"],
+        source=setup + source,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def _fused_projection(z, args, table, rate, down, offsets):
+    batch, hits, _ = z.shape
+    rows, threads, tile = (768, 128, 32) if down else (4096, 256, 8)
+    # Balance W2 blocks so the final block does not repeat up to 56
+    # token rows. W1 can reuse its complete on-chip row for all 256.
+    groups = (hits + 63) // 64
+    block = ((hits + 8 * groups - 1) // (8 * groups)) * 8 if down else 256
+    return _trellis_gemm(rate, down, offsets)(
+        inputs=[z.astype(mx.bfloat16), *args, table],
+        template=[("T", mx.bfloat16), ("B", block)],
+        grid=(rows // tile * threads, batch, (hits + block - 1) // block),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(batch, hits, rows)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def _expert_tile(
+    x, bank, refs, rate, table, inter, quantize, offsets, gemv, *, fused=False
+):
     """One packed row per expert. x is [experts, padded hits, dim]."""
     dim = x.shape[-1]
+    valid = x.shape[1]
+    if fused and valid % 8:
+        x = mx.pad(x, [(0, 0), (0, -valid % 8), (0, 0)])
     mixed = rate == "mixed"
     if mixed:
         args = [*bank, mixed_shifts(), refs]
@@ -747,6 +882,9 @@ def _expert_tile(x, bank, refs, rate, table, inter, quantize, offsets, gemv):
         )
         offset = down if mixed or not down else _matrix_bytes(rate, inter, dim)
         z = _inputs(x, rate, quantize, short)
+        if fused:
+            x = _fused_projection(z, args, table, rate, down, offsets)
+            continue
         kernel = _projection(
             rate,
             rows,
@@ -788,7 +926,13 @@ def _expert_tile(x, bank, refs, rate, table, inter, quantize, offsets, gemv):
             x = (prod[:batch].astype(mx.float32) * gains[:batch, None]).astype(x.dtype)
             if not down:
                 x = clamped_relu2(x, routed=True)
-    return x
+    return x if x.shape[1] == valid else x[:, :valid]
+
+
+def _use_fused(hits, streaming):
+    # M5 Max crossover on resident weights. With two live SSD buffers
+    # the 112-224 row unpack batches also exceed the scratch budget.
+    return hits <= (224 if streaming else 96)
 
 
 def _prefill(
@@ -796,8 +940,8 @@ def _prefill(
 ):
     """Bucket whole experts by occupancy, then restore token and router order.
 
-    A loaded group can alias a reusable I/O buffer. Submit its projections
-    before requesting the next one. The loader fences only buffer reuse.
+    A loaded group can alias a reusable I/O buffer. Finish each bounded
+    batch before requesting another one. The next read runs concurrently.
     """
     dim, top = x.shape[-1], ids.shape[-1]
     flat = np.asarray(ids).reshape(-1)
@@ -811,34 +955,56 @@ def _prefill(
         sources = load(experts, counts)
     outputs, restore = [], []
     for subset, bank, refs in sources:
-        begin = len(outputs)
-        # MLX queues several projections before it releases their tiles.
-        # With 12 MiB per matrix the full 512-expert pass peaks below
-        # 384 MiB on M5 Max, including activations and route restoration.
-        bound = max(1, (12 << 20) // (2 * dim * inter))
-        by_count = np.argsort(-counts[subset])
+        trellis = (
+            (dim, inter) == (768, 4096)
+            and quantize
+            and x.dtype == mx.bfloat16
+            and (rate in _PERIODS or rate == "mixed")
+            and not isinstance(bank, (dict, list))
+        )
+        # Split very hot experts within their already-loaded buffer. A
+        # Zipf head can otherwise allocate an entire window of activations.
+        sizes = counts[subset]
+        indices = np.arange(len(subset))
+        starts = bases[subset]
+        if trellis and sizes.max() > 256:
+            repeat = (sizes + 255) // 256
+            indices = np.repeat(indices, repeat)
+            offset = 256 * (
+                np.arange(len(indices)) - (repeat.cumsum() - repeat)[indices]
+            )
+            starts = starts[indices] + offset
+            sizes = np.minimum(sizes[indices] - offset, 256)
+        by_count = np.argsort(-sizes)
         start = 0
-        while start < len(subset):
-            high = counts[subset[by_count[start]]]
-            # On M5 Max the eight-row register tile wins for sparse
-            # experts. A 16-row tile spills registers at production width.
-            gemv = high <= 8
-            hits = 1 << max(2, (int(high) - 1).bit_length())
-            limit = max(1, (32 << 20) // (hits * inter * 4))
-            if not gemv:
-                limit = min(limit, bound)
+        while start < len(indices):
+            high = int(sizes[by_count[start]])
+            step = 8 if high <= 64 else 16 if high <= 256 else 32
+            hits = (high + step - 1) // step * step
+            fused = trellis and _use_fused(hits, load is not None)
+            gemv = not trellis and high <= 8
+            if gemv and high <= 4:
+                hits = 4
+            # Bound live intermediate activations and both decoded matrices.
+            # On SSD the two 64 MiB input buffers remain live while
+            # the hottest experts run. Reserve room for both of them.
+            budget = 40 if fused else 12 if load is not None else 16
+            limit = max(1, (budget << 20) // (hits * inter * 4))
+            if not fused and not gemv:
+                limit = min(limit, max(1, (96 << 20) // (4 * dim * inter)))
             if isinstance(bank, (dict, list)):
                 limit = min(limit, 16)
-            end = min(start + limit, len(subset))
-            # Don't pad a long tail of cold experts up to the hottest count.
-            floor = hits // 2 + 1 if hits > 4 else 1
-            while counts[subset[by_count[end - 1]]] < floor:
+            end = min(start + limit, len(indices))
+            floor = max(1, hits - step + 1)
+            while sizes[by_count[end - 1]] < floor:
                 end -= 1
-            pick = by_count[start:end]
-            group = subset[pick]
+            group = by_count[start:end]
+            pick = indices[group]
             pos = np.arange(hits)[None, :]
-            valid = pos < counts[group, None]
-            slots = order[bases[group, None] + np.where(valid, pos, 0)].astype(np.int32)
+            valid = pos < sizes[group, None]
+            slots = order[starts[group, None] + np.where(valid, pos, 0)].astype(
+                np.int32
+            )
             data = bank
             if isinstance(bank, (dict, list)):
                 data = [bank[int(e)] for e in refs[pick]]
@@ -846,8 +1012,6 @@ def _prefill(
             else:
                 lookup = mx.array(refs[pick], mx.uint64 if offsets else mx.uint32)
             tokens = mx.array(slots // top)
-            if len(outputs) > begin:
-                tokens = mx.depends(tokens, outputs[-1])
             out = _expert_tile(
                 x[tokens],
                 data,
@@ -858,16 +1022,16 @@ def _prefill(
                 quantize,
                 offsets,
                 gemv,
+                fused=fused,
             )
             valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
             packed = out.reshape(-1, dim)[valid_rows]
-            mx.async_eval(packed)
+            mx.eval(packed)
             outputs.append(packed)
             restore.append(slots[valid])
             start = end
-        if load is not None:
-            # Only the final tile is needed to fence reuse of this I/O buffer.
-            mx.eval(outputs[-1])
+        # Release the last streaming slab before allocating the unsorted output.
+        del bank, data
     index = mx.array(np.argsort(np.concatenate(restore)), mx.int32)
     return mx.concatenate(outputs)[index].reshape(*ids.shape, dim)
 
@@ -1687,7 +1851,7 @@ def _prefix(cache, start, end):
 def _reduce_scores():
     return mx.fast.metal_kernel(
         name="nano_index_reduce",
-        input_names=["dots", "weights"],
+        input_names=["dots", "weights", "offset"],
         output_names=["scores"],
         source="""
             uint i = thread_position_in_grid.x;
@@ -1697,7 +1861,7 @@ def _reduce_scores():
             #pragma unroll
             for (uint h=0; h<H; ++h)
                 sum += max(0.f, dots[(row*H+h)*n+key])*weights[row*H+h];
-            scores[i] = key <= n-t+row%t ? sum : -INFINITY;
+            scores[i] = key + offset[0] <= offset[1] + row%t ? sum : -INFINITY;
         """,
     )
 
@@ -1705,9 +1869,7 @@ def _reduce_scores():
 def _index_scores(q, keys, weights, position):
     b, t, h, d = q.shape
     n = position + t
-    # For a short query or very long context, read the packed keys in
-    # place. The query tiler makes these cases small in the time axis.
-    if t <= 4 or b * n * d > 1 << 19 or b * t * h * n > 2 << 20:
+    if t <= 4:
         return _index_kernel()(
             inputs=[
                 q,
@@ -1723,16 +1885,33 @@ def _index_scores(q, keys, weights, position):
             output_dtypes=[mx.float32],
         )[0]
     query = q.astype(mx.float32).reshape(b, t * h, d)
-    bank = _prefix(keys, 0, n)
-    dots = mx.matmul(query, bank.swapaxes(1, 2)).reshape(b, t, h, n)
-    return _reduce_scores()(
-        inputs=[dots, weights],
-        template=[("H", h)],
-        grid=(b * t * n, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(b, t, n)],
-        output_dtypes=[mx.float32],
-    )[0]
+    # Bound both the expanded FP8 keys and the per-head dot products.
+    # Mask against absolute positions, including the last ragged key tile.
+    width = max(1, min(8192, (1 << 20) // (b * d), (3 << 18) // (b * t * h)))
+    parts = []
+    for start in range(0, n, width):
+        end = min(n, start + width)
+        bank = _prefix(keys, start, end)
+        dots = mx.matmul(query, bank.swapaxes(1, 2)).reshape(b, t, h, end - start)
+        scores = _reduce_scores()(
+            inputs=[dots, weights, mx.array([start, position], mx.uint32)],
+            template=[("H", h)],
+            grid=(b * t * (end - start), 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(b, t, end - start)],
+            output_dtypes=[mx.float32],
+        )[0]
+        parts.append(scores)
+        if n > width:
+            # Bound outstanding expanded key/dot tiles, then release all
+            # scratch before allocating partition indices for this query.
+            mx.async_eval(scores)
+            if len(parts) > 2:
+                mx.eval(parts[-3])
+    if len(parts) == 1:
+        return parts[0]
+    mx.eval(parts[-1])
+    return mx.concatenate(parts, -1)
 
 
 def index_topk(q, keys, weights, position, topk):
@@ -1745,7 +1924,7 @@ def index_topk(q, keys, weights, position, topk):
     if data.shape[1] < n or data.shape[-1] != d or weights.shape != (b, t, h):
         raise ValueError("invalid index cache shape")
     # Leave room for partition indices, key tiles and FP32 reductions.
-    chunk = max(1, (3 << 17) // (b * n))
+    chunk = max(1, min(128 if n <= 4096 else 64, (3 << 18) // (b * n)))
     parts = []
     for start in range(0, t, chunk):
         end = min(start + chunk, t)
@@ -1759,10 +1938,161 @@ def index_topk(q, keys, weights, position, topk):
             )
             order = mx.argpartition(-scores, kth=topk, axis=-1)
             winners = mx.contiguous(order[..., :topk])
+            del scores, order
         if t > chunk:
             mx.eval(winners)
         parts.append(winners)
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+
+
+@lru_cache(None)
+def _shared_attention_kernel():
+    """One token per threadgroup. Reuse the selected rows across all 16 heads."""
+
+    def load(name):
+        # Align E4M3 bits with binary16 and fold the exponent bias into
+        # the block scale. This avoids a dependent table load per element.
+        return f"""(FP8 ? float(as_type<half>(ushort(((ushort({name}[key*D+d])&127)<<7) | ((ushort({name}[key*D+d])&128)<<8)))) *
+                (256.f * {name}_scale[key*(D/BLOCK)+d/BLOCK]) : float({name}[key*D+d]))"""
+
+    return mx.fast.metal_kernel(
+        name="nano_shared_sparse_mqa",
+        compile_options={"math_mode": "fast"},
+        input_names=["q", "k", "k_scale", "v", "v_scale", "lut", "ids", "cursor"],
+        output_names=["out"],
+        source=f"""
+        constexpr uint BK = G*8, W = D/G, R = W/8, HEADS = 16/G;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid%32, group = tid/32;
+        uint row = threadgroup_position_in_grid.x;
+        uint batch = row/q_shape[1], end = cursor[0] + row%q_shape[1] + 1;
+        bool ranked = end > ids_shape[2];
+        uint count = ranked ? ids_shape[2] : end;
+        // Lane coordinates of two adjacent elements in an 8x8 fragment.
+        uint r = ((lane>>2)&4) + ((lane>>1)&3);
+        uint c = ((lane>>2)&2)*2 + (lane&1)*2;
+        uint offset = (row*16+r)*D + group*W+c;
+        threadgroup float query[16*D], prob[16][BK], scale[16];
+        for (uint i=tid; i<16*D; i+=G*32)
+            query[i] = float(q[row*16*D+i])*rsqrt(float(D));
+        simdgroup_float8x8 O[2][R];
+        float peak[HEADS], mass[HEADS];
+        #pragma unroll
+        for (uint h=0; h<HEADS; ++h) {{
+            peak[h] = -1.e30f;
+            mass[h] = 0;
+        }}
+        #pragma unroll
+        for (uint h=0; h<2; ++h) {{
+            #pragma unroll
+            for (uint i=0; i<R; ++i)
+                O[h][i] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base=0; base<count; base+=BK) {{
+            // Each SIMD group gathers eight complete keys and multiplies
+            // them by both eight-head query blocks before the next load.
+            uint p = base + group*8+r;
+            uint idx = p<count ? (ranked ? ids[row*count+p] : p) : end;
+            uint key = batch*k_shape[1]+idx;
+            simdgroup_float8x8 S[2];
+            S[0] = S[1] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            #pragma clang loop unroll_count(16)
+            for (uint i=0; i<D; i+=8) {{
+                simdgroup_float8x8 K;
+                #pragma unroll
+                for (uint j=0; j<2; ++j) {{
+                    uint d = i+c+j;
+                    K.thread_elements()[j] = idx<end ? {load("k")} : 0.f;
+                }}
+                #pragma unroll
+                for (uint h=0; h<2; ++h) {{
+                    simdgroup_float8x8 Q;
+                    simdgroup_load(Q, query+h*8*D+i, D, ulong2(0), true);
+                    simdgroup_multiply_accumulate(S[h],K,Q,S[h]);
+                }}
+            }}
+            #pragma unroll
+            for (uint h=0; h<2; ++h) {{
+                #pragma unroll
+                for (uint j=0; j<2; ++j)
+                    prob[h*8+c+j][group*8+r] = idx<end ? S[h].thread_elements()[j] : -1.e30f;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Reassign whole softmax rows to SIMD groups. Keep one peak
+            // and denominator per head across all selected key blocks.
+            #pragma unroll
+            for (uint h=0; h<HEADS; ++h) {{
+                uint head = group*HEADS+h;
+                float scores[BK/32], next = peak[h];
+                #pragma unroll
+                for (uint j=0; j<BK/32; ++j) {{
+                    scores[j] = prob[head][lane+32*j];
+                    next = max(next,scores[j]);
+                }}
+                next = simd_max(next);
+                float a = exp(peak[h]-next), sum = 0;
+                #pragma unroll
+                for (uint j=0; j<BK/32; ++j) {{
+                    float value = scores[j] > -1.e30f ? exp(scores[j]-next) : 0.f;
+                    prob[head][lane+32*j] = value;
+                    sum += value;
+                }}
+                mass[h] = mass[h]*a + simd_sum(sum);
+                peak[h] = next;
+                if (!lane) scale[head] = a;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint h=0; h<2; ++h) {{
+                float a = scale[h*8+r];
+                #pragma unroll
+                for (uint i=0; i<R; ++i) {{
+                    O[h][i].thread_elements()[0] *= a;
+                    O[h][i].thread_elements()[1] *= a;
+                }}
+            }}
+            // Shard the value dimension across groups. Every selected
+            // value is loaded once and contributes to all sixteen heads.
+            #pragma clang loop unroll_count(2)
+            for (uint s=0; s<BK/8; ++s) {{
+                uint p = base+s*8+r;
+                uint idx = p<count ? (ranked ? ids[row*count+p] : p) : end;
+                uint key = batch*k_shape[1]+idx;
+                simdgroup_float8x8 P[2];
+                simdgroup_load(P[0],&prob[0][s*8],BK);
+                simdgroup_load(P[1],&prob[8][s*8],BK);
+                #pragma unroll
+                for (uint i=0; i<R; ++i) {{
+                    simdgroup_float8x8 V;
+                    #pragma unroll
+                    for (uint j=0; j<2; ++j) {{
+                        uint d = group*W+i*8+c+j;
+                        V.thread_elements()[j] = idx<end ? {load("v")} : 0.f;
+                    }}
+                    #pragma unroll
+                    for (uint h=0; h<2; ++h)
+                        simdgroup_multiply_accumulate(O[h][i],P[h],V,O[h][i]);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        if (!lane) {{
+            #pragma unroll
+            for (uint h=0; h<HEADS; ++h) scale[group*HEADS+h] = 1.f/mass[h];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint h=0; h<2; ++h) {{
+            float inv = scale[h*8+r];
+            #pragma unroll
+            for (uint i=0; i<R; ++i) {{
+                out[offset+h*8*D+i*8] = T(O[h][i].thread_elements()[0]*inv);
+                out[offset+h*8*D+i*8+1] = T(O[h][i].thread_elements()[1]*inv);
+            }}
+        }}
+        """,
+    )
 
 
 @lru_cache(None)
@@ -1878,7 +2208,12 @@ def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None):
     )
     groups = 8 if d == 256 or position + t >= 64 else 1
     block = d // k[1].shape[-1] if fp8 else d
-    return _attention_kernel()(
+    shared = indices is not None and t > 1 and h == 16 and d in (128, 256)
+    fn = _shared_attention_kernel() if shared else _attention_kernel()
+    if shared:
+        groups = 16
+    threads = groups * 32 * (1 if shared else h)
+    return fn(
         inputs=[
             q,
             *k,
@@ -1896,7 +2231,7 @@ def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None):
             ("BLOCK", block),
             ("T", q.dtype),
         ],
-        grid=(b * t * h * groups * 32, 1, 1),
+        grid=(b * t * threads, 1, 1),
         threadgroup=(groups * 32, 1, 1),
         output_shapes=[q.shape],
         output_dtypes=[q.dtype],

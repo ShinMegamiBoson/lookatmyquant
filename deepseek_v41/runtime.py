@@ -3,7 +3,10 @@
 import resource
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from time import perf_counter
+
+from runtime_mlx.runtime import StatePromptCache, prefill_checkpoints
 
 from . import arch
 
@@ -99,11 +102,105 @@ def peak_host_bytes():
     )
 
 
+class PromptCache(StatePromptCache):
+    """DeepSeek attention, compression and token history snapshots."""
+
+
+@dataclass
+class _Snapshot:
+    position: int
+    batch: int
+    cache: dict
+    history: object
+    hidden: object
+    nbytes: int
+
+
+def stream_generate(model, prompt=None, *, prompt_cache=None, checkpoint_prefix=None, **options):
+    """Scope cache options to this generation, including early stream cancellation."""
+    from .generation import stream_generate as generate
+
+    stats = options.get("stats_out")
+    if stats is not None:
+        stats["prompt_cached_tokens"] = 0
+    model._prompt_request = (prompt_cache, checkpoint_prefix, stats)
+    try:
+        yield from generate(model, prompt, **options)
+    finally:
+        model._prompt_request = None
+
+
+def generation_prefill(model, ids, visual, spec):
+    prompts, checkpoint, stats = getattr(model, "_prompt_request", None) or (None, None, None)
+    if visual or prompts is None:
+        if spec:
+            return model.prefill(ids, return_hidden=True, **visual)
+        return model.prefill(ids, **visual), None
+
+    start, snap = prompts.match(ids, (model, spec))
+    hidden = model.restore_state(snap) if snap is not None else None
+    del snap
+    if stats is not None:
+        stats["prompt_cached_tokens"] = start
+    for end in (*prefill_checkpoints(start, len(ids), checkpoint), len(ids)):
+        result = model.prefill(ids[start:end], start_pos=start, return_hidden=spec)
+        if spec:
+            logits, part = result
+            # The first draft consumes target states for the entire prefix.
+            hidden = part if hidden is None else model.ops.cat((hidden, part), 1)
+        else:
+            logits = result
+        if end < len(ids):
+            size = model.snapshot_state(hidden, copy=False).nbytes
+            prompts.store(ids[:end], size, lambda: model.snapshot_state(hidden), shared=end == checkpoint)
+        start = end
+    return logits, hidden
+
+
 class BundleRuntime:
     def stream_generate(self, prompt=None, **options):
-        from .generation import stream_generate
-
         return stream_generate(self, prompt, **options)
+
+    def _state(self, cache, history, hidden, *, copy):
+        size = 0
+
+        def tensor(x):
+            nonlocal size
+            if x is None:
+                return None
+            size += x.nbytes
+            return self._copy_tensor(x) if copy else x
+
+        buffers = {}
+        for name, value in cache.items():
+            if isinstance(value, arch._Cache):
+                # Copy the compressed/index rows, never the mutable growable wrapper.
+                saved = arch._Cache(self.ops, value.limit)
+                saved.data = tensor(value.data)
+            elif isinstance(value, tuple):
+                saved = tuple(map(tensor, value))  # unfinished compression group
+            else:
+                saved = tensor(value)  # sliding attention window or ring
+            buffers[name] = saved
+        return _Snapshot(self.position, self.batch, buffers, tensor(history), tensor(hidden), size)
+
+    def snapshot_state(self, hidden=None, *, copy=True):
+        if self._verify_tail is not None:
+            raise ValueError("cannot snapshot uncommitted tokens")
+        if getattr(self, "_decode_engine", None) is not None:
+            self._release_decode()
+        history = None
+        if self.engram_hash is not None:
+            history = self.engram_hash.cache[:self.batch, :self.position]
+        return self._state(self.cache, history, hidden, copy=copy)
+
+    def restore_state(self, snap):
+        self.reset_cache()
+        self.position, self.batch = snap.position, snap.batch
+        self.cache = self._state(snap.cache, None, None, copy=True).cache
+        if snap.history is not None:
+            self.engram_hash.cache[:self.batch, :self.position] = snap.history
+        return snap.hidden
 
     def setup(
         self,
@@ -171,7 +268,7 @@ class BundleRuntime:
     def lru(self):
         return self.expert_bank.lru
 
-    def prefill(self, ids, *, chunk_size=128, **kwargs):
+    def prefill(self, ids, *, chunk_size=512, start_pos=0, **kwargs):
         ids = self.ops.host_ids(ids)
         if ids.ndim == 1:
             ids = ids[None]
@@ -180,16 +277,24 @@ class BundleRuntime:
         # Limit the sparse gather and hierarchical score matrix working set.
         if "images" in kwargs or "token_types" in kwargs:
             chunk_size = ids.shape[1]
-        outputs = []
+        outputs, hidden = [], []
         start = perf_counter()
         for pos in range(0, ids.shape[1], chunk_size):
-            logits = self(ids[:, pos : pos + chunk_size], pos, **kwargs)
+            result = self(ids[:, pos : pos + chunk_size], start_pos + pos, **kwargs)
+            if kwargs.get("return_hidden"):
+                logits, part = result
+                hidden.append(part)
+            else:
+                logits = result
             self.sync(logits)
             if kwargs.get("full_logits"):
                 outputs.append(logits)
         self._prefill = ids.shape[0] * ids.shape[1] / (perf_counter() - start)
         self._decode = self._duration = 0
-        return self.ops.cat(outputs, 1) if outputs else logits
+        logits = self.ops.cat(outputs, 1) if outputs else logits
+        if hidden:
+            return logits, self.ops.cat(hidden, 1) if len(hidden) > 1 else hidden[0]
+        return logits
 
     def decode(self, token_ids):
         ids = self.ops.host_ids(token_ids).reshape(self.batch, -1)

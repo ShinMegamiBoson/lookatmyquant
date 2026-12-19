@@ -14,7 +14,7 @@ from safetensors import safe_open
 from deepseek_v41 import runtime as shared
 from deepseek_v41.bundle import companions as resolve_companions
 from deepseek_v41.bundle import open_stores, prepare
-from deepseek_v41.generation import stream_generate
+from deepseek_v41.runtime import stream_generate
 
 from . import arch, disk_stores
 from . import codecs as codes
@@ -567,6 +567,10 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         self._release_decode(discard=True)
         super().reset_cache()
 
+    @staticmethod
+    def _copy_tensor(x):
+        return x.detach().clone(memory_format=torch.contiguous_format)
+
     def select_batch(self, lanes):
         self._release_decode()
         super().select_batch(lanes)
@@ -583,10 +587,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             and len(ids) + count + self.config.dspark_block_size
             < self.config.max_seq_len
         )
-        if spec:
-            logits, hidden = self(ids, return_hidden=True, **visual)
-        else:
-            logits, hidden = self.prefill(ids, **visual), None
+        logits, hidden = shared.generation_prefill(self, ids, visual, spec)
         yield from self._generate_prefilled(
             logits,
             hidden,

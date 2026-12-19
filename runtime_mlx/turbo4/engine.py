@@ -22,6 +22,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..runtime import Turbo4PromptCache
 from .metal import (
     has_metal4_mpp,
     m5_add_rmsnorm_rht128_split,
@@ -548,10 +549,12 @@ class Turbo4MLXEngine:
                 adapters.setdefault((idx, key), []).append((lo, hi, a_rot, b_scaled))
         mx.eval(adapters)
         self._adapters = adapters
+        self._adapter_revision = object()
         return stats
 
     def clear_adapters(self) -> None:
         self._adapters = {}
+        self._adapter_revision = object()
 
     def _target_qmv(self, h: mx.array, w) -> mx.array:
         def project(x):
@@ -605,7 +608,7 @@ class Turbo4MLXEngine:
         if needed > new_max:
             raise ValueError(f"sequence length {needed} exceeds max_position_embeddings {self.max_position_embeddings}")
         # The final prefill tile reads 16 positions, including any masked padding.
-        pos_all = np.arange((new_max + 15) // 16 * 16, dtype=np.float32)
+        pos_all = np.arange(new_max + 15, dtype=np.float32)
         freqs = np.outer(pos_all, self._inv_freq_np)
         emb = np.concatenate([freqs, freqs], axis=-1)
         self.cos_tab = mx.array(np.cos(emb) * self.rope_scale, dtype=mx.float32)
@@ -1084,6 +1087,38 @@ class Turbo4MLXEngine:
         arg = self._lm_argmax(h, T_tile=16)[n_valid - 1 : n_valid]
         return x[:n_valid], arg
 
+    def _save_prompt(self, cache, ids, end, taps, *, shared):
+        # Each target update replaces whole MLX arrays. Freeze the lists,
+        # compacting the drafter rows whose backing buffers extend past end.
+        target = tuple(map(tuple, (self.K_list, self.V_list, self.S_list, self.conv_list)))
+        draft = ()
+        if taps:
+            draft = (self.mtp_K[:, :end - 1], self.mtp_V[:, :end - 1], *(t[-1:] for t in taps))
+        size = sum(t.nbytes for group in (*target, draft) for t in group)
+
+        def capture():
+            saved = tuple(mx.array(t) for t in draft)
+            mx.eval(target, saved)
+            return target, saved
+
+        cache.store(ids[:end], size, capture, shared=shared)
+
+    def _restore_prompt(self, state, pos, next_id):
+        target, draft = state
+        self.K_list, self.V_list, self.S_list, self.conv_list = map(list, target)
+        self.base_pos = pos
+        self.mtp_pos = 0
+        if draft:
+            # Draft row pos-1 depends on the first *new* token.
+            self.mtp_K, self.mtp_V, h, *taps = draft
+            h10, h20 = taps if taps else (None, None)
+            self._mtp_step(
+                h, mx.array([next_id], dtype=mx.int32), pos - 1, self.causal_depths[0],
+                write_to_cache=True, k_tmp_prev=None, v_tmp_prev=None, anc_mask=None,
+                top3=False, only_last=True, h10_in=h10, h20_in=h20,
+            )
+            self.mtp_pos = pos
+
     def prefill(
         self,
         prompt_ids: list[int],
@@ -1096,62 +1131,61 @@ class Turbo4MLXEngine:
         top_k: int = 0,
         seed: int | None = None,
         return_logits: bool = False,
+        prompt_cache: Turbo4PromptCache | None = None,
+        checkpoint_prefix: int | None = None,
+        stats_out: dict[str, Any] | None = None,
     ) -> tuple[int, mx.array | None, mx.array | None] | mx.array:
         if return_logits and sync_mtp:
             raise ValueError("External sampling requires sync_mtp=False")
-        self.reset_state()
         T = len(prompt_ids)
-        use_3l = bool(sync_mtp and self.mtp is not None and self.mtp.get("has_3layer_fuse"))
-        h_list = [] if sync_mtp else None
-        h10_list = [] if use_3l else None
-        h20_list = [] if use_3l else None
-        last_out = None
-        for s0 in range(0, T, 16):
-            s1 = min(T, s0 + 16)
-            cnt = s1 - s0
-            chunk = prompt_ids[s0:s1]
+        if not T:
+            raise ValueError("Turbo4 prefill requires a nonempty prompt")
+        sync_mtp = sync_mtp and self.mtp is not None
+        reused = prompt_cache.resume(self, prompt_ids, sync_mtp) if prompt_cache is not None else 0
+        if not reused:
+            self.reset_state()
+        if stats_out is not None:
+            stats_out["prompt_cached_tokens"] = reused
+        use_3l = sync_mtp and self.mtp.get("has_3layer_fuse")
+        step1_tk, h0 = None, None
+        for start, end, save in Turbo4PromptCache.chunks(prompt_ids, 16, reused, prompt_cache, checkpoint_prefix):
+            cnt = end - start
+            final = end == T
+            chunk = prompt_ids[start:end]
             if cnt < 16:
                 chunk = chunk + [chunk[-1]] * (16 - cnt)
-            x_c, out_c = self._target_prefill_chunk(
-                mx.array(chunk, dtype=mx.int32), cnt, need_arg=(s1 == T), return_h_lm=(return_logits or temp > 0.0),
+            x, last_out = self._target_prefill_chunk(
+                mx.array(chunk, dtype=mx.int32), cnt, need_arg=final, return_h_lm=(return_logits or temp > 0.0),
             )
-            if sync_mtp:
-                assert h_list is not None
-                h_list.append(x_c)
-                if use_3l:
-                    assert h10_list is not None and h20_list is not None
-                    h10_list.append(self._last_h10)
-                    h20_list.append(self._last_h20)
-            last_out = out_c
-        mx.eval(last_out, *self.S_list, *self.conv_list, *self.K_list, *self.V_list)
-        if return_logits:
-            return self._lm_logits_1d(last_out)
-        if temp > 0.0:
-            if seed is not None:
-                mx.random.seed(seed & ((1 << 64) - 1))
-            curr_tok = _sample_from_logits(self._lm_logits_1d(last_out), temp, top_p, top_k)
-        else:
-            curr_tok = int(last_out[0].item())
+            if final:
+                mx.eval(last_out, *self.S_list, *self.conv_list, *self.K_list, *self.V_list)
+                if return_logits:
+                    return self._lm_logits_1d(last_out)
+                if temp > 0.0:
+                    if seed is not None:
+                        mx.random.seed(seed & ((1 << 64) - 1))
+                    curr_tok = _sample_from_logits(self._lm_logits_1d(last_out), temp, top_p, top_k)
+                else:
+                    curr_tok = int(last_out[0].item())
 
-        step1_tk, h0 = None, None
-        if sync_mtp and self.mtp is not None:
-            assert h_list is not None
-            h_all = mx.concatenate(h_list, axis=0)
-            h10_all = mx.concatenate(h10_list, axis=0) if use_3l else None
-            h20_all = mx.concatenate(h20_list, axis=0) if use_3l else None
-            shifted = mx.array(prompt_ids[1:] + [curr_tok], dtype=mx.int32)
-            for s0 in range(0, T, 16):
-                s1 = min(T, s0 + 16)
-                cnt = s1 - s0
+            taps = ()
+            if sync_mtp:
+                shifted = prompt_ids[start + 1:end + 1]
+                if final:
+                    shifted.append(curr_tok)
+                taps = (x, self._last_h10, self._last_h20) if use_3l else (x,)
                 step1_tk, h0, _, _ = self._mtp_step(
-                    h_all[s0:s1], shifted[s0:s1], s0, self.causal_depths[cnt - 1],
+                    x, mx.array(shifted, dtype=mx.int32), start, self.causal_depths[cnt - 1],
                     write_to_cache=True, k_tmp_prev=None, v_tmp_prev=None,
                     anc_mask=None, top3=(not top4_logp), only_last=True,
-                    return_prob=(return_prob and s1 == T), top4_logp=(top4_logp and s1 == T),
-                    h10_in=(h10_all[s0:s1] if use_3l else None),
-                    h20_in=(h20_all[s0:s1] if use_3l else None),
+                    return_prob=(return_prob and final), top4_logp=(top4_logp and final),
+                    h10_in=self._last_h10 if use_3l else None,
+                    h20_in=self._last_h20 if use_3l else None,
                 )
-            self.mtp_pos = T
+                self.mtp_pos = end
+            if save:
+                self._save_prompt(prompt_cache, prompt_ids, end, taps, shared=end == checkpoint_prefix)
+        if sync_mtp:
             if top4_logp and self._last_logp4 is not None:
                 mx.eval(step1_tk, h0, self.mtp_K, self.mtp_V, self._last_logp4)
             elif return_prob and self._last_step1_prob is not None:
@@ -1178,12 +1212,13 @@ class Turbo4MLXEngine:
         self.V_list = [v[:, :pos] for v in self.V_list]
         self.base_pos = pos
 
-    def stream_profile(self, tokenizer, ids, profile, **options):
+    def stream_profile(self, tokenizer, ids, profile, *, prompt_cache=None, checkpoint_prefix=None, **options):
         from ..automaton_mlx import stream_automaton
 
         def prefill():
             self._ensure_seq(len(ids) + options["max_tokens"])
-            return self, self.prefill(ids, sync_mtp=False, return_logits=True)
+            return self, self.prefill(ids, sync_mtp=False, return_logits=True, prompt_cache=prompt_cache,
+                                      checkpoint_prefix=checkpoint_prefix, stats_out=options.get("stats_out"))
 
         def forward(engine, cache, tokens, in_think):
             h, _ = engine._target_t1_step(mx.array(tokens, dtype=mx.int32), return_h_lm=True)
@@ -1207,6 +1242,8 @@ class Turbo4MLXEngine:
         top_k: int = 0,
         seed: int | None = None,
         stats_out: dict[str, Any] | None = None,
+        prompt_cache: Turbo4PromptCache | None = None,
+        checkpoint_prefix: int | None = None,
     ) -> Iterator[list[int]]:
         """Stream generated token ID chunks live (greedy speculative modes are 100% bit-exact)."""
         ids = [int(x) for x in prompt_ids]
@@ -1223,8 +1260,10 @@ class Turbo4MLXEngine:
         self._ensure_seq(required + lookahead)
 
         t_prompt0 = time.perf_counter()
+        options = dict(stats_out=stats_out, prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix)
         if resolved == "dense":
-            curr_tok, _, _ = self.prefill(ids, sync_mtp=False, temp=temp, top_p=top_p, top_k=top_k, seed=seed)
+            curr_tok, _, _ = self.prefill(ids, sync_mtp=False, temp=temp, top_p=top_p, top_k=top_k, seed=seed,
+                                          **options)
             prompt_s = time.perf_counter() - t_prompt0
             yield [curr_tok]
             emitted = 1
@@ -1260,11 +1299,11 @@ class Turbo4MLXEngine:
             return
 
         if resolved in ("autospec", "autospec_zb_l31"):
-            yield from self._stream_autospec_zb(ids, max_tokens=max_tokens, eos=eos, stats_out=stats_out)
+            yield from self._stream_autospec_zb(ids, max_tokens=max_tokens, eos=eos, **options)
             return
 
         # Default champion: AutoDyn16 (DynBeam16_D6_B5 + zero-draft chain_L31 suffix lookup)
-        yield from self._stream_autodyn16(ids, max_tokens=max_tokens, eos=eos, stats_out=stats_out)
+        yield from self._stream_autodyn16(ids, max_tokens=max_tokens, eos=eos, **options)
 
     def _stream_autodyn16(
         self,
@@ -1273,9 +1312,14 @@ class Turbo4MLXEngine:
         max_tokens: int,
         eos: set[int],
         stats_out: dict[str, Any] | None,
+        prompt_cache=None,
+        checkpoint_prefix=None,
     ) -> Iterator[list[int]]:
         t_p0 = time.perf_counter()
-        curr_tok, step0_tk4, h0 = self.prefill(prompt_ids, sync_mtp=True, top4_logp=True)
+        curr_tok, step0_tk4, h0 = self.prefill(
+            prompt_ids, sync_mtp=True, stats_out=stats_out, top4_logp=True,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
+        )
         step0_lp4 = self._last_logp4
         prompt_s = time.perf_counter() - t_p0
         yield [curr_tok]
@@ -1444,9 +1488,14 @@ class Turbo4MLXEngine:
         max_tokens: int,
         eos: set[int],
         stats_out: dict[str, Any] | None,
+        prompt_cache=None,
+        checkpoint_prefix=None,
     ) -> Iterator[list[int]]:
         t_p0 = time.perf_counter()
-        curr_tok, step1_tk, h0 = self.prefill(prompt_ids, sync_mtp=True, return_prob=True)
+        curr_tok, step1_tk, h0 = self.prefill(
+            prompt_ids, sync_mtp=True, stats_out=stats_out, return_prob=True,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
+        )
         prompt_s = time.perf_counter() - t_p0
         yield [curr_tok]
         emitted = 1
@@ -1732,6 +1781,8 @@ def stream_turbo4(
     top_k: int = 0,
     seed: int | None = None,
     stats_out: dict[str, Any] | None = None,
+    prompt_cache: Turbo4PromptCache | None = None,
+    checkpoint_prefix: int | None = None,
 ) -> Iterator[list[int]]:
     """Stream token ID chunks from a loaded `Turbo4MLXEngine`."""
     yield from engine.stream_tokens(
@@ -1745,4 +1796,6 @@ def stream_turbo4(
         top_k=top_k,
         seed=seed,
         stats_out=stats_out,
+        prompt_cache=prompt_cache,
+        checkpoint_prefix=checkpoint_prefix,
     )

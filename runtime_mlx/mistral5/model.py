@@ -30,7 +30,7 @@ import numpy as np
 
 from . import FORMAT, MAC_CACHE_BYTES, MAC_PRESET, MIXED_RATES
 from . import metal_kernels as metal
-from .cache import MIXER_CHUNK, GenerationStats, Prefix, prefill_window, prompt_spans
+from .cache import MIXER_CHUNK, GenerationStats, Prefix, expert_window, prompt_spans
 from .layout import validate_affine, validate_books, validate_layers
 
 
@@ -653,27 +653,28 @@ class _Bank:
         buffers = [mx.empty(width, mx.uint32) for _ in batches[:2]]
         mx.eval(buffers)
 
-        def read(batch, buf):
+        def submit(batch, buf):
             host = np.asarray(buf)
             start = 0
+            jobs = []
             for k, (_, pos, dst, n) in enumerate(batch):
                 if k + 1 == len(batch) or batch[k + 1][1] != pos + n:
                     _, origin, first, _ = batch[start]
-                    _read_into(
-                        self.fds[layer], origin, host[first // 4 : (dst + n) // 4]
+                    view = host[first // 4 : (dst + n) // 4]
+                    jobs.append(
+                        cache.pool.submit(_read_into, self.fds[layer], origin, view)
                     )
                     start = k + 1
+            return jobs
 
-        pending = []
+        pending = [submit(batches[0][0], buffers[0])]
         try:
             for k, (batch, n) in enumerate(batches):
-                if not k:
-                    pending.append(cache.pool.submit(read, batch, buffers[0]))
                 if k + 1 < len(batches):
-                    pending.append(
-                        cache.pool.submit(read, batches[k + 1][0], buffers[(k + 1) % 2])
-                    )
-                pending.pop(0).result()
+                    pending.append(submit(batches[k + 1][0], buffers[(k + 1) % 2]))
+                for job in pending[0]:
+                    job.result()
+                pending.pop(0)
                 buf = buffers[k % 2]
                 cache.transferred += n
                 cache.reads += len(batch)
@@ -693,7 +694,7 @@ class _Bank:
                 subset = np.asarray([row[0] for row in batch])
                 yield describe(subset, buf, [row[2] // 4 for row in batch])
         finally:
-            wait(pending)
+            wait([job for batch in pending for job in batch])
 
     def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
@@ -896,11 +897,6 @@ class _Decoder(_Linears):
                 new_window, new_state = new_window[-1], new_state[-1]
             state.cache[key], state.cache[p] = new_window, new_state
             return linear(z, p + "wo")
-        qkv = mx.concatenate([q, kproj, vproj], axis=-1)
-        inputs = mx.concatenate([window, qkv], axis=1)
-        state.cache[key] = mx.contiguous(inputs[:, t:])
-        y = metal.causal_conv(inputs, conv)
-        q, keys, vals = mx.split(y, [h * k, 4 * h * k], axis=-1)
         decay = linear(x, p + "w_decay").astype(mx.float32) + w[
             p + "decay.dt_bias"
         ].astype(mx.float32)
@@ -910,14 +906,30 @@ class _Decoder(_Linears):
         beta = mx.sigmoid(linear(x, p + "w_beta").astype(mx.float32)).reshape(
             b, t, h, 3
         )
-        y, state.cache[p] = metal.delta_product(
-            q.reshape(b, t, h, k),
-            keys.reshape(b, t, h, 3, k),
-            vals.reshape(b, t, h, 3, v),
-            g,
-            beta,
-            acc,
-        )
+        # Project a wide block once, but advance convolution and the
+        # recurrent state in the same bounded slices as a short prefill.
+        width = max(4, state.mixer_chunk)
+        parts = []
+        for start in range(0, t, width):
+            sl = slice(start, start + width)
+            size = min(width, t - start)
+            inputs = mx.concatenate(
+                [window, mx.concatenate([q[:, sl], kproj[:, sl], vproj[:, sl]], -1)], 1
+            )
+            window = mx.contiguous(inputs[:, size:])
+            mixed = metal.causal_conv(inputs, conv)
+            query, keys, vals = mx.split(mixed, [h * k, 4 * h * k], axis=-1)
+            y, acc = metal.delta_product(
+                query.reshape(b, size, h, k),
+                keys.reshape(b, size, h, 3, k),
+                vals.reshape(b, size, h, 3, v),
+                g[:, sl],
+                beta[:, sl],
+                acc,
+            )
+            parts.append(y)
+        state.cache[key], state.cache[p] = window, acc
+        y = parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
         gate = _silu(linear(x, p + "wo_gate").astype(mx.float32)).reshape(y.shape)
         z = y.astype(mx.float32) * gate
         z = mx.fast.rms_norm(z, None, c.norm_eps).reshape(b, t, h * v) * w[
@@ -958,9 +970,23 @@ class _Decoder(_Linears):
         fp8 = c.mtp_fp8_kv if self.draft else c.fp8_kv
         k, v = (state.append(p + a, self.linear(x, p + "w" + a), fp8) for a in "kv")
         indices = self._index(x, p + "indexer.", state) if mode == "full" else previous
-        y = metal.sparse_mqa(
-            q, k, v, state.position, None if mode == "off" else indices, state.cursor
-        )
+        width = max(4, state.mixer_chunk)
+        selected = None if mode == "off" else indices
+        if t <= width:
+            y = metal.sparse_mqa(q, k, v, state.position, selected, state.cursor)
+        else:
+            parts = []
+            for start in range(0, t, width):
+                end = min(start + width, t)
+                rows = None
+                if selected is not None and state.position + end > c.index_topk:
+                    rows = selected[:, start:end]
+                parts.append(
+                    metal.sparse_mqa(
+                        q[:, start:end], k, v, state.position + start, rows
+                    )
+                )
+            y = mx.concatenate(parts, 1)
         return self.linear(y.reshape(b, t, -1), p + "wo"), indices
 
     def _ffn(self, x, p):
@@ -1169,7 +1195,8 @@ class _Decoder(_Linears):
         streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
         t = x.shape[1]
         base = state.position
-        width = max(4, state.mixer_chunk)
+        micro = max(4, state.mixer_chunk)
+        width = micro * max(1, 2048 // micro)
         indices = [None] * ((t + width - 1) // width)
         for i, kind, ffn in c.blocks:
             p = f"layers.{i}."
@@ -1473,7 +1500,9 @@ class M5RuntimeMLX:
         with ExitStack() as stack:
             previous = mx.set_cache_limit(256 << 20)
             stack.callback(mx.set_cache_limit, previous)
-            self.fd = _open(stack, root / "embed_bf16/embed.bin", nocache)
+            self.cache_paths = [root]
+            self._embeddings = OrderedDict()
+            self.fd = _open(stack, root / "embed_bf16/embed.bin")
             if os.fstat(self.fd).st_size != c.vocab_size * c.dim * 2:
                 raise ValueError("wrong BF16 embedding table size")
             self.cache = None if resident else _Arena(stack, limit, cache_slots)
@@ -1483,6 +1512,7 @@ class M5RuntimeMLX:
             self.mtp = None
             if mtp is not None:
                 path = companion("mtp", mtp)
+                self.cache_paths.append(path)
                 self.mtp = _Decoder(
                     stack, path, _json(path / "manifest.json"), c, None, nocache, True
                 )
@@ -1493,26 +1523,60 @@ class M5RuntimeMLX:
             )
             self._resources = stack.pop_all()
 
-    def _embedding_row(self, token):
+    def _read_rows(self, tokens):
         width = self.config.dim * 2
-        raw = os.pread(self.fd, width, token * width)
-        if len(raw) != width:
-            raise EOFError(f"incomplete embedding row {token}")
-        return raw
+        rows = {}
+        start = 0
+        for i, token in enumerate(tokens):
+            if i + 1 < len(tokens) and tokens[i + 1] <= token + 2:
+                continue
+            first = tokens[start]
+            size = (token + 1 - first) * width
+            raw = os.pread(self.fd, size, first * width)
+            if len(raw) != size:
+                raise EOFError(f"incomplete embedding row {first + len(raw) // width}")
+            for j in tokens[start : i + 1]:
+                pos = (j - first) * width
+                rows[j] = raw[pos : pos + width]
+            start = i + 1
+        return rows
 
     def embed(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
+        cache = self._embeddings
         if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
-            raw = self._embedding_row(int(ids.item()))
+            token = int(ids.item())
+            if token in cache:
+                cache.move_to_end(token)
+            else:
+                cache.update(self._read_rows([token]))
+                if len(cache) > 4096:
+                    cache.popitem(last=False)
             return (
-                mx.array(np.frombuffer(raw, np.uint16))
+                mx.array(np.frombuffer(cache[token], np.uint16))
                 .view(mx.bfloat16)
                 .reshape(*ids.shape, self.config.dim)
             )
         unique, inverse = np.unique(ids, return_inverse=True)
         if not unique.size or unique[0] < 0 or unique[-1] >= self.config.vocab_size:
             raise ValueError("invalid token IDs")
-        raw = b"".join(self._embedding_row(int(i)) for i in unique)
+        tokens = unique.tolist()
+        rows = {i: cache[i] for i in tokens if i in cache}
+        misses = [i for i in tokens if i not in rows]
+        if self.cache is not None and len(misses) >= 64:
+            batch = (len(misses) + 3) // 4
+            runs = [misses[i : i + batch] for i in range(0, len(misses), batch)]
+            for result in self.cache.pool.map(self._read_rows, runs):
+                rows.update(result)
+        else:
+            rows.update(self._read_rows(misses))
+        # Recency follows the prompt, independent of disk order or reader timing.
+        for i in ids.ravel().tolist():
+            cache[i] = rows[i]
+            cache.move_to_end(i)
+            if len(cache) > 4096:
+                cache.popitem(last=False)
+        raw = b"".join(rows[i] for i in tokens)
         data = (
             mx.array(np.frombuffer(raw, np.uint16))
             .view(mx.bfloat16)
@@ -1548,9 +1612,8 @@ class M5RuntimeMLX:
             ids = ids[None]
         if ids.ndim != 2 or not ids.size or chunk_size <= 0:
             raise ValueError("expected nonempty batch of token sequences")
-        # Chat prefill and replay must use the same kernel geometry at each turn.
         micro = min(chunk_size, MIXER_CHUNK)
-        chunk_size = prefill_window(chunk_size)
+        chunk_size = expert_window(chunk_size, self.cache)
         spans = (
             prompt_spans(ids[0], chunk_size=chunk_size)
             if len(ids) == 1
@@ -1624,8 +1687,29 @@ class M5RuntimeMLX:
         work.journal = None
         return h[:, :count], work
 
+    @staticmethod
+    def save_prefix(path, snapshot):
+        mx.save_safetensors(path, snapshot.tensors())
+
+    @staticmethod
+    def load_prefix(path, length, speculative):
+        data = mx.load(path)
+        mx.eval(data)
+        return Prefix(
+            ModelState(length, Prefix.unpack(data, "target")),
+            data["hidden"],
+            ModelState(length - 1 if speculative else 0, Prefix.unpack(data, "draft")),
+        )
+
     def prefill_prompt(
-        self, prompt, *, prompt_cache=None, image=None, speculative=None, chunk_size=512
+        self,
+        prompt,
+        *,
+        prompt_cache=None,
+        image=None,
+        speculative=None,
+        chunk_size=512,
+        checkpoint_prefix: int | None = None,
     ):
         """Return the last hidden row and independent target and draft cursors."""
         use_mtp = self.mtp is not None if speculative is None else speculative
@@ -1646,7 +1730,9 @@ class M5RuntimeMLX:
             last = snapshot.hidden
         features = self.image_prompt(prompt, image) if image is not None else None
         state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
-        for start, end in prompt_spans(prompt, cached, prefill_window(chunk_size)):
+        checkpoint = checkpoint_prefix if prompt_cache is not None else None
+        window = expert_window(chunk_size, self.cache)
+        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
             x = (
                 self.embed([prompt[start:end]])
                 if features is None
@@ -1663,8 +1749,10 @@ class M5RuntimeMLX:
                     self.mtp.draft_step(x[:, 1:], h[:, :-1], draft)
             last = mx.array(h[:, -1:])
             mx.eval(last, state.cache, draft.cache)
-        if prompt_cache is not None and cached < len(prompt):
-            prompt_cache.store(prompt, Prefix(state.snapshot(), last, draft.snapshot()))
+            if prompt_cache is not None and end in (checkpoint, len(prompt)):
+                prompt_cache.store(
+                    prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
+                )
         return last, state, draft, cached
 
     def generate(
@@ -1681,6 +1769,7 @@ class M5RuntimeMLX:
         speculative=None,
         seed=None,
         prompt_cache=None,
+        checkpoint_prefix: int | None = None,
         chunk_size=512,
     ):
         """Yield generated IDs. Greedy and sampled verification share the same state cursor."""
@@ -1704,6 +1793,7 @@ class M5RuntimeMLX:
         h, state, draft_state, stats.cached_tokens = self.prefill_prompt(
             prompt,
             prompt_cache=prompt_cache,
+            checkpoint_prefix=checkpoint_prefix,
             speculative=use_mtp,
             image=image,
             chunk_size=chunk_size,
@@ -1792,6 +1882,7 @@ class M5RuntimeMLX:
 
     def close(self):
         self._resources.close()
+        self._embeddings.clear()
         metal.clear_constants()
         self.target = self.mtp = self.vision = self.cache = self.fd = None
 

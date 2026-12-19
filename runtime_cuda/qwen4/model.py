@@ -61,6 +61,7 @@ from .codec import (
 )
 from .embedding import StreamingEmbedding
 from runtime_mlx.vision_common import IMAGE_TOKEN_ID
+from runtime_mlx.runtime import match_prompt, store_prompt
 from .triton_kernels import (
     HAS_TRITON,
     HOST_Q8_RING_CAP,
@@ -2469,6 +2470,7 @@ class Qwen4CUDAModel:
         d_kv: Qwen4DrafterCacheCUDA | Qwen4NativeMTPCacheCUDA | None = None,
         previous_hidden: torch.Tensor | None = None,
         save_prefix: Callable[[torch.Tensor | None], None] | None = None,
+        checkpoint_prefix: int | None = None,
         inputs_embeds: torch.Tensor | None = None,
         image_embeds: torch.Tensor | None = None,
         image_token_id: int = IMAGE_TOKEN_ID,
@@ -2504,6 +2506,8 @@ class Qwen4CUDAModel:
             end = min(start + step, length)
             if save_prefix is not None and start < length - 1:
                 end = min(end, length - 1)
+                if checkpoint_prefix is not None and start < checkpoint_prefix < end:
+                    end = checkpoint_prefix
             final = end == length
             tokens = ids[:, start:end]
             chunk_embeds = None if inputs_embeds is None else inputs_embeds[:, start:end]
@@ -2546,7 +2550,7 @@ class Qwen4CUDAModel:
             else:
                 self.forward(tokens, cache=cache, use_cuda_graph=False, logits_mode="none",
                              inputs_embeds=chunk_embeds, position_ids_3d=chunk_positions, rope_delta=rope_delta)
-            if save_prefix is not None and end == length - 1:
+            if save_prefix is not None and end in (checkpoint_prefix, length - 1):
                 save_prefix(previous_hidden)
             if final:
                 return logits, previous_hidden
@@ -2875,6 +2879,7 @@ def stream_qwen4_cuda(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int = 512,
     prompt_cache: Any = None,
+    checkpoint_prefix: int | None = None,
     image_embeds: torch.Tensor | None = None,
     image_token_id: int = IMAGE_TOKEN_ID,
     position_ids_3d: torch.Tensor | np.ndarray | None = None,
@@ -2917,7 +2922,7 @@ def stream_qwen4_cuda(
             model.ple_reader.cache_identity if model.ple_reader is not None else None,
             active_drafter._prefix_identity if active_drafter is not None else None,
         ))
-        hit = prompt_cache.match(prompt_ids, model_key=key)
+        hit = match_prompt(prompt_cache, prompt_ids, key, checkpoint_prefix)
         if hit is not None:
             tokens, state = hit
             tensors = state["tensors"]
@@ -2934,11 +2939,15 @@ def stream_qwen4_cuda(
                     tensors.update(d_kv.snapshot_cpu())
                     if not wide:
                         tensors["draft.last_hidden"] = hidden.to("cpu", copy=True).contiguous()
-                prompt_cache.store(prompt_ids[:-1], {"tensors": tensors, "meta": {}}, model_key=key)
+                end = cache.seen_tokens if checkpoint_prefix is not None else len(prompt_ids) - 1
+                store_prompt(prompt_cache, prompt_ids, key, end, {"tensors": tensors, "meta": {}})
 
+    boundary = None
+    if checkpoint_prefix is not None and reused < checkpoint_prefix < len(prompt_ids) - 1:
+        boundary = checkpoint_prefix - reused
     logits, h_cur = model.prefill(
         prompt_ids[reused:], cache, chunk=prefill_chunk, drafter=active_drafter, d_kv=d_kv,
-        previous_hidden=previous_hidden, save_prefix=save_prefix,
+        previous_hidden=previous_hidden, save_prefix=save_prefix, checkpoint_prefix=boundary,
         image_embeds=image_embeds, image_token_id=image_token_id,
         position_ids_3d=position_ids_3d, rope_delta=rope_delta,
     )

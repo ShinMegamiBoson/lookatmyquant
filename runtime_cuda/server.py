@@ -5,7 +5,7 @@ from contextlib import ExitStack, closing
 
 from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
 from runtime_mlx.mistral5.bundle import resolve_nano
-from runtime_mlx.runtime import detect_format
+from runtime_mlx.runtime import Turbo4PromptCache, detect_format
 from runtime_mlx.server import (
     EFFORTS,
     SPECIAL,
@@ -14,6 +14,7 @@ from runtime_mlx.server import (
     Qwen4OutputParser,
     RequestError,
     _completion_limit,
+    _memory_prompt_cache,
     _number,
     _prepare_vision,
     _prompt_cache_size,
@@ -23,6 +24,7 @@ from runtime_mlx.server import (
     apply_repetition_guard,
     normalize_messages,
     request_tools,
+    shared_prefix_length,
 )
 
 from . import eos_ids, load_drafter, open_model, stream_tokens
@@ -80,7 +82,9 @@ class Engine:
             self.draft_block_size = getattr(args, "draft_block_size", None)
             cache_n = _prompt_cache_size(args)
             cache_dir = getattr(args, "prompt_cache_dir", None)
-            if cache_n and getattr(self.model, "engine", None) in ("triton", "qwen4"):
+            if engine == "turbo4":
+                self.prompt_cache = _memory_prompt_cache(args, Turbo4PromptCache, tokenizer=self.tokenizer)
+            elif cache_n and engine in ("triton", "qwen4"):
                 from runtime_mlx.prompt_cache_disk import CudaPromptCache
 
                 self.prompt_cache = CudaPromptCache(
@@ -96,6 +100,8 @@ class Engine:
 
     def close(self):
         with self.lock:
+            if getattr(self, "prompt_cache", None) is not None:
+                self.prompt_cache.clear()
             self.stack.close()
 
     def tokenize(self, content, add_special=False):
@@ -194,6 +200,13 @@ class Engine:
         top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
         top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
+        use_cache = vision is None and req.get("cache_prompt", True) is not False
+        checkpoint = None
+        if use_cache and getattr(self, "prompt_cache", None) is not None:
+            def render_prefix(messages):
+                return self.tokenize(self._render(dict(req, messages=messages, add_generation_prompt=False))[0])
+
+            checkpoint = shared_prefix_length(req["messages"], ids, render_prefix, tools=tool_names)
         return {
             **query_options,
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
@@ -202,7 +215,8 @@ class Engine:
             "starts_in_think": effort != "off" if self.is_qwen4 else rendered.rstrip().endswith("<think>"),
             "tool_names": tool_names,
             "effort": effort,
-            "use_cache": vision is None and req.get("cache_prompt", True) is not False,
+            "use_cache": use_cache,
+            "checkpoint_prefix": checkpoint,
             "vision": vision,
         }
 
@@ -231,6 +245,8 @@ class Engine:
                              thinking=None if self.is_inkling else job["starts_in_think"])
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
+            if job.get("checkpoint_prefix") is not None:
+                stream_kw["checkpoint_prefix"] = job["checkpoint_prefix"]
             stream_kw["stats_out"] = stats
         if self.supports_prefill_chunk:
             stream_kw["prefill_chunk"] = getattr(self.args, "prefill_chunk", -1)

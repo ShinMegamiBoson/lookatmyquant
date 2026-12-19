@@ -13,13 +13,15 @@ from .tokenizer import OutputParser, Tekken
 class NanoSession:
     def __init__(self, path, args):
         self.args = args
-        if getattr(args, "prompt_cache_dir", None):
-            raise ValueError("Nano supports in-memory prompt snapshots only")
         count = getattr(args, "prompt_cache", None)
         count = 4 if count is None else count
         budget = getattr(args, "prompt_cache_gb", 1.0)
         self.cache = (
-            PromptCache(count, int(budget * (1 << 30)))
+            PromptCache(
+                count,
+                int(budget * (1 << 30)),
+                directory=getattr(args, "prompt_cache_dir", None),
+            )
             if (count and budget and not getattr(args, "no_prefix_cache", False))
             else None
         )
@@ -84,6 +86,13 @@ class NanoSession:
             pixels.append(image)
         return ids, pixels
 
+    def _checkpoint(self, ids):
+        # Tekken v15 inserts the model settings after all system and tool
+        # definitions, immediately before the first user instruction.
+        start = self.tok.special.get("[INST]")
+        end = next((i for i, token in enumerate(ids) if token == start), 0)
+        return end if end >= 256 else None
+
     def prepare(self, req, *, gone=None):
         from ..server import (
             RequestError,
@@ -131,6 +140,7 @@ class NanoSession:
         limit = _completion_limit(req, self.args.max_tokens)
         return {
             "ids": ids,
+            "checkpoint_prefix": self._checkpoint(ids) if pixels is None else None,
             "image": pixels,
             "tool_names": tool_names,
             "max_tokens": min(self.context - len(ids), limit),
@@ -149,10 +159,13 @@ class NanoSession:
             "use_cache": req.get("cache_prompt", True) is not False,
         }
 
-    def tokens(self, ids, *, use_cache=True, **options):
+    def tokens(
+        self, ids, *, use_cache=True, checkpoint_prefix: int | None = None, **options
+    ):
         return self.model.generate(
             ids,
             **options,
+            checkpoint_prefix=checkpoint_prefix,
             eos_id=self.tok.eos,
             chunk_size=self.chunk_size,
             prompt_cache=self.cache if use_cache else None,

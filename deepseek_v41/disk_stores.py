@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from bisect import bisect_left
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import isqrt
@@ -165,6 +166,8 @@ def _read(fd, size, offset):
 
 
 def _rows(fd, width, indices):
+    if isinstance(fd, _EmbeddingRows):
+        return fd.read(width, indices)
     return b"".join(_read(fd, width, int(i) * width) for i in indices)
 
 
@@ -238,14 +241,58 @@ class _Rows:
             self.close()
 
 
+class _EmbeddingRows:
+    """A file-local cache of raw BF16 rows shared by both device decoders."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.hot = OrderedDict()
+        self.bytes_read = 0
+        self.lock = Lock()
+
+    def read(self, width, indices):
+        keys = list(map(int, indices))
+        with self.lock:
+            rows = {i: self.hot[i] for i in keys if i in self.hot}
+            missing = sorted(set(keys) - rows.keys())
+            # Read adjacent misses together, then return the original token order.
+            start = 0
+            while start < len(missing):
+                end = start + 1
+                while end < len(missing) and missing[end] == missing[end - 1] + 1:
+                    end += 1
+                block = _read(self.fd, (end - start) * width, missing[start] * width)
+                self.bytes_read += len(block)
+                for j, key in enumerate(missing[start:end]):
+                    rows[key] = block[j * width : (j + 1) * width]
+                start = end
+            for i in keys:
+                self.hot[i] = rows[i]
+                self.hot.move_to_end(i)
+                if len(self.hot) > 4096:
+                    self.hot.popitem(last=False)
+            return b"".join(rows[i] for i in keys)
+
+
 class DiskEmbedStore(_Rows):
     def __init__(self, path, hidden_size=5120, *, workers=1):
         super().__init__(workers)
         self.path, self.dim = Path(path), hidden_size
-        self.fd = self._open(self.path)
-        self.vocab, tail = divmod(os.fstat(self.fd).st_size, 2 * self.dim)
+        fd = self._open(self.path)
+        self.fd = _EmbeddingRows(fd)
+        self.vocab, tail = divmod(os.fstat(fd).st_size, 2 * self.dim)
         if tail:
             raise ValueError("incomplete BF16 embedding row")
+
+    def _account(self, start, size):
+        with self._lock:
+            self.io_ms += (perf_counter() - start) * 1000
+            self.bytes_read = self.fd.bytes_read
+
+    def close(self):
+        super().close()
+        if hasattr(self, "fd"):
+            self.fd.hot.clear()
 
 
 class DiskEngramStore(_Rows):

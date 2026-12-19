@@ -26,6 +26,7 @@ from runtime_mlx.inkling.fast_kernels import (
     gqa_relpos_sinks_sdpa_fast,
 )
 from runtime_mlx.inkling.generate import PromptCache
+from runtime_mlx.runtime import prefill_checkpoints
 from runtime_mlx.inkling.k2v1_disk import TOKEN_RECORD_BYTES
 from runtime_mlx.inkling.k2v1_kernels import (
     gqa_k2v1_lru_sdpa_fast,
@@ -608,31 +609,37 @@ class StackedPromptCache(PromptCache):
         conv = sum(x.nbytes for row in cache.conv_states for x in row if x is not None)
         return mx.get_active_memory() + cache.kv_bytes() + conv <= budget
 
-    def _snapshot(self, tokens, cache):
+    def _snapshot(self, tokens, cache, *, shared=False):
         # Evict before cloning to avoid holding an extra snapshot at peak.
         while len(self) >= self.max_entries or not self._fits(cache):
             if not self._entries:
                 return
             oldest = min(range(len(self)), key=lambda i: self._entries[i]["used"])
             self._entries.pop(oldest)["cache"].close()
-        self._store(tokens, cache, drafter=None)
+        self._checkpoint(tokens, cache, drafter=None, shared=shared)
 
-    def prefill(self, model, prompt_ids, *, prefill_chunk=None):
+    def prefill(self, model, prompt_ids, *, prefill_chunk=None, checkpoint_prefix=None):
         ids = list(prompt_ids)
         self.validate_mode(model.cfg.global_kv_mode)
         chunk = model._prefill_size(len(ids), prefill_chunk)
         # MLX stream handles belong to the creating thread. The server runs
         # requests on one worker, and independent callers must not share them.
-        owner = (model, threading.current_thread(), model.gate_kind, model.gate_value, chunk)
+        if checkpoint_prefix is not None and not 0 < checkpoint_prefix < len(ids) - 1:
+            checkpoint_prefix = None
+        # Small prompts clamp the effective chunk to their own length. The
+        # explicit header boundary is independent of that length.
+        policy = ("header", prefill_chunk) if checkpoint_prefix else chunk
+        owner = (model, threading.current_thread(), model.gate_kind, model.gate_value, policy)
         with self._lock:
-            eligible = self.max_entries > 0 and len(ids) > chunk
+            eligible = self.max_entries > 0 and (checkpoint_prefix is not None or len(ids) > chunk)
             if eligible and self._owner != owner:
                 self.clear()
                 self._owner = owner
             hit = self._match(ids, drafting=False) if eligible else None
             if hit is None:
                 cache = model.make_cache()
-            elif len(ids) - len(hit["tokens"]) > chunk or not self._fits(hit["cache"]):
+            elif (not self._fits(hit["cache"]) or
+                  (not hit.get("shared") and len(ids) - len(hit["tokens"]) > (1 if checkpoint_prefix else chunk))):
                 # An extension replaces this entry. Take exclusive ownership
                 # instead of cloning a snapshot that would soon be evicted.
                 self._entries.remove(hit)
@@ -643,7 +650,8 @@ class StackedPromptCache(PromptCache):
                 cache = hit["cache"].clone()
             reused = cache.seq_len
             try:
-                logits = model._last(ids, cache, prefill_chunk=chunk, prompt_cache=self)
+                logits = model._last(ids, cache, prefill_chunk=chunk, prompt_cache=self,
+                                     checkpoint_prefix=checkpoint_prefix)
             except BaseException:
                 cache.close()
                 raise
@@ -811,23 +819,28 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         default = 512 if self.cfg.global_kv_mode == "fp16" else (1024 if length < 32768 else 2048)
         return prefill_size(prefill_chunk, length, default)
 
-    def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None, prompt_cache=None):
+    def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None, prompt_cache=None,
+              checkpoint_prefix=None):
         chunk = self._prefill_size(len(ids), prefill_chunk)
         first = cache.seq_len if prompt_cache is not None else 0
         # Retain freed matrix and activation buffers for the next expert.
         # The small decode allocator cache would repeatedly discard them.
         old = mx.set_cache_limit(160_000_000) if self._fast and chunk >= GEMM_MIN_TOKENS else None
         try:
-            for start in range(first, len(ids), chunk):
-                last = start + chunk >= len(ids)
-                if last and start > first and prompt_cache is not None:
-                    # Only completed, evaluated chunks are reusable. Keep the
-                    # final forward (including a full last chunk) unchanged.
-                    prompt_cache._snapshot(ids[:start], cache)
+            start = first
+            if checkpoint_prefix:
+                checkpoints = list(prefill_checkpoints(first, len(ids), checkpoint_prefix))
+            else:
+                # Preserve the native final chunk for ordinary prompts.
+                boundary = first + (len(ids) - first - 1) // chunk * chunk
+                checkpoints = [boundary] if prompt_cache is not None and boundary > first else []
+            while start < len(ids):
+                end = min(start + chunk, checkpoints[0] if checkpoints else len(ids))
+                last = end == len(ids)
                 taps = (self.cfg.total_visits,) if last and with_hidden else ()
                 try:
                     result = self._forward_core(
-                        ids[start : start + chunk], cache, skip_logits=not last, tap_visits=taps
+                        ids[start:end], cache, skip_logits=not last, tap_visits=taps
                     )
                     if chunk > 1:
                         # Prefill attention reads Q8. Materialize the otherwise
@@ -842,6 +855,10 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
                     raise
                 finally:
                     self.store.finish_token()
+                if checkpoints and end == checkpoints[0]:
+                    checkpoints.pop(0)
+                    prompt_cache._snapshot(ids[:end], cache, shared=end == checkpoint_prefix)
+                start = end
         finally:
             if old is not None:
                 mx.set_cache_limit(old)
@@ -998,6 +1015,7 @@ def stream_stacked(
     model, prompt_ids, *, max_tokens, eos_ids=(), temp=0.0, top_p=1.0, top_k=0, seed=None,
     max_thinking_tokens=None, stats_out=None, prefill_chunk: int | None = None,
     prompt_cache: StackedPromptCache | None = None,
+    checkpoint_prefix: int | None = None,
 ) -> Iterator[list[int]]:
     """Yield raw tokens, including EOS, while retaining the model's warm expert cache."""
     from runtime_mlx.inkling.generate import FORCED_THINK_EXIT, _ThinkCapState
@@ -1024,7 +1042,8 @@ def stream_stacked(
     try:
         start = time.perf_counter()
         if prompt_cache is not None and prompt_cache.max_entries > 0:
-            logits, cache, reused = prompt_cache.prefill(model, prompt_ids, prefill_chunk=prefill_chunk)
+            logits, cache, reused = prompt_cache.prefill(model, prompt_ids, prefill_chunk=prefill_chunk,
+                                                        checkpoint_prefix=checkpoint_prefix)
         else:
             cache = model.make_cache()
             logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)

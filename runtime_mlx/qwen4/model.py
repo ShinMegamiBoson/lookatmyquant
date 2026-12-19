@@ -55,6 +55,7 @@ from ..chunk_gdn import CHUNK_SIZE, chunk_gated_delta_mlx
 from ..model import _with_vjp
 from ..vision_common import IMAGE_TOKEN_ID
 from ..prompt_cache_disk import CudaPromptCache
+from ..runtime import match_prompt, prefill_checkpoints, store_prompt
 from ..inkling.fast_kernels import (
     DenseStage,
     FMT_ID as FK_FMT_ID,
@@ -1486,7 +1487,11 @@ class PackedQwen4MoEMLX:
         if (routes := mlx_router_assignments.get()) is not None:
             routes[self].append(part)
         run = self._fast_experts if self._fast_moe else self._stream_experts
-        chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._streamed_sides else N
+        # Above 256 slots _StreamedMoESide uses the sorted prefill kernel,
+        # whose row indices are uint32. Group cold reads across the default
+        # 512-token, top-8 prefill while bounding live routed activations.
+        slots = _MAX_ROUTED_SLOTS if self._training_mode else 4096
+        chunk_n = max(1, slots // k) if self._streamed_sides else N
         if self._training_mode:
             # Resident packs can process the entire prefill. Group streamed chunks
             # for backward so each active expert is decoded only once per batch.
@@ -3208,6 +3213,7 @@ def stream_qwen4(
     draft_steps: int | None = None,
     prefill_chunk: int = 512,
     prompt_cache: Qwen4PromptCache | None = None,
+    checkpoint_prefix: int | None = None,
     stats_out: dict[str, Any] | None = None,
     image_embeds: mx.array | None = None,
     image_token_id: int = IMAGE_TOKEN_ID,
@@ -3250,18 +3256,20 @@ def stream_qwen4(
     if prompt_cache is not None and prompt_cache.max_entries > 0 and n - 1 >= max(1, prompt_cache.min_tokens):
         key = json.dumps((str(model.packed_dir), model._prefix_identity, model.active_router_mode,
                           model.kv_mode, drafter._prefix_identity if drafter is not None else None))
-        hit = prompt_cache.match(prompt_ids, model_key=key)
+        hit = match_prompt(prompt_cache, prompt_ids, key, checkpoint_prefix)
         if hit is not None:
             tokens, snap = hit
             cache.restore_from_snapshot(snap["target"])
             if d_kv is not None:
                 d_kv.restore_from_snapshot(snap["drafter"])
             reused = len(tokens)
-        if reused < n - 1:
-            model.prefill(prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
+        start = reused
+        for end in prefill_checkpoints(start, n, checkpoint_prefix):
+            model.prefill(prompt_ids[start:end], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
                           output_head=False)
             snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
-            prompt_cache.store(prompt_ids[:-1], snap, model_key=key)
+            store_prompt(prompt_cache, prompt_ids, key, end, snap)
+            start = end
     if guarded:
         from ..automaton_mlx import stream_automaton
 

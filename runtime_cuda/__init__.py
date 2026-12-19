@@ -441,21 +441,17 @@ def _native_tokens(model, ids, limit, eos, blocked, drafter, block, temperature,
                 return
 
 
-def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None, *, top_p=1., top_k=0):
+def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, prompt_cache=None, *,
+                   checkpoint_prefix=None, top_p=1., top_k=0):
     from .inkling.generate import prefill_prompt, stream_serial
 
     if not temperature:
         blocked_ids = () if blocked is None else (blocked,)
-        triton_stats = {}
         for chunk in stream_serial(model.target, ids, max_tokens=limit, eos_ids=eos, blocked=blocked_ids,
-                                   prompt_cache=prompt_cache, stats_out=triton_stats):
+                                   prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, stats_out=stats):
             yield from chunk
-        if triton_stats:
-            stats.update(
-                prefill_seconds=triton_stats["prompt_s"],
-                peak_gb=triton_stats["peak_gb"],
-                prompt_cached_tokens=triton_stats.get("prompt_cached_tokens", 0),
-            )
+        if "prompt_s" in stats:
+            stats["prefill_seconds"] = stats["prompt_s"]
         return
 
     import torch
@@ -467,7 +463,7 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
     generator.seed() if seed is None else generator.manual_seed(seed)
     draws = torch.rand(limit, generator=generator, device=target.device)
     cache = target.make_cache(len(ids) + limit - 1)
-    logits, reused = prefill_prompt(target, cache, ids, prompt_cache)
+    logits, reused = prefill_prompt(target, cache, ids, prompt_cache, checkpoint_prefix)
     stats["prompt_cached_tokens"] = reused
     for step in range(limit):
         token, = sample_logits(logits, draws[step:step + 1], temperature, blocked, top_p, top_k)
@@ -528,7 +524,8 @@ def _flatten(chunks):
 
 
 def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, drafter=_MODEL_DRAFTER, draft_block_size=None,
-                  temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, prefill_chunk=None,
+                  temperature=0., top_p=1., top_k=0, seed=None, stats_out=None, prompt_cache=None, checkpoint_prefix=None,
+                  prefill_chunk=None,
                   images=None, prepared_vision=None, explicit_query_start=None, explicit_query_end: int | None = None,
                   query_prefix_skip=0, automaton_profile=None, tokenizer=None, thinking=None, tools_enabled=False):
     """Yield generated token IDs, including EOS. For Qwen4, pass image sources in placeholder order."""
@@ -622,7 +619,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         chunks = stream_serial(
             model.target, ids, max_tokens=max_tokens, eos_ids=eos, temp=temperature, top_p=top_p, top_k=top_k,
             seed=seed, blocked=() if blocked_token is None else (blocked_token,), stats_out=stats,
-            prompt_cache=prompt_cache, automaton_profile=profile, tokenizer=tokenizer,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, automaton_profile=profile, tokenizer=tokenizer,
             thinking=thinking, tools_enabled=tools_enabled,
         )
         tokens = _flatten(chunks)
@@ -672,12 +669,14 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         )
         tokens = model.target.stream_profile(
             ids, controller, max_tokens=max_tokens, stops=eos, stats=stats,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
             blocked=() if blocked_token is None else (blocked_token,),
             prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
         )
     elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
             temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
             prefill_chunk=None if prefill_chunk == -1 else prefill_chunk,
         )
@@ -702,7 +701,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
             model.target, ids, max_tokens=max_tokens, temp=temperature, eos_ids=eos,
             top_p=top_p, top_k=top_k, seed=seed,
             drafter=drafter, draft_steps=draft_block_size, stats_out=stats, prefill_chunk=prefill_chunk,
-            prompt_cache=prompt_cache, **visual,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, **visual,
         )
         del visual
 
@@ -712,7 +711,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
                                 temperature, seed, stats, top_p=top_p, top_k=top_k)
     else:
         tokens = _triton_tokens(model, ids, max_tokens, eos, blocked_token, temperature, seed, stats,
-                                prompt_cache=prompt_cache, top_p=top_p, top_k=top_k)
+                                prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, top_p=top_p, top_k=top_k)
     start = vision_start if vision_start is not None else time.perf_counter()
     first = last = None
     count = 0

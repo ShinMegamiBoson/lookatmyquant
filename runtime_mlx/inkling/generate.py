@@ -9,6 +9,7 @@ from typing import Any, Iterator, Sequence
 import mlx.core as mx
 import numpy as np
 
+from ..runtime import prefill_checkpoints
 from ..inkling_codec import (
     DYNBEAM_TOPOLOGIES,
     M5_EAGLE2_DRAFT_MS,
@@ -177,7 +178,8 @@ class PromptCache:
     restores it and prefills only the rest, so an agent turn that appends a tool result costs just
     those new tokens; an identical prompt (a retry) re-runs one token. A snapshot that a newer one
     extends is dropped, and at most `max_entries` are kept, least recently used evicted first. Each
-    entry is a full copy of the KV state at its length, so memory grows with prompt length.
+    entry is a full copy of the KV state at its length. A designated shared header survives
+    extensions and counts against the same entry limit.
 
     Matching is exact-prefix only: the sliding-window layers keep only their last window of KV, so
     a snapshot cannot be rolled back to an earlier divergence point.
@@ -217,7 +219,7 @@ class PromptCache:
         n = len(tokens)
         kept = []
         for e in self._entries:
-            if len(e["tokens"]) <= n and tokens[: len(e["tokens"])] == e["tokens"]:
+            if (not e.get("shared") or len(e["tokens"]) == n) and tokens[: len(e["tokens"])] == e["tokens"]:
                 c = e.get("cache")
                 if c is not None and hasattr(c, "close"):
                     c.close()
@@ -236,12 +238,18 @@ class PromptCache:
                 c.close()
         del self._entries[self.max_entries :]
 
+    def _checkpoint(self, tokens, cache, drafter, *, shared):
+        self._store(tokens, cache, drafter)
+        if shared and self._entries and self._entries[0]["tokens"] == tokens:
+            self._entries[0]["shared"] = True
+
     def prefill(
         self,
         m: Inkling2LoopPackedMLX,
         prompt_ids: Sequence[int],
         *,
         ordered: bool,
+        checkpoint_prefix: int | None = None,
         prefill_chunk: int | None = PREFILL_CHUNK,
         tap_visits: tuple[int, ...] = (),
         drafter: DSparkDrafterMLX | None = None,
@@ -277,15 +285,15 @@ class PromptCache:
             if drafting:
                 drafter.reset()
             start = 0
-        if start < n - 1:  # prefill up to the snapshot point, then snapshot
+        for end in prefill_checkpoints(start, n, checkpoint_prefix):
             _, cache, taps, taps_start = _prefill(
-                m, ids[start : n - 1], cache, ordered=False, prefill_chunk=prefill_chunk,
+                m, ids[start:end], cache, ordered=False, prefill_chunk=prefill_chunk,
                 tap_visits=tap_visits, drafter=drafter, pos0=start, output_head=False,
             )
             if drafting:
                 drafter.push_context(taps, start_pos=taps_start)
-            self._store(ids[: n - 1], cache, drafter)
-            start = n - 1
+            self._checkpoint(ids[:end], cache, drafter, shared=end < n - 1)
+            start = end
         out, cache, taps, taps_start = _prefill(
             m, ids[start:], cache, ordered=ordered, prefill_chunk=prefill_chunk,
             tap_visits=tap_visits, drafter=drafter, pos0=start,
@@ -300,13 +308,15 @@ def _prefill_prompt(
     ordered: bool,
     prefill_chunk: int | None,
     prompt_cache: PromptCache | None,
+    checkpoint_prefix: int | None = None,
     tap_visits: tuple[int, ...] = (),
     drafter: DSparkDrafterMLX | None = None,
 ):
     """Prefill a whole prompt from scratch, or through `prompt_cache`. Returns `(out, cache, taps, taps_start, reused)`."""
     if prompt_cache is not None:
         return prompt_cache.prefill(
-            m, prompt_ids, ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter
+            m, prompt_ids, ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter,
+            checkpoint_prefix=checkpoint_prefix,
         )
     if drafter is not None:
         drafter.reset()
@@ -673,6 +683,7 @@ def stream_serial(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    checkpoint_prefix: int | None = None,
     automaton_profile: str | None = None,
     tokenizer=None,
     seed: int | None = None,
@@ -689,7 +700,8 @@ def stream_serial(
 
         def prefill():
             ordered, cache, _, _, reused = _prefill_prompt(
-                m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+                m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk,
+                prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
             )
             scores = m.lm_head.scatter_to_vocab(softcap(ordered[0, -1].astype(mx.float32), m.lm_head.cap))
             if stats_out is not None:
@@ -723,16 +735,16 @@ def stream_serial(
     cache = None
     try:
         t0 = time.perf_counter()
-        if greedy:
-            nxt_mx, cache, _, _, reused = _prefill_prompt(m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache)
-            nxt_mx = nxt_mx[0, -1]
-            nxt = int(nxt_mx)
-        else:
-            ord_logits, cache, _, _, reused = _prefill_prompt(m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache)
+        out, cache, _, _, reused = _prefill_prompt(
+            m, prompt_ids, ordered=not greedy, prefill_chunk=prefill_chunk,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
+        )
+        nxt_mx = out[0, -1]
+        if not greedy:
             nxt_mx = _sample_ordered_gpu(
-                ord_logits[0, -1], m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
+                nxt_mx, m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
             )
-            nxt = int(nxt_mx)
+        nxt = int(nxt_mx)
         t1 = time.perf_counter()
 
         emitted = 1
@@ -865,6 +877,7 @@ def _stream_dspark_eagle2(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    checkpoint_prefix: int | None = None,
 ) -> Iterator[list[int]]:
     """Default lossless greedy DSpark loop: Bayes-optimal EAGLE-2 adaptive tree (`T=1..16`) + 32-token suffix copy."""
     tap_ids = drafter.target_layer_ids
@@ -896,7 +909,7 @@ def _stream_dspark_eagle2(
         t0 = time.perf_counter()
         first_mx, cache, taps, taps_start, reused = _prefill_prompt(
             m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
-            tap_visits=tap_ids, drafter=drafter,
+            checkpoint_prefix=checkpoint_prefix, tap_visits=tap_ids, drafter=drafter,
         )
         first_mx = first_mx[0, -1]
         mx.eval(first_mx, taps)
@@ -1180,6 +1193,7 @@ def stream_dspark(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    checkpoint_prefix: int | None = None,
 ) -> Iterator[list[int]]:
     """Stream lossless DSpark speculative decoding (defaults to Bayes-optimal EAGLE-2 adaptive trees + 32-token copy).
 
@@ -1215,7 +1229,7 @@ def stream_dspark(
             enable_wide_32=True,
             stats_out=stats_out,
             prefill_chunk=prefill_chunk,
-            prompt_cache=prompt_cache,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
         )
         return
     if tree == "linear":
@@ -1274,24 +1288,17 @@ def stream_dspark(
     cache = None
     try:
         t0 = time.perf_counter()
+        out, cache, taps, taps_start, reused = _prefill_prompt(
+            m, prompt_ids, ordered=stochastic, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+            checkpoint_prefix=checkpoint_prefix, tap_visits=tap_ids, drafter=drafter,
+        )
+        first_mx = out[0, -1]
         if stochastic:
-            first_ord_logits, cache, taps, taps_start, reused = _prefill_prompt(
-                m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
-                tap_visits=tap_ids, drafter=drafter,
-            )
             first_mx = _sample_ordered_gpu(
-                first_ord_logits[0, -1], m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
+                first_mx, m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
             )
-            mx.eval(first_mx, taps)
-            first = int(first_mx)
-        else:
-            first_mx, cache, taps, taps_start, reused = _prefill_prompt(
-                m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
-                tap_visits=tap_ids, drafter=drafter,
-            )
-            first_mx = first_mx[0, -1]
-            mx.eval(first_mx, taps)
-            first = int(first_mx)
+        mx.eval(first_mx, taps)
+        first = int(first_mx)
         t1 = time.perf_counter()
 
         def _run_forced_bridge(trigger_tok: int) -> list[int]:

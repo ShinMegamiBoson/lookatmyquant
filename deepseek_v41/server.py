@@ -13,13 +13,16 @@ from runtime_mlx.server import (
     RequestError,
     _completion_limit,
     _is_loopback,
+    _memory_prompt_cache,
     _number,
     make_handler,
     request_tools,
+    shared_prefix_length,
 )
 
 from .generation import prepare_inputs
 from .prompt import DSML, normalize_effort
+from .runtime import PromptCache
 
 _CALLS = f"<{DSML} calls>"
 _END_CALLS = f"</{DSML} calls>"
@@ -124,6 +127,7 @@ def split_reasoning(chunks, tool_names=()):
 class Engine:
     def __init__(self, model, args):
         self.model, self.args = model, args
+        self.prompt_cache = _memory_prompt_cache(args, PromptCache)
         self.supports_vision = getattr(model, "vision", None) is not None
         args.context = min(args.context or model.config.max_seq_len, model.config.max_seq_len)
 
@@ -152,8 +156,18 @@ class Engine:
             raise RequestError(
                 400, "The request exceeds the available context size", "exceed_context_size_error"
             )
+        cache = self.prompt_cache if not prepared[1] and req.get("cache_prompt", True) is not False else None
+        checkpoint = None
+        if cache is not None:
+            checkpoint = shared_prefix_length(
+                messages, prepared[0],
+                lambda prefix: prepare_inputs(self.model, None, prefix, effort, False, tools)[0],
+                tools=tools,
+            )
         return {
             "prepared": prepared,
+            "prompt_cache": cache,
+            "checkpoint_prefix": checkpoint,
             "tool_names": names,
             "max_tokens": min(limit, remaining),
             "reasoning_effort": effort,
@@ -184,6 +198,7 @@ class Engine:
             "prompt_tokens": n,
             "completion_tokens": m,
             "total_tokens": n + m,
+            "prompt_tokens_details": {"cached_tokens": stats.get("prompt_cached_tokens", 0)},
         }, "tool_calls" if parser.called else stats["finish_reason"]
 
 

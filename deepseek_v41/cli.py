@@ -61,6 +61,11 @@ def _parser(command, cuda):
         parser.add_argument("--model-id")
         parser.add_argument("--context", type=int)
         parser.add_argument("--max-queue", type=int, default=DEFAULT_MAX_QUEUE)
+        parser.add_argument("--prompt-cache", type=int, default=2,
+                            help="local prompt snapshots to keep in memory (default 2, 0 disables)")
+        parser.add_argument("--prompt-cache-gb", type=float, default=1.0,
+                            help="memory budget for prompt snapshots in GiB (default 1)")
+        parser.add_argument("--no-prefix-cache", action="store_true")
         return parser
     parser.add_argument("text", nargs="?")
     parser.add_argument("-p", "--prompt")
@@ -175,7 +180,7 @@ def dispatch(argv, *, cuda=False):
     ):
         # Match the model, never another argument such as a prompt or adapter.
         args = iter(argv[1:])
-        flags = {"--host-ram-cache", "--no-host-ram-cache", "--raw", "--json"}
+        flags = {"--host-ram-cache", "--no-host-ram-cache", "--raw", "--json", "--no-prefix-cache"}
         for arg in args:
             if not arg.startswith("-"):
                 if not is_deepseek(arg):

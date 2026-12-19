@@ -12,7 +12,7 @@ from runtime_mlx.mistral5.cache import (
     MIXER_CHUNK,
     GenerationStats,
     Prefix,
-    prefill_window,
+    expert_window,
     prompt_spans,
 )
 
@@ -59,6 +59,39 @@ class M5RuntimeCUDA:
         x[:, mask] = features.to(x)
         return x
 
+    @staticmethod
+    def save_prefix(path, snapshot):
+        from safetensors.torch import save_file
+
+        data = snapshot.tensors()
+        for name, state in (("target", snapshot.target), ("draft", snapshot.draft)):
+            if state is not None:
+                for k in state.kv:
+                    data[name + ".kv." + k] = data.pop(name + "." + k)
+        save_file({k: v.contiguous() for k, v in data.items()}, path)
+
+    def load_prefix(self, path, length, speculative):
+        from safetensors.torch import load_file
+
+        data = load_file(path, device=str(self.device))
+
+        def restore(name, n):
+            state = BatchState(1, n, self.device)
+            state.cursor.fill_(n)
+            state.position = n
+            for k, v in Prefix.unpack(data, name).items():
+                if k.startswith("kv."):
+                    k = k[3:]
+                    state.kv.add(k)
+                state.cache[k] = v
+            return state
+
+        return Prefix(
+            restore("target", length),
+            data["hidden"],
+            restore("draft", length - 1) if speculative else None,
+        )
+
     @torch.no_grad()
     def prefill_prompt(
         self,
@@ -67,6 +100,7 @@ class M5RuntimeCUDA:
         *,
         draft=None,
         prompt_cache=None,
+        checkpoint_prefix: int | None = None,
         image=None,
         chunk_size=512,
     ):
@@ -90,7 +124,9 @@ class M5RuntimeCUDA:
             last = snapshot.hidden
         features = self.image_prompt(prompt, image) if image is not None else None
         state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
-        for start, end in prompt_spans(prompt, cached, prefill_window(chunk_size)):
+        checkpoint = checkpoint_prefix if prompt_cache is not None else None
+        window = expert_window(chunk_size, self.model.cache)
+        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
             state.visible = end
             x = (
                 self.model.embed(torch.as_tensor(prompt[start:end])[None])
@@ -106,16 +142,16 @@ class M5RuntimeCUDA:
                     draft.head(x, torch.cat([last, h[:, :-1]], dim=1), draft.state)
                 draft.state.visible = None
             last = h[:, -1:].clone()
+            if prompt_cache is not None and end in (checkpoint, len(prompt)):
+                prompt_cache.store(
+                    prompt[:end],
+                    Prefix(
+                        state.snapshot(),
+                        last.clone(),
+                        draft.state.snapshot() if draft is not None else None,
+                    ),
+                )
         state.visible = None
-        if prompt_cache is not None and cached < len(prompt):
-            prompt_cache.store(
-                prompt,
-                Prefix(
-                    state.snapshot(),
-                    last.clone(),
-                    draft.state.snapshot() if draft is not None else None,
-                ),
-            )
         return last, cached
 
     @torch.no_grad()
@@ -132,6 +168,7 @@ class M5RuntimeCUDA:
         top_k=0,
         seed=None,
         prompt_cache=None,
+        checkpoint_prefix: int | None = None,
         chunk_size=512,
     ):
         if temp < 0 or not math.isfinite(temp) or not 0 <= min_p <= 1:
@@ -167,6 +204,7 @@ class M5RuntimeCUDA:
                 engine,
                 draft=spec.draft if spec else None,
                 prompt_cache=prompt_cache,
+                checkpoint_prefix=checkpoint_prefix,
                 image=image,
                 chunk_size=chunk_size,
             )
@@ -239,9 +277,18 @@ def load_tier(
         )
         try:
             head = load_mtp(model, mtp_variant, mtp) if mtp else None
-            return M5RuntimeCUDA(
+            runtime = M5RuntimeCUDA(
                 model, mtp=head, vision=vision, vision_mode=vision_mode
             )
+            runtime.cache_paths = [Path(path)]
+            if mtp:
+                root = Path(mtp)
+                runtime.cache_paths.append(
+                    root
+                    if (root / "dense.safetensors").is_file()
+                    else root / mtp_variant
+                )
+            return runtime
         except BaseException:
             model.close()
             raise

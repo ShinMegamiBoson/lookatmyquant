@@ -269,11 +269,13 @@ def test_mixed_drafting_and_all_hits(mixed, variant, monkeypatch):
     monkeypatch.setattr(model.fcntl, "fcntl", call)
     with model.load_tier(mixed, preset="24gb_mac", mtp=mixed / variant) as runtime:
         if sys.platform == "darwin":
-            assert {runtime.fd, *runtime.target.bank.fds.values()} <= {
+            uncached = {
                 fd
                 for (fd, flag, value), _ in call.call_args_list
                 if flag == model.fcntl.F_NOCACHE and value == 1
             }
+            assert runtime.fd not in uncached
+            assert set(runtime.target.bank.fds.values()) <= uncached
         assert list(runtime.generate(prompt, 10)) == ref and runtime.stats.blocks
         _, state = runtime.prefill(prompt)
         bank = runtime.target.bank

@@ -25,6 +25,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from runtime_mlx.runtime import Turbo4PromptCache
 
 
 def _fix_nvrtc() -> None:
@@ -638,6 +639,7 @@ class Turbo4CUDAEngine:
             a_rot = rht128_fwd(a, self.layers[i]["rht_" + stage])
             staged[i].setdefault(stage, []).append((start, a_rot, b))
         self._invalidate_graphs()
+        self._adapter_revision = object()
         for rec, loras in zip(self.layers, staged):
             rec["user_loras"] = loras
         return len(pairs)
@@ -646,6 +648,7 @@ class Turbo4CUDAEngine:
         """Drop captured pointers before releasing the adapter tensors."""
         if any(rec.get("user_loras") for rec in self.layers):
             self._invalidate_graphs()
+            self._adapter_revision = object()
             for rec in self.layers:
                 rec.pop("user_loras", None)
 
@@ -1196,10 +1199,12 @@ class Turbo4CUDAEngine:
             dest.copy_(src)
 
     @torch.no_grad()
-    def stream_profile(self, ids, controller, *, max_tokens, prefill_chunk, stops, blocked, stats):
+    def stream_profile(self, ids, controller, *, max_tokens, prefill_chunk, stops, blocked, stats,
+                       prompt_cache=None, checkpoint_prefix=None):
         self._ensure_seq(len(ids) + max_tokens, preserve=0)
         start = time.perf_counter()
-        logits = self.prefill(ids, sync_mtp=False, return_logits=True, prefill_chunk=prefill_chunk)
+        logits = self.prefill(ids, sync_mtp=False, return_logits=True, prefill_chunk=prefill_chunk,
+                              prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, stats_out=stats)
         stats["prefill_seconds"] = time.perf_counter() - start
 
         def feed(token):
@@ -1214,6 +1219,37 @@ class Turbo4CUDAEngine:
             groups.close()
             stats["automaton"] = controller.telemetry()
 
+    def _save_prompt(self, cache, ids, end, taps, *, shared):
+        tensors = [self.K_all[..., :end, :], self.V_all[..., :end, :], self.S_all, self.conv_all]
+        if taps:
+            # Draft row i pairs target hidden i with token i+1. The last
+            # such token is outside this prefix and can change on a branch.
+            tensors.extend((self.mtp_K[:, :end - 1], self.mtp_V[:, :end - 1]))
+            tensors.extend(t[-1:] for t in taps if t is not None)
+
+        def capture():
+            return tuple(t.detach().clone(memory_format=torch.contiguous_format) for t in tensors)
+
+        cache.store(ids[:end], sum(t.nbytes for t in tensors), capture, shared=shared)
+
+    def _restore_prompt(self, state, pos, next_id):
+        # CUDA graphs hold pointers to these buffers. Restore them in place.
+        k, v, s, conv, *draft = state
+        self.K_all[..., :pos, :].copy_(k)
+        self.V_all[..., :pos, :].copy_(v)
+        self.S_all.copy_(s)
+        self.conv_all.copy_(conv)
+        self.base_pos_buf.fill_(pos)
+        self.mtp_pos_buf.zero_()
+        if draft:
+            mk, mv, h, *taps = draft
+            self.mtp_K[:, :pos - 1].copy_(mk)
+            self.mtp_V[:, :pos - 1].copy_(mv)
+            self.mtp_pos_buf.fill_(pos - 1)
+            h10, h20 = taps if taps else (None, None)
+            self.draft_tok_buf[0] = next_id
+            self._prefill_mtp_chunk(h, h10, h20, self.draft_tok_buf[:1], self.t1_depth, pos, final=False)
+
     def prefill(
         self,
         prompt_ids: list[int],
@@ -1225,6 +1261,9 @@ class Turbo4CUDAEngine:
         gen: torch.Generator | None = None,
         prefill_chunk: int | None = None,
         return_logits: bool = False,
+        prompt_cache: Turbo4PromptCache | None = None,
+        checkpoint_prefix: int | None = None,
+        stats_out: dict[str, Any] | None = None,
     ) -> int | torch.Tensor:
         if return_logits and sync_mtp:
             raise ValueError("External sampling requires sync_mtp=False")
@@ -1244,18 +1283,24 @@ class Turbo4CUDAEngine:
             except Exception:
                 self._invalidate_graphs()
                 raise
-        self.reset_caches()
         sync_mtp = sync_mtp and self.mtp_variant != "none"
+        reused = prompt_cache.resume(self, prompt_ids, sync_mtp) if prompt_cache is not None else 0
+        if not reused:
+            self.reset_caches()
+        if stats_out is not None:
+            stats_out["prompt_cached_tokens"] = reused
         if T == 1 or chunk == 1:
+            options = {} if prompt_cache is None else dict(
+                reused=reused, prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
+            )
             return self._prefill_sequential(prompt_ids, sync_mtp, temperature, gen, top_p, top_k,
-                                            return_logits=return_logits)
+                                            return_logits=return_logits, **options)
 
         depths = torch.arange(min(chunk, T), dtype=torch.int32, device=self.device)
         # One path owns each head. Each step reads the three live convolution slots
         # updated by that same thread at the previous step.
         anc3 = self.t1_anc3.expand(len(depths), 3).contiguous()
-        for start in range(0, T, chunk):
-            end = min(start + chunk, T)
+        for start, end, save in Turbo4PromptCache.chunks(prompt_ids, chunk, reused, prompt_cache, checkpoint_prefix):
             count = end - start
             final = end == T
             ids = prompt_ids[start:end]
@@ -1279,13 +1324,16 @@ class Turbo4CUDAEngine:
                 if final:
                     tokens[-1] = curr_tok
                 self._prefill_mtp_chunk(x, h10, h20, tokens[1:], depths[:count], end, final=final)
+            if save:
+                self._save_prompt(prompt_cache, prompt_ids, end, (x, h10, h20) if sync_mtp else (),
+                                  shared=end == checkpoint_prefix)
             del x, h10, h20
         if sync_mtp:
             self.draft_tok_buf[0] = curr_tok
         return curr_tok
 
     def _prefill_sequential(self, prompt_ids, sync_mtp, temperature, gen, top_p=1., top_k=0,
-                            *, return_logits=False) -> int | torch.Tensor:
+                            *, return_logits=False, reused=0, prompt_cache=None, checkpoint_prefix=None) -> int | torch.Tensor:
         T = len(prompt_ids)
         block_size = 16
         if sync_mtp:
@@ -1296,8 +1344,7 @@ class Turbo4CUDAEngine:
                 h20_blk = torch.empty_like(h31_blk)
 
         last_lg = None
-        for s0 in range(0, T, block_size):
-            s1 = min(s0 + block_size, T)
+        for s0, s1, save in Turbo4PromptCache.chunks(prompt_ids, block_size, reused, prompt_cache, checkpoint_prefix):
             for t in range(s0, s1):
                 self.draft_tok_buf[0] = prompt_ids[t]
                 if (temperature > 0.0 or return_logits) and t == T - 1:
@@ -1338,6 +1385,13 @@ class Turbo4CUDAEngine:
                     out_tk=self.step0_tok4_buf, out_h=self.mtp_h0_buf, out_lp=self.step0_lp4_buf,
                     h_delta=h_delta,
                 )
+            if save:
+                taps = ()
+                if sync_mtp:
+                    taps = (h31_blk[:cnt],)
+                    if self.has_3layer_fuse:
+                        taps += (h10_blk[:cnt], h20_blk[:cnt])
+                self._save_prompt(prompt_cache, prompt_ids, s1, taps, shared=s1 == checkpoint_prefix)
         if sync_mtp:
             self.mtp_pos_buf[0] = T
             self.draft_tok_buf[0] = curr_tok
@@ -1356,6 +1410,8 @@ class Turbo4CUDAEngine:
         seed: int | None = None,
         stats_out: dict[str, Any] | None = None,
         prefill_chunk: int | None = None,
+        prompt_cache: Turbo4PromptCache | None = None,
+        checkpoint_prefix: int | None = None,
     ) -> Iterator[int]:
         """Yield generated token IDs live (including EOS when generated)."""
         ids = [int(x) for x in prompt_ids]
@@ -1375,6 +1431,7 @@ class Turbo4CUDAEngine:
         torch.cuda.synchronize(self.device)
         t_p0 = time.perf_counter()
         curr_tok = self.prefill(ids, sync_mtp=use_spec, temperature=temperature, gen=gen,
+                                prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix, stats_out=stats_out,
                                 top_p=top_p, top_k=top_k, prefill_chunk=prefill_chunk)
         torch.cuda.synchronize(self.device)
         prefill_s = time.perf_counter() - t_p0

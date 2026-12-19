@@ -18,7 +18,7 @@ from deepseek_v41 import codecs as codes
 from deepseek_v41.bundle import companions as resolve_companions
 from deepseek_v41.bundle import open_stores, prepare
 from deepseek_v41.disk_stores import UnifiedExpertLRU
-from deepseek_v41.generation import stream_generate
+from deepseek_v41.runtime import stream_generate
 
 from . import disk_stores
 from . import metal_kernels as metal
@@ -594,6 +594,20 @@ class MLXRuntime(runtime.BundleRuntime, arch.DeepSeekCore):
             self.expert_bank.tables,
         )
 
+    @staticmethod
+    def _copy_tensor(x):
+        # MLX arrays have value semantics, while the host token history is mutable.
+        return x.copy() if isinstance(x, np.ndarray) else mx.array(x)
+
+    def snapshot_state(self, hidden=None, *, copy=True):
+        snap = super().snapshot_state(hidden, copy=copy)
+        if copy:
+            # An unevaluated one-row compression tail can pin a whole prefill
+            # chunk. Materialize all copies together before charging their bytes.
+            arrays = [v.data if isinstance(v, arch._Cache) else v for v in snap.cache.values()]
+            mx.eval(arrays, snap.hidden)
+        return snap
+
     def _rewind_tail(self, end):
         self.position = end
 
@@ -643,14 +657,14 @@ class MLXRuntime(runtime.BundleRuntime, arch.DeepSeekCore):
             and len(ids) + count + self.config.dspark_block_size
             < self.config.max_seq_len
         )
+        logits, hidden = runtime.generation_prefill(self, ids, visual, spec)
         if not spec:
-            token = sample(self.prefill(ids, **visual))
+            token = sample(logits)
             yield token
             for _ in range(1, count):
                 token = sample(self.decode([token]))
                 yield token
             return
-        logits, hidden = self(ids, return_hidden=True, **visual)
         token = sample(logits)
         yield token
         self._draft(token, hidden, 0, 0)

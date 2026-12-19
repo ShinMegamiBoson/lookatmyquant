@@ -44,6 +44,119 @@ from .bounded_kv_config import (
 )
 
 
+def prefill_checkpoints(start, length, checkpoint_prefix, *, turn_end=None):
+    """Yield new snapshot positions, keeping at least one token for fresh logits."""
+    last = min(length - 1, turn_end) if turn_end is not None else length - 1
+    if checkpoint_prefix is not None and start < checkpoint_prefix < last:
+        yield checkpoint_prefix
+    if start < last:
+        yield last
+
+
+def match_prompt(cache, ids, key, checkpoint_prefix):
+    # The disk-backed cache prunes ancestors on store. Give shared headers
+    # their own namespace so extending a conversation never drops its header.
+    hit = cache.match(ids, model_key=key)
+    if checkpoint_prefix is not None and (hit is None or len(hit[0]) < checkpoint_prefix):
+        header = cache.match(ids, model_key=key + "|header")
+        if header is not None and (hit is None or len(header[0]) > len(hit[0])):
+            return header
+    return hit
+
+
+def store_prompt(cache, ids, key, end, state):
+    cache.store(ids[:end], state, model_key=key + "|header" if end < len(ids) - 1 else key)
+
+
+@dataclass(eq=False)
+class _PromptEntry:
+    tokens: list[int]
+    state: Any
+    nbytes: int
+    shared: bool
+
+
+class StatePromptCache:
+    """Model-local, byte-bounded snapshots for runtimes with mutable decode state."""
+
+    def __init__(self, max_entries=2, max_bytes=1 << 30):
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self.clear()
+
+    def clear(self):
+        self._owner = None
+        self._entries: list[_PromptEntry] = []
+        self.nbytes = 0
+
+    def __len__(self):
+        return len(self._entries)
+
+    def match(self, ids, owner):
+        if self._owner != owner:
+            self.clear()
+            self._owner = owner
+        best = None
+        for entry in self._entries:
+            tokens = entry.tokens
+            if len(tokens) < len(ids) and (best is None or len(tokens) > len(best.tokens)):
+                if ids[:len(tokens)] == tokens:
+                    best = entry
+        if best is None:
+            return 0, None
+        self._entries.remove(best)
+        self._entries.append(best)
+        return len(best.tokens), best.state
+
+    def store(self, tokens, nbytes, capture, *, shared=False):
+        # Evict before copying. Replacing an extension should leave room for
+        # the header even after several consecutive turns on one conversation.
+        if self.max_entries <= 0 or nbytes > self.max_bytes:
+            return
+        for i in reversed(range(len(self._entries))):
+            prefix = self._entries[i].tokens
+            if self._entries[i].shared and len(tokens) != len(prefix):
+                continue
+            if tokens[:len(prefix)] == prefix:
+                self.nbytes -= self._entries.pop(i).nbytes
+        while len(self) >= self.max_entries or self.nbytes + nbytes > self.max_bytes:
+            self.nbytes -= self._entries.pop(0).nbytes
+        self._entries.append(_PromptEntry(list(tokens), capture(), nbytes, shared))
+        self.nbytes += nbytes
+
+
+class Turbo4PromptCache(StatePromptCache):
+    """Turbo4 target and optional one-token-shifted drafter state."""
+
+    def __init__(self, max_entries=2, max_bytes=1 << 30, *, tokenizer=None):
+        super().__init__(max_entries, max_bytes)
+        self.tokenizer = tokenizer
+
+    def resume(self, engine, ids, sync_mtp):
+        variant = getattr(engine, "mtp_variant", None) if sync_mtp else None
+        owner = (engine, getattr(engine, "_adapter_revision", None), sync_mtp, variant)
+        start, state = self.match(ids, owner)
+        if start:
+            engine._restore_prompt(state, start, ids[start])
+        return start
+
+    @staticmethod
+    def chunks(ids, step, start, cache, checkpoint_prefix):
+        length = len(ids)
+        stops = ()
+        if cache is not None:
+            # Turbo4's chat template removes the assistant thinking opener
+            # when replaying a previous answer. Save through the end of the
+            # actual turn. Raw IDs have no template and retain the last-token split.
+            turn_end = recall_user_end(ids, cache.tokenizer) + 1 if cache.tokenizer is not None else None
+            stops = prefill_checkpoints(start, length, checkpoint_prefix, turn_end=turn_end)
+        for limit in (*stops, length):
+            while start < limit:
+                end = min(start + step, limit)
+                yield start, end, end == limit and limit < length
+                start = end
+
+
 @dataclass
 class Chunk:
     """One incremental piece of generated output."""
@@ -851,6 +964,8 @@ class Runtime:
         explicit_query_start: int | None = None,
         explicit_query_end: int | None = None,
         query_prefix_skip: int = 0,
+        prompt_cache=None,
+        checkpoint_prefix: int | None = None,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
         if explicit_query_end is not None and not getattr(self._bounded_cfg, "enable_recall", False):
@@ -923,6 +1038,7 @@ class Runtime:
             use_drafter=use_drafter, draft_steps=draft_steps, mode=mode, block_size=block_size,
             adaptive=adaptive, max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
             stats_out=stats, visual=visual, explicit_query_start=explicit_query_start,
+            prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix,
             automaton_profile=automaton_profile, thinking=thinking,
             explicit_query_end=explicit_query_end, query_prefix_skip=query_prefix_skip,
         )
@@ -982,10 +1098,12 @@ class Runtime:
         top_k=0, seed=None, use_drafter=True, draft_steps=None, mode="linear", block_size=8,
         adaptive=True, max_thinking_tokens=None, visual=None, explicit_query_start=None,
         explicit_query_end=None, query_prefix_skip=0, automaton_profile=None, thinking=None, tools_enabled=False,
-        prompt_cache=None,
+        prompt_cache=None, checkpoint_prefix=None,
     ) -> Iterator[list[int]]:
         """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
         common = {"max_tokens": max_tokens, "temp": temp, "top_p": top_p, "eos_ids": eos_ids, "stats_out": stats_out}
+        if prompt_cache is not None and not visual:
+            common.update(prompt_cache=prompt_cache, checkpoint_prefix=checkpoint_prefix)
         if automaton_profile not in (None, "off", "stock"):
             from .automaton_common import active_profile
 
@@ -1002,13 +1120,11 @@ class Runtime:
             if self.format == "qwen4-packed-1":
                 from .qwen4 import stream_qwen4
 
-                return stream_qwen4(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer,
-                                    prompt_cache=prompt_cache, **common)
+                return stream_qwen4(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer, **common)
             if self.format == "inkling2-packed":
                 from .inkling import stream_serial
 
-                return stream_serial(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer,
-                                     prompt_cache=prompt_cache, **common)
+                return stream_serial(self.model, ids, automaton_profile=profile, tokenizer=self.tokenizer, **common)
             from .automaton_mlx import stream_automaton
 
             return stream_automaton(self.model, self.tokenizer, ids, profile=profile, model_family=family, **common)

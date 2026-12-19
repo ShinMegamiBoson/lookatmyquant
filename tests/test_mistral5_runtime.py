@@ -490,6 +490,15 @@ def test_real_layers_exact_prompt_reuse(tiny, backend, variant, monkeypatch):
         lengths.clear()
         np.testing.assert_array_equal(prefill(second, cache)[0], cold)
         assert not lengths
+        if backend == "mlx":
+            # Compare every cursor against a fresh replay with the same
+            # explicit boundary. A cold prompt now crosses prior turns.
+            _, state, _, _ = model.prefill_prompt(
+                second,
+                prompt_cache=PromptCache(),
+                checkpoint_prefix=len(first),
+                chunk_size=16,
+            )
         for key, x in state.cache.items():
             y = restored.cache[key]
             if backend == "mlx":

@@ -73,7 +73,7 @@ from runtime_cuda.qwen4.codec import PLETableResolutionError
 from .bounded_kv_config import BOUNDED_HELP
 from .mistral5 import FORMATS as NANO_FORMATS
 from .mistral5.bundle import add_args as add_nano_args
-from .runtime import chat_query_start, opening_query_options
+from .runtime import Turbo4PromptCache, _unwrap_ids, chat_query_start, opening_query_options
 
 logger = logging.getLogger(__name__)
 
@@ -1106,6 +1106,39 @@ def _prompt_cache_size(args):
     return 2 if count is None else count
 
 
+def _memory_prompt_cache(args, cache_type, **options):
+    count = _prompt_cache_size(args)
+    budget = getattr(args, "prompt_cache_gb", 1.0)
+    if not math.isfinite(budget) or budget < 0 or not 0 <= count <= 8:
+        raise ValueError("Expected 0–8 prompt snapshots and a finite, nonnegative memory budget")
+    return cache_type(max_entries=count, max_bytes=int(budget * (1 << 30)), **options) if count and budget else None
+
+
+def shared_prefix_length(messages, full_ids, render_prefix_fn, *, min_tokens=256, tools=None) -> int | None:
+    """Find the token boundary before variable user content, including template-injected tools."""
+    if len(full_ids) <= min_tokens + 1:
+        return None
+    leading = []
+    for message in messages:
+        if message.get("role") not in ("system", "developer"):
+            break
+        leading.append(message)
+    if len(leading) == len(messages) or not (leading or tools):
+        return None
+    # Some templates require a user turn. Compare actual token IDs so merges
+    # across the boundary cannot make us reuse the wrong state.
+    try:
+        probe = render_prefix_fn([*leading, {"role": "user", "content": "\x00__A__"}])
+    except (RequestError, ValueError, TypeError, KeyError):
+        return None  # A template may reject the synthetic turn.
+    length = 0
+    for actual, candidate in zip(full_ids, probe):
+        if actual != candidate:
+            break
+        length += 1
+    return length if min_tokens <= length < len(full_ids) - 1 else None
+
+
 def _stacked_prompt_cache(args):
     count = _prompt_cache_size(args)
     if not count or (getattr(args, "prompt_cache", None) is None
@@ -1154,7 +1187,7 @@ class Engine:
                 ex.submit(self.nano.close).result()
                 self.nano = None
             ex.shutdown(wait=True, cancel_futures=True)
-        if getattr(self, "fmt", None) == "inkling-stacked-mac-v1" and getattr(self, "prompt_cache", None) is not None:
+        if getattr(self, "prompt_cache", None) is not None:
             self.prompt_cache.clear()
         m = getattr(getattr(self, "rt", None), "model", None)
         if not hasattr(m, "close"):
@@ -1225,7 +1258,8 @@ class Engine:
         if fmt in ("opgraph-packed-1", "lamq", "turbo4-packed-1"):
             self.hf = getattr(self.tok, "_tokenizer", self.tok)
             self.eos_ids = _eos_ids(self.tok, path)
-            self.prompt_cache = None
+            self.prompt_cache = (_memory_prompt_cache(args, Turbo4PromptCache, tokenizer=self.tok)
+                                 if fmt == "turbo4-packed-1" else None)
             log(f"loaded {args.model} (single-stream) in {time.perf_counter() - t:.1f}s, "
                 f"{mx.get_active_memory() / 1e9:.2f} GB")
             return
@@ -1365,9 +1399,7 @@ class Engine:
         if render_text:
             starts_in_think = enc.rstrip().endswith("<think>")
             enc = self.tokenize(enc)
-        if isinstance(enc, dict) or hasattr(enc, "input_ids"):
-            enc = enc["input_ids"]
-        ids = [int(x) for x in enc]
+        ids = _unwrap_ids(enc)
         query_options = {}
         if render_text and getattr(self.rt, "_bounded_cfg", None):
             def encode_probe(messages):
@@ -1400,6 +1432,15 @@ class Engine:
             top_k = min(top_k, self.m.lm_head.order_mx.size)
         temperature = _number(req, "temperature", self.args.temp, low=0, high=2)
         top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
+        use_cache = vision is None and req.get("cache_prompt", True) is not False
+        checkpoint = None
+        if use_cache and getattr(self, "prompt_cache", None) is not None:
+            def render_prefix(messages):
+                probe = dict(req, messages=messages, add_generation_prompt=False)
+                encoded = self._apply_template(probe, tokenize=not render_text)[0]
+                return self.tokenize(encoded) if render_text else _unwrap_ids(encoded)
+
+            checkpoint = shared_prefix_length(req["messages"], ids, render_prefix, tools=tool_names)
         return {
             "ids": ids,
             **query_options,
@@ -1411,7 +1452,8 @@ class Engine:
             "top_k": top_k,
             "seed": seed,
             "starts_in_think": starts_in_think,
-            "use_cache": vision is None and req.get("cache_prompt", True) is not False,
+            "use_cache": use_cache,
+            "checkpoint_prefix": checkpoint,
             "vision": vision,
         }
 
@@ -1497,13 +1539,18 @@ class Engine:
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         automaton = automaton_options(self.args)
+        cache_options = {}
+        if job.get("use_cache", True) and getattr(self, "prompt_cache", None) is not None:
+            cache_options["prompt_cache"] = self.prompt_cache
+            if job.get("checkpoint_prefix") is not None:
+                cache_options["checkpoint_prefix"] = job["checkpoint_prefix"]
         if automaton:
             is_inkling = self.fmt == "inkling2-packed"
             thinking = job["effort"] != "off" if self.fmt == "qwen4-packed-1" else job["starts_in_think"]
             gen = self.rt._token_batches(
                 ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"], eos_ids=self.eos_ids,
                 top_k=job["top_k"], seed=job.get("seed"), stats_out=stats, prefill_chunk=self.args.prefill_chunk,
-                prompt_cache=self.prompt_cache if job["use_cache"] else None, tools_enabled=bool(job["tool_names"]),
+                **cache_options, tools_enabled=bool(job["tool_names"]),
                 thinking=None if is_inkling else thinking, **automaton,
             )
             parser = (OutputParser(self.hf, self.ids, job["tool_names"]) if is_inkling else
@@ -1525,7 +1572,7 @@ class Engine:
                 stats_out=stats,
                 prefill_chunk=self.args.prefill_chunk,
                 draft_steps=getattr(self.args, "draft_block_size", None),
-                prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                **cache_options,
                 **visual,
             )
             del visual
@@ -1541,7 +1588,7 @@ class Engine:
             gen = stream_stacked(
                 self.m, ids, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
                 prefill_chunk=self.args.prefill_chunk,
-                prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                **cache_options,
                 top_p=job["top_p"], top_k=job["top_k"], seed=job.get("seed"), stats_out=stats,
             )
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
@@ -1551,7 +1598,7 @@ class Engine:
             common = {
                 "max_tokens": job["max_tokens"], "eos_ids": {self.ids["eos"]}, "temp": job["temp"], "top_p": job["top_p"],
                 "top_k": job["top_k"], "seed": job.get("seed"), "stats_out": stats, "prefill_chunk": self.args.prefill_chunk,
-                "prompt_cache": self.prompt_cache if job["use_cache"] else None,
+                **cache_options,
             }
             if self.drafter is not None:
                 gen = stream_dspark(self.m, self.drafter, ids, **common)
@@ -1565,6 +1612,7 @@ class Engine:
                 top_k=job.get("top_k", 0), seed=job.get("seed"),
                 stats_out=stats, prefill_chunk=self.args.prefill_chunk, explicit_query_start=job.get("explicit_query_start"),
                 explicit_query_end=job.get("explicit_query_end"), query_prefix_skip=job.get("query_prefix_skip", 0),
+                **cache_options,
             )
             parser = Qwen4OutputParser(self.hf, self.eos_ids, job["tool_names"], starts_in_think=job["starts_in_think"])
         n_gen, finish, last_check = 0, None, time.perf_counter()
@@ -2517,7 +2565,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                    help="local single-user prompt snapshots kept (Nano defaults to 4, other supported models to 2). Stacked MLX requires FP16 and stores snapshots in memory")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=argparse.SUPPRESS,
-                   help="Nano memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
+                   help="Nano or Turbo4 memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
     p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(

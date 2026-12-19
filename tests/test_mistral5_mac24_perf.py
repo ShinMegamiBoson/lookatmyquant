@@ -73,12 +73,13 @@ def test_nocache_fd_default(bundle, monkeypatch, options, expected):
     calls = Mock(wraps=model.fcntl.fcntl)
     monkeypatch.setattr(model.fcntl, "fcntl", calls)
     with model.load_tier(bundle, **options) as runtime:
-        handles = {runtime.fd, *runtime.target.bank.fds.values()}
+        handles = set(runtime.target.bank.fds.values())
         modified = {
             fd
             for (fd, flag, value), _ in calls.call_args_list
             if flag == model.fcntl.F_NOCACHE and value == 1
         }
+        assert runtime.fd not in modified
         assert bool(modified) == expected
         if expected:
             assert handles <= modified
