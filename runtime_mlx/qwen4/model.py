@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import weakref
 from functools import lru_cache, partial
@@ -2585,6 +2586,20 @@ class _Qwen4RotaryMLX:
         return cos, sin
 
 
+# MLX keeps freed buffers for reuse. Prefill allocates differently sized temporaries for every chunk and layer, so
+# without a cap that cache grows with the prompt: 2.8 GB after 16K tokens at chunk 512 and 4.5 GB at chunk 2048, on
+# top of ~4.9 GB of live arrays. Split checkpoints exist to fit small Macs, so cap it there by default.
+_SPLIT_MLX_CACHE_MB = 512
+
+
+def _mlx_cache_limit(mlx_cache_mb: int | None, is_split: bool) -> int | None:
+    """Bytes for mx.set_cache_limit, or None to keep MLX's default. A negative size keeps the default."""
+    if mlx_cache_mb is None:
+        env = os.getenv("LAMQ_MLX_CACHE_MB")
+        mlx_cache_mb = int(env) if env else (_SPLIT_MLX_CACHE_MB if is_split else -1)
+    return None if mlx_cache_mb < 0 else mlx_cache_mb << 20
+
+
 class Qwen4MLXModel(_Qwen4RotaryMLX):
     """Complete Apple Silicon MLX `qwen4-packed-1` and `qwen4-packed-1-split` engine."""
 
@@ -2596,6 +2611,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
+        mlx_cache_mb: int | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self._training_mode = False
@@ -2627,6 +2643,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             raise FileNotFoundError(f"Missing Qwen4 n-gram table for {self.packed_dir}. Set ple_table or --ple-table.")
 
         with ExitStack() as opened:
+            limit = _mlx_cache_limit(mlx_cache_mb, self.is_split)
+            if limit is not None:
+                opened.callback(mx.set_cache_limit, mx.set_cache_limit(limit))
             self.embed = PackedQwen4EmbedMLX(self.packed_dir, luts_np)
             opened.callback(self.embed.close)
             self.lm_head = PackedQwen4LMHeadMLX(self.packed_dir, self.luts, self.fast_luts)
@@ -3176,6 +3195,7 @@ def load_qwen4(
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
     cold_cache_mb: int | None = None,
+    mlx_cache_mb: int | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -3187,6 +3207,7 @@ def load_qwen4(
         kv_mode=kv_mode,
         ple_table=ple_table,
         cold_cache_mb=cold_cache_mb,
+        mlx_cache_mb=mlx_cache_mb,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok
