@@ -567,3 +567,43 @@ def test_inkling_nvfp4_outer_scales_and_byte_limit(tmp_path):
         assert store.manifest["sha256"][filename] == hashlib.sha256((dst / filename).read_bytes()).hexdigest()
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("device", [True, False])
+def test_scheduled_reads_share_the_cache(tmp_path, device):
+    """cached_expert / read_expert / insert_expert behave like get_expert_device, with the read on another thread."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    (tmp_path / "experts.bin").write_bytes(bytes(range(48)))
+    parts = [{"side": "gu", "name": "codes", "dtype": "uint8", "shape": [16], "nbytes": 16}]
+    index = {
+        str(e): {"parts": parts, "gu_fmt": "lm4", "dn_fmt": "lm4", "nbytes": 16, "offset": 16 * e}
+        for e in range(3)
+    }
+    layers = [{"experts": {"cold_file": "experts.bin", "cold_index": index}}]
+    store = ColdExpertBlobStore(tmp_path, layers, 32, cache_device=device)
+    builds = 0
+
+    def builder(raw):
+        nonlocal builds
+        builds += 1
+        return {"gu": {"codes": np.array(raw["gu"]["codes"])}, "dn": {}}
+
+    try:
+        store.begin_layer_access()
+        assert store.cached_expert(0, 1, builder) is None
+        with ThreadPoolExecutor(2) as pool:
+            parsed = pool.submit(store.read_expert, 0, 1).result()
+        built = store.insert_expert(0, 1, parsed, builder)
+        assert built["gu"]["codes"].tolist() == list(range(16, 32))
+        assert store.bytes_read == 16 and store.misses == 1
+        hit = store.cached_expert(0, 1, builder)
+        if device:
+            assert hit is built and builds == 1
+        else:
+            assert hit["gu"]["codes"].tolist() == list(range(16, 32)) and builds == 2
+        assert store.hits == 1
+        assert store.get_expert_device(0, 1, builder)["gu"]["codes"].tolist() == list(range(16, 32))
+        assert store.bytes_read == 16  # served from the cache filled by insert_expert
+    finally:
+        store.close()

@@ -9,6 +9,7 @@ import math
 import mmap
 import os
 import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -854,6 +855,36 @@ class ColdExpertBlobStore:
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         return self._get(layer_idx, expert_id, None)
+
+    # Runtimes that schedule their own reads (several in flight while the GPU works) use these three instead of
+    # get_expert_device: cached_expert, then read_expert on any thread, then insert_expert on the caller's thread.
+    def cached_expert(self, layer_idx: int, expert_id: int, builder: Callable) -> Any | None:
+        """What get_expert_device would return without a read, or None on a miss."""
+        if self.cache_device:
+            return self.pool.lookup(layer_idx, expert_id)
+        raw = self.pool.lookup(layer_idx + self._raw_base, expert_id)
+        return None if raw is None else builder(raw)
+
+    def read_expert(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
+        """Read and parse one expert into its own buffer. Thread-safe and lock-free (pread is positional)."""
+        entry = self._index[layer_idx][expert_id]
+        started = time.perf_counter()
+        data = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
+        self.pool.record_read(entry["nbytes"], time.perf_counter() - started)
+        return self._parse(entry, data, copy=False)
+
+    def insert_expert(self, layer_idx: int, expert_id: int, parsed: dict[str, Any], builder: Callable) -> Any:
+        """Admit a read_expert result as get_expert_device does after a miss, and return the built weights."""
+        entry = self._index[layer_idx][expert_id]
+        if not self.cache_device:
+            # read_expert's arrays view a buffer of their own (not the pool's shared scratch), so they can be
+            # cached as they are. Copying them cost ~1 MB of memcpy per cold expert, ~20% of decode time.
+            self.pool.insert(layer_idx + self._raw_base, expert_id, parsed, entry["nbytes"])
+            return builder(parsed)
+        payload = builder(parsed)
+        size = sum(v.nbytes for s in ("gu", "dn") for v in payload[s].values()) if isinstance(payload, dict) else entry["nbytes"]
+        self.pool.insert(layer_idx, expert_id, payload, size)
+        return payload
 
     def get_expert_device(self, layer_idx: int, expert_id: int, builder: Callable) -> Any:
         """builder must transfer the borrowed NumPy views into owning tensors."""

@@ -271,6 +271,12 @@ class UnifiedCrossLayerLRUPool:
             self.peak_bytes = max(self.peak_bytes, self.cur_bytes)
             return True
 
+    def record_read(self, nbytes: int, seconds: float) -> None:
+        """Count a read a runtime scheduled itself (lookup, its own pread, then insert)."""
+        with self._lock:
+            self.bytes_read += nbytes
+            self.read_seconds += seconds
+
     def set_nocache(self, fd: int, enable: bool = True) -> None:
         if self.using_native_c:
             self._lib.lru_set_nocache(fd, enable)
