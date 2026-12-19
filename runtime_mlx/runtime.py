@@ -64,8 +64,10 @@ def match_prompt(cache, ids, key, checkpoint_prefix):
     return hit
 
 
-def store_prompt(cache, ids, key, end, state):
-    cache.store(ids[:end], state, model_key=key + "|header" if end < len(ids) - 1 else key)
+def store_prompt(cache, ids, key, end, state, *, header=None):
+    """`header` defaults to any snapshot before the last token; pass it when a turn-end snapshot also ends earlier."""
+    header = end < len(ids) - 1 if header is None else header
+    cache.store(ids[:end], state, model_key=key + "|header" if header else key)
 
 
 @dataclass(eq=False)
