@@ -3263,12 +3263,17 @@ def stream_qwen4(
             if d_kv is not None:
                 d_kv.restore_from_snapshot(snap["drafter"])
             reused = len(tokens)
+        # Snapshot through the end of the last complete message rather than at prompt[:-1], which lies inside the
+        # generation header ("<|im_start|>assistant\n"). The key is an exact prefix and the GDN state cannot be
+        # rolled back, so after a stopped reply the client's next prompt (history + a new user turn) never matched
+        # that snapshot and the whole context was prefilled again. The header is prefilled each turn (~5 tokens).
+        turn_end = next((j + 1 for j in range(n - 2, max(reused, n - 25), -1) if int(prompt_ids[j]) in eos), None)
         start = reused
-        for end in prefill_checkpoints(start, n, checkpoint_prefix):
+        for end in prefill_checkpoints(start, n, checkpoint_prefix, turn_end=turn_end):
             model.prefill(prompt_ids[start:end], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
                           output_head=False)
             snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
-            store_prompt(prompt_cache, prompt_ids, key, end, snap)
+            store_prompt(prompt_cache, prompt_ids, key, end, snap, header=end == checkpoint_prefix)
             start = end
     if guarded:
         from ..automaton_mlx import stream_automaton
