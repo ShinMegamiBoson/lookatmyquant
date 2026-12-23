@@ -1,5 +1,21 @@
 # LookAtMyQuant on CUDA
 
+## Mistral 5 Nano
+
+LookAtMyQuant ships three quantized builds of `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`24GB`, `32GB`, and `38GB`) along with shared 3-step Multi-Token Prediction drafters (`Mistral-5-Nano-LookAtMyQuant-mtp`) and four-tier Pixtral vision encoders (`Mistral-5-Nano-LookAtMyQuant-vision`). The 24 GB build loads in 22.4 GiB of VRAM (22.7 GiB peak) on a single 24 GiB GPU with `0.0` CUDA Graph replay difference and achieves 46.7 tok/s at batch 1 and 152 tok/s at batch 8 on H100 (50.3 and 163 tok/s on B200). On 16 GB and 12 GB GPUs, `--preset 16gb` and `--preset 12gb` stream cold experts from host RAM using grouped MoE prefill (1,010–1,852 tok/s across 512–8,192 tokens on H100, reducing 8K host-to-GPU transfers from 171.4 to 29.2 GB). Across both resident and streaming presets, `lamq generate` and `lamq serve` also support native Tekken v15 tool calling (`"required"`, `"any"`, and named `tool_choice`), `top_p`/`top_k` sampling, and shared prefix caching.
+
+Install with `pip install 'lookatmyquant[cuda]'` (or `python -m pip install -e '.[cuda]'` from a local clone):
+
+```sh
+# Resident on a 24 GiB+ NVIDIA GPU (22.4 GiB loaded VRAM)
+lamq generate shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    --device cuda --preset all -p "What is 17 times 23?" --stats
+
+# Streaming on a 16 GB GPU with OpenAI server, MTP drafter, and Pixtral vision
+lamq serve shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    --device cuda --preset 16gb --drafter auto --vision auto --port 8080
+```
+
 ## DeepSeek-V4.1-Flash-1214
 
 [The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/deepseek-v41-flash-1214-lookatmyquant-6b20be2de33cc9d1f2403d3e) has six model sizes and four shared downloads. Choose a model by available memory. The smallest tier streams experts from disk or host memory, so it still needs 177 GB of storage before embeddings and Engram tables.
@@ -15,7 +31,7 @@
 
 The model cards report these NVIDIA measurements. Agreement is the share of 10,518 reasoning tokens for which the model and the reference chose the same next token. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
 
-Install with `python -m pip install -e '.[cuda]'`. These commands use the 69 GB tier with the compressed DSpark drafter. Omit `--drafter` for ordinary decoding.
+Install with `pip install 'lookatmyquant[cuda]'` (or `python -m pip install -e '.[cuda]'` from a local clone). These commands use the 69 GB tier with the compressed DSpark drafter. Omit `--drafter` for ordinary decoding.
 
 ```sh
 lamq download deepseek-v41-69gb --directory model --engram fp4 --drafter rtr2
@@ -37,7 +53,7 @@ Streaming tiers cache experts in host memory by default. Use `--no-host-ram-cach
 
 ## Inkling-2-Mini and Sovereign
 
-Install with `python -m pip install -e '.[cuda]'` (or `pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`) and use the same `lamq` command as on Apple Silicon.
+Install with `pip install 'lookatmyquant[cuda]'` (or `python -m pip install -e '.[cuda]'` from a local clone) and use the same `lamq` command as on Apple Silicon.
 
 ```sh
 lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9GB --device cuda --prompt "Explain how a thermos works."
@@ -135,7 +151,7 @@ Above 4,096 tokens of cache capacity, the target and drafter split cached keys a
 
 Generation processes 256 prompt tokens per chunk by default. Set `LAMQ_TURBO4_PREFILL_CHUNK` or pass `--prefill-chunk` to override it. A chunk size of 1 selects the token-by-token reference path.
 
-Install with `python -m pip install -e '.[turbo4-cuda]'` (or `pip install "lookatmyquant[turbo4-cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`):
+Install with `pip install 'lookatmyquant[turbo4-cuda]'` (or `python -m pip install -e '.[turbo4-cuda]'` from a local clone):
 
 ```sh
 lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB --device cuda \

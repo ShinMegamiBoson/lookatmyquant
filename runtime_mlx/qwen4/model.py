@@ -84,6 +84,9 @@ from .tables import PackedRows, PLETableReader
 if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
 
+_PREFILL_CHUNK = 512
+_QSA_QUERY_TILE = 128
+
 _LM_DENSE_FMTS = {"lm5", "lm6", "lm8"}
 _FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, *_LM_DENSE_FMTS}
 _FAST_MOE_FMTS = {*PERIODIC_RTR_KSEQ, "nvfp4r"}
@@ -2053,8 +2056,8 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
     else:
         keys = groups[:, :n_groups].astype(mx.float32).transpose(0, 2, 1)
         tiles = []
-        for t in range(0, length, 128):
-            n = min(128, length - t)
+        for t in range(0, length, _QSA_QUERY_TILE):
+            n = min(_QSA_QUERY_TILE, length - t)
             complete = mx.arange(start + t + 1, start + t + n + 1)[None, :, None] // gs
             iq_tile = iq[:, t:t + n].reshape(b, n * iq.shape[2], -1).astype(mx.float32)
             scores = mx.maximum(iq_tile @ keys, 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
@@ -2484,29 +2487,36 @@ class Qwen4DecoderLayerMLX:
         start_pos: int,
         record_hist: bool = False,
         custom_rope: bool = False,
-    ) -> mx.array:
+        readout: str = "all",
+    ) -> mx.array | None:
         B, T, _ = x.shape
+        length = _QSA_QUERY_TILE if readout == "last" else T
         if hasattr(self, "kv_weight"):
-            q_raw = self.q_proj(x)
+            if readout != "none":
+                q_raw = self.q_proj(x if length == T else x[:, -length:])
             k_raw, v_raw = mx.split(x @ self.kv_weight.astype(x.dtype).T, 2, axis=-1)
             k_raw = self.k_proj._post(k_raw, x)
             v_raw = self.v_proj._post(v_raw, x)
         else:
             q_raw, k_raw, v_raw = self.qkv_fused(x)
+            if length != T:
+                q_raw = q_raw[:, -length:]
 
-        q_raw = q_raw.reshape(B, T, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
-        q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, T, -1)
-        q = qwen4_rms_norm_mx(q, self.q_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
         k_new = qwen4_rms_norm_mx(k_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim), self.k_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
         v_new = v_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim).transpose(0, 2, 1, 3)
-        q, k_new = _apply_partial_rope_mx(q, k_new, cos, sin, axis=1)
+        if readout != "none":
+            q_raw = q_raw.reshape(B, length, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
+            q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, length, -1)
+            q = qwen4_rms_norm_mx(q, self.q_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
+        if readout == "all":
+            q, k_new = _apply_partial_rope_mx(q, k_new, cos, sin, axis=1)
+        else:
+            k_new = _apply_partial_rope_mx(k_new, None, cos, sin, axis=1)
 
         gs = self.cfg.indexer_compress_ratio
         end_pos = start_pos + T
         iqk = _steering_linear(x, self.idx_qk_w)
         iq_dim = self.cfg.indexer_n_heads * self.cfg.indexer_head_dim
-        iq = qwen4_rms_norm_mx(iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim), self.idx_q_norm, self.cfg.rms_norm_eps)
-        iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
         ik = iqk[..., iq_dim:].reshape(B, T, self.cfg.indexer_head_dim)
 
         li = self.layer_idx
@@ -2567,10 +2577,19 @@ class Qwen4DecoderLayerMLX:
         if cache is not None:
             groups = cache.qsa_k_cmp[li]
 
-        attn_out = _qsa_attention(q, iq, groups, k_parts, v_parts, start=start_pos, gs=gs,
+        # The raw index ring and all completed groups must include even discarded rows.
+        if readout == "none":
+            return None
+        if readout == "last":
+            cos, sin, iqk = cos[:, -length:], sin[:, -length:], iqk[:, -length:]
+            q = _apply_partial_rope_mx(q, None, cos, sin, axis=1)
+        iq = iqk[..., :iq_dim].reshape(B, length, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim)
+        iq = qwen4_rms_norm_mx(iq, self.idx_q_norm, self.cfg.rms_norm_eps)
+        iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
+        attn_out = _qsa_attention(q, iq, groups, k_parts, v_parts, start=end_pos - length, gs=gs,
                                   budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0,
                                   training=self._training_mode)
-        attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
+        attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, length, -1), gate)
         return self.o_proj(attn_out)
 
     def _finish_layer(self, hyper_in, a_out, inj):
@@ -2604,7 +2623,8 @@ class Qwen4DecoderLayerMLX:
         start_pos: int,
         record_hist: bool = False,
         custom_rope: bool = False,
-    ) -> mx.array:
+        readout: str = "all",
+    ) -> mx.array | None:
         if self.has_ple:
             hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
 
@@ -2630,8 +2650,13 @@ class Qwen4DecoderLayerMLX:
         else:
             a_out = self._run_full_attn_common(
                 h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
-                custom_rope=custom_rope,
+                custom_rope=custom_rope, readout=readout,
             )
+            if a_out is None:
+                return None
+            if a_out.shape[1] != length:
+                tail = slice(-a_out.shape[1], None)
+                hyper_in, inj = hyper_in[:, tail], inj[:, tail]
         return self._finish_layer(hyper_in, a_out, inj)
 
 
@@ -2872,6 +2897,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         record_hist: bool = False,
         return_wide_hidden: bool = False,
         logits_mode: str = "all",
+        last_token_only: bool = False,
         inputs_embeds: mx.array | None = None,
         image_embeds: mx.array | None = None,
         image_token_id: int = IMAGE_TOKEN_ID,
@@ -2915,13 +2941,20 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
         # Overlap decode with construction of the following layers.
         submit = not self._training_mode and T <= 6 and not self.is_split and mx.default_device() == mx.gpu
+        # MLX changes reduction order for both short matvecs and large GEMMs.
+        # Only trim the final readout to a full query tile in the prefill range.
+        trim = (logits_mode == "none" or (logits_mode == "last" and B == 1 and _QSA_QUERY_TILE < T <= _PREFILL_CHUNK))
+        trim = (trim and cache is not None and not self._training_mode and not record_hist
+                and not return_hidden and not return_wide_hidden and mlx_router_assignments.get() is None
+                and os.getenv("LAMQ_DISABLE_LAST_LAYER_ELISION") != "1")
         for i, layer in enumerate(self.layers):
             if self._training_mode and i and i == self._first_trainable:
                 h = mx.stop_gradient(h)
                 mx.eval(h)
+            readout = logits_mode if trim and i == len(self.layers) - 1 else "all"
             h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
-                                    start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope)
-            if submit:
+                                    start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope, readout=readout)
+            if submit and h is not None:
                 mx.async_eval(h)
         if cache is not None:
             cache.seen_tokens += T
@@ -2937,10 +2970,12 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             return None
         h_final = self.final_mixer(h, training=self._training_mode)
         logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
+        if last_token_only and not return_hidden:
+            return logits, h_final[:, -1:]
         return (logits, h_final) if return_hidden else logits
 
     def prefill(
-        self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int = 512,
+        self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int = _PREFILL_CHUNK,
         drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
         d_kv: Qwen4DrafterCacheMLX | Qwen4NativeMTPCacheMLX | None = None,
         output_head: bool = True,
@@ -2964,7 +2999,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             images, rows = self._image_rows(ids, image_embeds, image_token_id)
         if position_ids_3d is not None:
             position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
-        step = chunk if chunk and chunk > 0 else 512
+        step = chunk if chunk and chunk > 0 else _PREFILL_CHUNK
         wide = drafter is not None and drafter.needs_wide_hidden
         logits = h_cur = None
         for i in range(0, ids.shape[1], step):
@@ -2978,11 +3013,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 embeddings = self.embed.lookup_np(part)
             positions = None if position_ids_3d is None else position_ids_3d[:, i:i + step]
             last = i + part.shape[1] == ids.shape[1]
-            need_hidden = drafter is not None or (last and output_head)
-            result = self(mx.array(part, dtype=mx.int32), cache, return_hidden=need_hidden, ids_np=part,
+            # Both drafters warm their cache from every preceding hidden row.
+            # A target-only prefill returns just the last row to its caller.
+            last_only = drafter is None and last and output_head
+            result = self(mx.array(part, dtype=mx.int32), cache, return_hidden=drafter is not None, ids_np=part,
+                          last_token_only=last_only,
                           logits_mode="last" if last and output_head else "none", inputs_embeds=embeddings,
                           position_ids_3d=positions, rope_delta=rope_delta, return_wide_hidden=wide)
-            if need_hidden:
+            if drafter is not None or last_only:
                 logits, h = result
                 h_cur = mx.array(h[:, -1:])
                 if d_kv is not None:
@@ -3334,7 +3372,7 @@ def stream_qwen4(
     eos_ids: set[int] | None = None,
     drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
     draft_steps: int | None = None,
-    prefill_chunk: int = 512,
+    prefill_chunk: int = _PREFILL_CHUNK,
     prompt_cache: Qwen4PromptCache | None = None,
     checkpoint_prefix: int | None = None,
     stats_out: dict[str, Any] | None = None,

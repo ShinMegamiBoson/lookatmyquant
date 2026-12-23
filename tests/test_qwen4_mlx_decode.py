@@ -200,3 +200,71 @@ def test_gdn_fused_history_and_rewind(length):
     c.rollback_verify(1, 0)
     assert mx.array_equal(c.gdn_rec[0], ref.gdn_rec_hist[0][0]).item()
     assert mx.array_equal(c.gdn_conv[0], ref.gdn_conv_hist[0][0]).item()
+
+
+@pytest.mark.parametrize("with_drafter", [False, True])
+def test_last_layer_prefill_exact(pack, monkeypatch, with_drafter):
+    model = q4.Qwen4MLXModel(pack)
+    draft = q4.Qwen4DrafterMLX(pack.parent / "qwen4_drafter") if with_drafter else None
+    layer = model.layers[-1]
+    prompt = np.arange(391) % 200 + 10  # Split compressed groups across two chunk boundaries.
+
+    def run(disabled):
+        monkeypatch.setenv("LAMQ_DISABLE_LAST_LAYER_ELISION", str(int(disabled)))
+        cache = model.make_cache(400)
+        kv = draft.make_cache(400) if draft else None
+        with patch.object(layer, "_finish_layer", wraps=layer._finish_layer) as finish:
+            logits, hidden = model.prefill(prompt, cache, chunk=131, drafter=draft, d_kv=kv)
+            rows = [call.args[0].shape[1] for call in finish.call_args_list]
+            assert rows == ([131, 131, 129] if disabled or draft else [128])
+        outputs = [logits, hidden]
+        if draft:
+            assert kv.seen == len(prompt) - 1
+            outputs.extend([kv.last_hidden, *kv.k, *kv.v])
+        for _ in range(4):
+            logits = model(mx.argmax(logits, -1).astype(mx.int32), cache)
+            outputs.append(logits)
+        assert cache.seen_tokens == len(prompt) + 4
+        cache.materialize(*outputs)
+        return outputs, cache
+
+    try:
+        original, a = run(True)
+        optimized, b = run(False)
+        for left, right in zip(original, optimized, strict=True):
+            assert mx.max(mx.abs(left.astype(mx.float32) - right.astype(mx.float32))).item() == 0
+        for name in (*a._kv_names, "gdn_conv", "gdn_rec", "qsa_k_raw", "qsa_k_cmp", "ple_conv", "ple_ctx"):
+            left, right = getattr(a, name), getattr(b, name)
+            assert left.keys() == right.keys()
+            for i, value in left.items():
+                if isinstance(value, mx.array):
+                    assert mx.array_equal(value, right[i]).item(), (name, i)
+                else:
+                    np.testing.assert_array_equal(value, right[i])
+    finally:
+        model.close()
+
+
+def test_last_layer_prefill_guards(pack, monkeypatch):
+    monkeypatch.delenv("LAMQ_DISABLE_LAST_LAYER_ELISION", raising=False)
+    model = q4.Qwen4MLXModel(pack)
+    ids = mx.array([[10, 20, 30]])
+    layer = model.layers[-1]
+    try:
+        # A large custom chunk must keep its original matrix reduction.
+        with patch.object(layer, "_finish_layer", wraps=layer._finish_layer) as finish:
+            model.prefill(np.arange(1024) % 200, model.make_cache(1024), chunk=1024)
+            assert finish.call_args.args[0].shape[1] == 1024
+        for kwargs in ({"logits_mode": "all"}, {"return_hidden": True},
+                       {"return_wide_hidden": True}, {"record_hist": True}, {"cache": None}):
+            # Cache-only chunks are eligible even at short verification lengths.
+            options = {"logits_mode": "none", "cache": model.make_cache(64), **kwargs}
+            with patch.object(layer, "_finish_layer", wraps=layer._finish_layer) as finish:
+                mx.eval(model(ids, **options))
+                assert finish.call_args.args[0].shape[1] == ids.shape[1]
+        model.set_training_mode(True)
+        with patch.object(layer, "_finish_layer", wraps=layer._finish_layer) as finish:
+            mx.eval(model(ids, model.make_cache(64), logits_mode="none"))
+            assert finish.call_args.args[0].shape[1] == ids.shape[1]
+    finally:
+        model.close()

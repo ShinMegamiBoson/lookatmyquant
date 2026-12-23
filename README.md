@@ -4,7 +4,7 @@
 
 LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. For low-bit reasoning models where minimizing raw-text KL alone degrades downstream answers, `accuracy_quant.py` adds focused-contest thinking-trace calibration weighting and a three-stage exact-byte allocator that reaches 2.52× to 3.39× the sealed holdout accuracy of KL-only allocation on Qwen3.5-4B below 2.5 bits per weight. On Gemma 4 E2B, the compiler cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
 
-The papers, methods, and full results live at [lookatmyquant.com](https://lookatmyquant.com/): [LookAtMyQuant compiler](https://lookatmyquant.com/compiler/), [LookAtMyQuant 2](https://lookatmyquant.com/2/), [Encyclopedia of LLM homologies](https://encyclopedia.lookatmyquant.com/), [Sovereign](https://lookatmyquant.com/sovereign/), and [Sentinel](https://lookatmyquant.com/sentinel/). All published checkpoints are on [Hugging Face](https://huggingface.co/shinmegamiboson). The code is under the MIT license.
+The papers, methods, and full results live at [lookatmyquant.com](https://lookatmyquant.com/): [LookAtMyQuant compiler](https://lookatmyquant.com/compiler/), [LookAtMyQuant 2](https://lookatmyquant.com/2/), [Encyclopedia of LLM homologies](https://encyclopedia.lookatmyquant.com/), [Sovereign](https://lookatmyquant.com/sovereign/), [Sentinel](https://lookatmyquant.com/sentinel/), and [Decoder harness](https://lookatmyquant.com/decoder-harness/). All published checkpoints are on [Hugging Face](https://huggingface.co/shinmegamiboson). The code is under the MIT license.
 
 ## Published models
 
@@ -19,9 +19,11 @@ Across the frozen 4-part H100 evaluation — 240 unclipped 32,768-token maximum-
 | **Original MXFP4** | 58.2 | 58.1 | 77.5% | 80.5% | 23 / 24 | — | 65.3 / 418 |
 | **[38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB)** | 38.4 | 40.0 | 80.4% | 80.5% | 24 / 24 | — | 40.5 / 201 |
 | **[32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB)** | 32.5 | 34.1 | 81.2% | 77.0% | 23 / 24 | 59.4 | 40.7 / 202 |
-| **[24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB)** | 24.0 | 25.7 | 76.2% | 74.0% | 24 / 24 | 67.4 | 50.3 / 163 |
+| **[24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB)** | 24.0 | 25.7 | 76.2% | 74.0% | 24 / 24 | 76.8 | 50.3 / 163 |
 
 On NVIDIA H100, the 24 GB build loads in 22.4 GiB (24.1 GB) of VRAM and decodes at 22.7 GiB peak, fully resident on a single 24 GiB GPU with `0.0` CUDA Graph replay difference (`46.7 / 152` tok/s at batch sizes 1 and 8 on H100). On Apple Silicon, passing `--preset 24gb_mac`, `--preset 16gb`, `--preset 12gb`, or `--cache-gb N` streams cold experts directly from SSD into a single reusable Metal slab pool while bypassing the operating system file cache. On an Apple M5 Max, the 24 GB build decodes at 46.2 tok/s at 16.2 GB peak RAM (`97.9%` cache hit rate, `10.4 MB/tok` SSD), 40.1 tok/s at 13.3 GB RAM (`93.6%` hits), and 36.1 tok/s at 10.3 GB RAM (`87.5%` hits) with bit-for-bit identical tokens across presets. Grouped expert prefill, chunkwise parallel linear-attention updates, and macro-window streaming lift 512–8,192-token prefill on the 24 GB build to 332–511 tok/s resident and 302–386 tok/s in `24gb_mac` mode on Apple M5 Max (and 1,010–1,852 tok/s in `16gb` mode on NVIDIA H100, cutting 8K host-to-GPU transfers from 171.4 to 29.2 GB).
+
+In `v0.8.9` through `v0.8.12`, Mistral 5 Nano gained four runtime upgrades across Apple Silicon and NVIDIA CUDA. On Apple M5 Max, `v0.8.11` replaced per-token expert prefill with fused `simdgroup_matrix` trellis prefill, an 8,192-token macro-window, and grouped multi-query sparse attention, cutting 8K `24gb_mac` prompt processing from 16.62 s to 6.32 s (`2.63×` faster) while dropping SSD reads 4.0× (from 33.2 to 8.3 GB). Shared system-and-tools prefix caching (`--prompt-cache-dir`) brought a 4,274-token coding-agent header down from 8.69 s to 216 ms in memory, or 32 ms across restarts. In `v0.8.12`, a native Apple Silicon Metal 4 single-encoder runner (`runtime_mlx/mistral5/native_m4.py`, opt-out via `LAMQ_DISABLE_NATIVE_M4=1`) with in-place attention caches and single-submission GPU drafting lifted resident 24 GB decode on M5 Max from 68.1 to 76.8 tok/s serial, and to 83.2 tok/s greedy (peaking at 101.4 tok/s) or 70.8 tok/s sampled (`temp=0.7`) with 3-step `mtp_rtr2`, preserving bit-for-bit greedy parity with `v0.8.11`. Both `lamq generate` and `lamq serve` also support Mistral's native Tekken v15 tool calling (including `"required"`, `"any"`, and named `tool_choice`), `role: "developer"` messages, and matched MLX/CUDA `top_p`/`top_k` sampling.
 
 Two shared companion repositories work across all three text builds: [3-step Multi-Token Prediction drafters](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-mtp) (`mtp_rtr2` 0.88 GB, `mtp_stock` 1.80 GB) and [four-tier Pixtral vision encoders](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-vision) (`bf16` 3.34 GB, `5.5bpw` 1.15 GB, `4.0bpw` 0.83 GB, `2.5bpw` 0.52 GB), scoring 30–32/50 on ChartQA and DocVQA against 32/50 for the original. Both `lamq generate` and the OpenAI-compatible `lamq serve` endpoint support exact multi-turn prompt prefix caching, reasoning separation (`reasoning_content`), and image inputs.
 
@@ -54,7 +56,7 @@ lamq generate shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
 
 The model cards report these NVIDIA measurements. Agreement is the share of 10,518 reasoning tokens for which the model and the reference chose the same next token. The default 8-bit Engram tables take another 203 GB on disk. Use `--engram fp4` for the 104 GB version.
 
-Install with `python -m pip install -e .` on Apple Silicon or `python -m pip install -e '.[cuda]'` on NVIDIA. The same commands work with a model alias, a full Hugging Face repository ID or a local directory. The smallest tier defaults to `32gb_mac` on Apple Silicon.
+Install with `pip install lookatmyquant` on Apple Silicon or `pip install 'lookatmyquant[cuda]'` on NVIDIA (or `pip install -e .` from a local clone). The same commands work with a model alias, a full Hugging Face repository ID, or a local directory. The smallest tier defaults to `32gb_mac` on Apple Silicon.
 
 ```sh
 lamq download deepseek-v41-27gb --directory model --engram fp4
@@ -73,7 +75,7 @@ with MLXRuntime("model", engram_format="fp4") as model:
         print(text, end="", flush=True)
 ```
 
-The server lists models at `/v1/models`. Both streaming and non-streaming responses from `/v1/chat/completions` put reasoning in `reasoning_content` and the answer in `content`. Set `--reasoning-effort 0` to skip thinking. Add `--drafter rtr2` for speculative decoding or `--vision auto` for images. See the [CUDA examples](runtime_cuda/README.md#deepseek-v41-flash-1214) for memory settings.
+The server lists models at `/v1/models`. Both streaming and non-streaming responses from `/v1/chat/completions` put reasoning in `reasoning_content` and the answer in `content`, support official DeepSeek DSML tool calling (`v0.8.10`), and reuse matching prefixes with `PromptCache` (`v0.8.11`). Set `--reasoning-effort 0` to skip thinking. Add `--drafter rtr2` for speculative decoding or `--vision auto` for images. See the [CUDA examples](runtime_cuda/README.md#deepseek-v41-flash-1214) for memory settings.
 
 ### Qwen4-35B-A3B (3.5 GB mobile splits to 18.6 GB, compact and full 16-bit fact table)
 
@@ -100,6 +102,8 @@ Evaluated on the exact 1,419-completion `xhigh` long-reasoning suite (`max_token
 | **[3.5+17.1 GB split](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB)** ([FullTable](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable)), `fast` | 3.50 | 19.93 | 54.01 | 85.00% | 70.20% | 60.76% | 71.99% | 13.2 | 3.4 |
 
 Both disk-streaming splits (`qwen4-packed-1-split`) keep dense layers, the output head, and the hottest routed experts resident in memory (1,956 hot experts in 4.59 GB for the 5.3 GB split; 644 hot experts in 2.79 GB for the 3.5 GB mobile split, plus a 256 MB least-recently-used cold-expert cache), while streaming cold experts, the untouched 1.02 GB 16-bit token embedding (`0 MB` RAM via `os.pread` in `v0.6.2`), and the Layer-1 n-gram table directly from SSD. Each split bundles three switchable router modes (`--router-mode stock|balanced|fast`): `stock` matches the full 14.0 GB (85.07%) or 11.8 GB (83.50%) model output, while `fast` cuts cold flash reads 1.81× on 5.3 GB (79.0 MB/token, 82.65% `xhigh`) and 2.56× on 3.5 GB (78.1 MB/token, 3.25–3.34 GB total process resident set size on Apple M5 Max). FullTable editions score 84.41% (11.8 GB), 83.30% (14.0 GB, 87.71% GPQA), and 83.72% (18.6 GB, 87.88% GPQA) on `xhigh` — within single-draw sampling variance of Compact while improving held-out factual KL across every tier.
+
+Subsequent Apple Silicon MLX releases lifted Qwen4-35B-A3B throughput well past those initial `v0.6.2` numbers with bit-for-bit greedy parity. On an Apple M5 Max running the published 14.0 GB build, `v0.8.1` reduced 8K prefill 5.3× to 8.5× (`1,182–1,806 tok/s`) and doubled serial decode; `v0.8.12` added a native Metal 4 single-encoder runner (`runtime_mlx/qwen4/native_m4.py`, opt-out via `LAMQ_DISABLE_NATIVE_M4=1`) with persistent residency, fused GatedDeltaNet/MoE kernels, and zero-sync GPU drafting that takes resident serial decode to 85.2 tok/s (`2.69×` faster than `v0.6.2`) and reaches 128.2 tok/s greedy or 134.6 tok/s sampled (`temp=0.7`, peaking at 167.4 tok/s) with the auto-loaded 3-step native MTP head. Target-only prefill (`--no-mtp` or mobile splits without a drafter) skips dead final-layer attention readout and 256-expert MoE work on non-final prompt tokens (`0.0` exact logit and cache difference; opt-out via `LAMQ_DISABLE_LAST_LAYER_ELISION=1`), cutting Layer 39 latency by 42–56% on M5 Max.
 
 **Native 3-bit speculative decoding and 4-tier vision (`lookatmyquant >= 0.7.0`):**
 
@@ -155,6 +159,8 @@ Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all
 For long prompts, v0.8.4 groups tokens by expert so each layer visit can load an expert once per chunk. On MLX, `--global-kv auto` uses `fp16`. Choose `--global-kv k2v1` to keep the 8-bit key and value cache in memory or `--global-kv k2v1_disk` to store it on disk. On CUDA, `--global-kv auto` chooses `k2v1` if `fp16` would leave less than 1.5 GiB of GPU memory free. Both backends choose 512 to 2,048 prompt tokens per chunk by default. Set `--prefill-chunk N` to override the size.
 
 Use `--cache-mb` to size the expert cache and `--hot-fraction` to keep a fraction of base experts in memory. `--head-topk` sets how many candidate tokens get a second scoring pass (default 2,048). `--no-prefetch` turns off advance reads. On CUDA, `--cpu-cache-mb` sets the host memory budget and `--cpu-cold-compute` lets the CPU run experts missing from GPU memory.
+
+Starting in `v0.8.12`, Apple Silicon Metal 4 adds a native single-encoder runner (`runtime_mlx/inkling/stacked/native_m4.py`, opt-out via `LAMQ_DISABLE_NATIVE_M4=1`) and lossless speculative decoding (`--drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter` with adaptive EAGLE-2 trees and suffix copy) to the stacked 0.6–8.7 GB build. On an Apple M5 Max with identical greedy tokens, resident (`--memory-preset all`) throughput rises from 57.4 to 75.1 tok/s serial and reaches 100.7 tok/s greedy (85.2 tok/s sampled at `temp=0.7`) with speculative decoding, while `1.6gb` streaming hits 25.9 tok/s.
 
 ### Sovereign (Inkling-2-Mini, 12.8 GB)
 
@@ -254,7 +260,7 @@ lamq generate shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB \
     -p "What is 17 times 23? Show the steps." --stats
 ```
 
-`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--codec full|latin`, `--global-kv`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N`, and `--json`. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
+`lamq generate` reads stdin when `-p` is omitted and supports `--raw`, `--system`, `--thinking`, `--max-thinking-tokens`, `--temp`, `--top-p`, `--top-k`, `--seed`, `--codec full|latin`, `--global-kv`, `--preset`, `--cache-gb`, `--memory-preset`, `--router-mode`, `--full-table`, `--image`, `--vision`, `--adapter`, `--automaton-profile`, `--retry-full-context`, `--anchor-query-tokens`, `--mode linear|chat-fork|copy-wide|autodyn16|autospec|dense`, `--no-adaptive`, `--prefill-chunk N`, and `--json`. Set `LAMQ_DISABLE_NATIVE_M4=1` on Apple Silicon to opt out of native Metal 4 single-encoder runners. `lamq info <model>` inspects a packed model's format and dimensions without loading weights.
 
 Qwen4-35B-A3B reads long prompts in 512-token chunks and computes vocabulary scores only for the final prompt token. Set `--prefill-chunk N` to change the chunk size. Each query scores compressed groups, then attends to at most 2,048 selected tokens plus the unfinished four-token group. For multi-turn requests, `lamq serve --prompt-cache N` keeps up to `N` prompt prefixes for reuse on the local single-user server.
 
@@ -338,7 +344,7 @@ If the question comes first, add `--anchor-query-tokens N` to `lamq generate` wi
 
 For ranked document slices, call `session.retrieve_blocks(query_ids, count=4)` on an archived recall session. Each pair gives a start offset and an exclusive end offset in document tokens. With `feedback=True`, the model rereads the best span from each selected block before choosing the next one.
 
-**Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `inkling2-split-v2`, `turbo4-packed-1`, and `lamq.json` exports):
+**Python API.** `runtime_mlx.load` returns a `(model, tokenizer)` pair compatible with `mlx_lm.generate` and `mlx_lm.stream_generate` (auto-detecting `opgraph-packed-1`, `inkling2-packed`, `inkling2-split-v2`, `inkling-stacked-mac-v1`, `qwen4-packed-1`, `turbo4-packed-1`, Mistral 5 Nano, and `lamq.json` exports; DeepSeek-V4.1 uses `MLXRuntime` / `CUDARuntime` above):
 
 ```python
 from mlx_lm import generate
@@ -433,7 +439,7 @@ See [`runtime_swift/README.md`](runtime_swift/README.md) for Xcode/SwiftPM integ
 
 ### HTTP server and browser chat (`lamq serve`)
 
-`lamq serve` serves packed Inkling-2-Mini and Qwen4 models over HTTP on Apple Silicon or CUDA (`--device cuda`).
+`lamq serve` serves Mistral 5 Nano, DeepSeek-V4.1, Qwen4-35B-A3B, Inkling-2-Mini (all-in-memory, flash-split, and stacked), Sovereign, and packed Qwen3.5/Turbo4 models over HTTP on Apple Silicon or CUDA (`--device cuda`).
 
 For faster follow-ups with stacked Inkling on a Mac, keep two prompt snapshots in memory.
 
@@ -452,7 +458,7 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
     -d '{"messages": [{"role": "user", "content": "What is 17 times 23?"}], "reasoning_effort": "low"}'
 ```
 
-- **Endpoints:** OpenAI `/v1/chat/completions` and `/v1/responses` (Codex CLI), Anthropic `/v1/messages` (Claude Code; `developer` messages map to `system`), `/v1/models`, `/health`, plus `POST /apply-template` and `POST /tokenize`. Supports streaming, `reasoning_effort` (`reasoning_content`), and `tools` (`"tool_choice": "auto"` or `"none"`; forced tool calls return HTTP 400).
+- **Endpoints:** OpenAI `/v1/chat/completions` and `/v1/responses` (Codex CLI), Anthropic `/v1/messages` (Claude Code; `developer` messages map to `system`), `/v1/models`, `/health`, plus `POST /apply-template` and `POST /tokenize`. Supports streaming, `reasoning_effort` (`reasoning_content`), matched MLX/CUDA sampling (`temperature`, `top_p`, `top_k`, `seed`), shared system-and-tools prefix caching (`--prompt-cache-dir`), and native tool calling (Mistral Tekken v15 with `"auto"`, `"none"`, `"required"`, `"any"`, or named `tool_choice`; DeepSeek-V4.1 DSML; Inkling/Qwen4 `"auto"` or `"none"`).
 - **Browser chat (`--ui`):** Serves a streaming chat UI at `http://127.0.0.1:8080/` that keeps the conversation and draft in session storage, with settings for reasoning and output length and expandable timing/token usage. Browser-origin API calls are disabled by default; for remote access behind an HTTPS proxy, preserve the browser's `Host` header (including any non-default port) and disable response buffering. The page itself is public and prompts for the API key when auth is enabled.
 - **Batching and prompt caching:** For Inkling on Apple Silicon MLX, `lamq serve` runs continuous batching by default (`--max-batch 32`) with paged KV pools, automatic zero-copy shared-prefix reuse on loopback (`--no-prefix-cache` disables it), interleaved chunked prefill (`--prefill-step 512`), and load-adaptive DSpark (`--dspark-max-batch 4`). Pass `--max-batch 1` for single-stream serving, where `--prompt-cache N` keeps up to `N` in-memory KV snapshots and `--prompt-cache-dir PATH` persists incremental deltas to disk across restarts (capped by `--prompt-cache-gb`, default `20`; passing `--prompt-cache-dir` selects single-stream mode automatically). Prefix and prompt caching are disabled when auth or non-loopback binding is active. In Python, pass `prompt_cache=PromptCache()` from `runtime_mlx.inkling` to `stream_dspark` or `stream_serial`.
 - **Limits, guard, and auth:** `--context` (default `32768`) caps prompt plus completion with llama.cpp's context-overflow error for agent compaction; requests cap at 1 MiB JSON and return HTTP 503 when all admission slots are full. A stateless tool-loop repetition guard is enabled by default (`--no-repeat-guard` or `LAMQ_REPEAT_GUARD=0` disables it). The server binds to `127.0.0.1` by default; set `LAMQ_API_KEY` to require bearer / `x-api-key` auth (required for network listeners; put a TLS-terminating proxy in front on untrusted networks).
@@ -670,10 +676,14 @@ python run_batch.py --list
 | `lamq_export.py`, `runtime_mlx/lamq.py`, `runtime_mlx/model.py` | `lamq.json` exporter and Apple Silicon MLX runner for Lloyd–Max and trellis plans |
 | `runtime_mlx/fast_q35.py`, `runtime_mlx/block_q35.py`, `runtime_mlx/block_argmax_q35.py`, `runtime_mlx/pack_dense.py`, `runtime_mlx/modal_pack.py` | Packed Qwen3.5-4B / Qwen3.8-27B MLX runtime (serial, block-8/16, hot-swappable `LoRACartridgeBank`), and dense packer |
 | `runtime_mlx/sentinel.py` | Opt-in Sentinel deception/backdoor monitor (`lamq audit`, `Sentinel`, `attach_telemetry`, `onboard_target`) |
-| `runtime_mlx/inkling/`, `runtime_mlx/inkling_codec.py` | Apple Silicon MLX Inkling-2-Mini runtime: 4 KB SRAM trellis / `NVFP4` and SpecEvolve M5 Metal 4 kernels, flash-split + layer-18 memory (`split.py`), two-tier `K2V1` / `K2V1+NVMe` long-context KV cache (`k2v1_kernels.py`, `k2v1_disk.py`), paged-KV continuous batching, `--codec latin`, and default EAGLE-2 4-bit DSpark drafter |
+| `runtime_mlx/inkling/`, `runtime_mlx/inkling/stacked/`, `runtime_mlx/inkling_codec.py` | Apple Silicon MLX Inkling-2-Mini runtime: 4 KB SRAM trellis / `NVFP4` and SpecEvolve M5 Metal 4 kernels, stacked 0.5+2-bit conditional streaming (`stacked/_metal4_stacked.mm`, `stacked/speculative.py`), flash-split + layer-18 memory (`split.py`), two-tier `K2V1` / `K2V1+NVMe` long-context KV cache (`k2v1_kernels.py`, `k2v1_disk.py`), paged-KV continuous batching, `--codec latin`, and default EAGLE-2 4-bit DSpark drafter |
+| `runtime_mlx/qwen4/`, `runtime_cuda/qwen4/` | Qwen4-35B-A3B Apple Silicon MLX (native Metal 4 runner `_metal4_qwen4.mm`, fused GDN/MoE, last-layer prefill elision) and NVIDIA CUDA runtimes, disk-streaming mobile splits, shared LRU cache (`_unified_lru.c`), native 3-bit MTP, 4-tier vision, and FullTable fact-table reader |
+| `runtime_mlx/mistral5/`, `runtime_cuda/mistral5/` | Mistral 5 Nano Apple Silicon MLX (native Metal 4 runner `_metal4_mistral5.mm`, fused trellis MoE prefill, 8K macro-window, MQA sparse attention, Tekken v15 tools) and NVIDIA CUDA runtimes, streaming presets (`24gb_mac`, 16 GB, and 12 GB), 3-step MTP, and Pixtral vision |
+| `deepseek_v41/`, `runtime_mlx/deepseek_v41/`, `runtime_cuda/deepseek_v41/` | DeepSeek-V4.1-Flash-1214 shared CLI/server/DSML tool parser and Apple Silicon MLX / NVIDIA CUDA streaming and resident runtimes, Engram FP8/FP4 disk stores, DSpark drafting, and vision |
+| `runtime_mlx/decode_automata/`, `runtime_mlx/bounded_recall.py`, `runtime_mlx/adaptive.py`, `runtime_cuda/bounded_recall.py`, `runtime_cuda/automaton_cuda.py` | Decoder profiles (`--automaton-profile auto`), bounded O(1) global KV + whitened residual/QK/PQ recall (`--global-kv bounded_recall*`), and full-context retry (`--retry-full-context`) |
 | `runtime_mlx/turbo4/` | Apple Silicon MLX `turbo4-packed-1` Qwen3.5-4B 4-bit speculative engine (Metal 4 hardware 4-bit kernels on M5+ with MLX fallback on M1–M4, dynamic 16-node beam trees, exact suffix lookup) |
 | `runtime_mlx/drafter_q35.py`, `runtime_mlx/draft_vocab_q35.py`, `runtime_mlx/convert_dspine.py`, `runtime_mlx/strategies/`, `drafter/`, `modal_drafter.py`, `pack_drafter.py` | DSpine speculative decoding, fork/copy verifiers, DSpine format conversion, drafter training, and 4-bit packing |
-| `runtime_cuda/inkling/`, `runtime_cuda/inkling_cuda/` | Triton and native PTX CUDA engines for packed Inkling-2-Mini models, two-tier `K2V1` + host-RAM `Q8_0` cache (`k2v1_cache.py`), `--codec latin`, and float32 Transformers reference |
+| `runtime_cuda/inkling/`, `runtime_cuda/inkling/stacked/`, `runtime_cuda/inkling_cuda/` | Triton and native PTX CUDA engines for packed and stacked 0.5+2-bit Inkling-2-Mini models, two-tier `K2V1` + host-RAM `Q8_0` cache (`k2v1_cache.py`), `--codec latin`, and float32 Transformers reference |
 | `runtime_cuda/turbo4/` | NVIDIA CUDA `turbo4-packed-1` Qwen3.5-4B 4-bit speculative engine (fused GatedDeltaNet + Full Attention tree kernels, SM90 Machete/Marlin GEMMs, CUDA graphs, dynamic 32-node beam trees) |
 | `runtime_cuda/tune.py`, `runtime_cuda/tuning_coverage.py`, `runtime_cuda/upstream_sync.py` | Per-GPU kernel tuning and MLX/CUDA coverage checks |
 | `runtime_swift/` | Standalone iOS 18+ and macOS 15+ Swift Package (`LookAtMyQuantInkling`, built on `mlx-swift`) for packed and `3.9+5.6 GB` flash-split Inkling-2-Mini builds |
@@ -684,6 +694,8 @@ python run_batch.py --list
 | `tests/` | Compiler, grammar, code, allocation, and reallocation unit tests |
 
 ## Tests
+
+The full pytest suite (`python -m pytest`) runs over 2,380 unit and runtime tests across `tests/`, `runtime_mlx/`, and `runtime_cuda/` (covering compiler/grammar, Mistral 5 Nano, DeepSeek-V4.1, Qwen4, Inkling classic and stacked Metal 4 runners, bounded recall, decode automata, LoRA, cross-model TTFT, and server API compatibility; CUDA kernel tests skip automatically on machines without CUDA).
 
 The eight compiler and grammar test suites run from the repository root in under a minute (most need SmolLM2-360M and WikiText-2 cached locally):
 
@@ -698,7 +710,8 @@ Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests
 **Apple Silicon (MLX) tests:**
 
 - `runtime_mlx/test_fast_q35.py` and `runtime_mlx/test_block_q35.py` check Qwen3.5 kernels against float64 NumPy products with no model required. Setting `LAMQ_Q35_PACKED` or `LAMQ_Q38_PACKED` also compares block decoding against one-token decoding on a real packed checkpoint.
-- `runtime_mlx/test_inkling.py`, `runtime_mlx/test_inkling_split.py`, `runtime_mlx/test_inkling_k2v1.py`, `runtime_mlx/test_inkling_lm_kv.py`, and `runtime_mlx/test_inkling_codec.py` verify Inkling Metal kernels, flash-split + dual `effort = 0` routers, two-tier `K2V1` / `K2V1+NVMe` KV caches, `--codec latin`, EAGLE-2 tree drafting, chunked prefill, `--max-thinking-tokens`, and `PromptCache` reuse.
+- `runtime_mlx/test_inkling*.py` and `runtime_mlx/test_stacked_prompt_cache.py` cover Inkling kernels, stacked Metal 4 and speculative paths, flash-split routers, `K2V1` caches, `--codec latin`, EAGLE-2 drafting, and `PromptCache` reuse.
+- `tests/test_qwen4_*.py`, `tests/test_mistral5_*.py`, `tests/test_deepseek_v41_*.py`, `tests/test_cross_model_ttft_0811.py`, and `tests/test_server_compat_0810.py` cover Qwen4, Mistral 5 Nano, DeepSeek-V4.1, Metal 4 runners, last-layer prefill elision, native tool calling, prefix caching, and server compatibility.
 - `runtime_mlx/test_turbo4.py` verifies `turbo4-packed-1` manifest detection, tree topology compilation, SHA-256 verification, and Linux CUDA importability without `mlx`.
 - `runtime_mlx/test_server.py`, `runtime_mlx/test_sentinel.py`, and `runtime_mlx/test_cli_cuda.py` test `lamq serve` (parsing, OpenAI/Anthropic/Responses translation, HTTP layer), `runtime_mlx/sentinel.py` (telemetry taps, `LoRACartridgeBank`, fusion math, `lamq audit`), and CLI routing with no model weights.
 - `runtime_mlx/test_core.py` (after `python runtime_mlx/make_ref.py`, which writes 1.6 GB of reference tensors) and `runtime_mlx/test_trellis_gen.py` + `runtime_mlx/test_trellis.py` check `lamq.json` runtime math against the quantizer. `runtime_mlx/test_chat_browser.py` runs optional Playwright browser checks for `--ui`.
@@ -750,6 +763,16 @@ Justin Bennington's post [In Search of Perfection: aci-cpp vs. llama.cpp](https:
 | Gated DeltaNet prefill runs as fused, chunked kernels | `runtime_mlx/fast_q35.py` (16–37% faster Qwen3.8-27B prefill on M5 Max at 256–2,048 tokens) |
 | Long-context attention decoding splits the span across parallel reductions | `runtime_mlx/inkling/fast_kernels.py` (32- or 64-way splits on long spans) |
 
+### Ideas from tcondello/optimize-gpu
+
+[Tim C.](https://github.com/tcondello)'s [optimize-gpu](https://github.com/tcondello/optimize-gpu) repository implements a bare-metal Rust and persistent CUDA megakernel engine for Qwen3 and Inkling-2-Mini on an RTX 3080 over Thunderbolt. We tested two of its transferable ideas directly on Apple M5 Max against real packed checkpoints and shipped the one that delivered a verified end-to-end gain:
+
+| Idea from optimize-gpu | Where it is here |
+|---|---|
+| Skip final-layer post-KV attention readout and FFN/MoE work on non-final prompt tokens during target-only prefill | `runtime_mlx/qwen4/model.py` (skips Layer 39 readout and 256-expert MoE on intermediate chunks and trims the final chunk to one 128-row tile: 42–56% lower Layer 39 latency across 26/26 paired M5 Max trials, +3.05% end-to-end at 512 tokens [95% CI +0.26% to +5.94%] and +7.89% at 2,048 tokens, with 0.0 exact logit and cache difference) |
+
+We also benchmarked `optimize-gpu`'s startup weight folding for Inkling-2-Mini's DSpark Markov head (`W_shortlist @ markov_head.hidden_out`, reducing the sequential head dimension 9× from 2,304 to 256). On M5 Max, 8-bit folding cut standalone draft-forest latency by 11–13% with 7,296/7,296 exact target token parity, while end-to-end throughput stayed within paired noise because LookAtMyQuant's 32,768-token frequency shortlist already removes most of the full 200,058-row vocabulary-head bandwidth; we therefore kept the default MLX drafter unfolded to avoid extra complexity.
+
 ### Contributors
 
 | Contributor | Contribution |
@@ -762,3 +785,10 @@ Justin Bennington's post [In Search of Perfection: aci-cpp vs. llama.cpp](https:
 | [Dung Duc Huynh](https://github.com/jellydn) | Report of the Metal threadgroup crash on M1 Max |
 | [Max Ng](https://github.com/maxwindiff) | Inkling kernels that launch within M1 threadgroup limits |
 | [Amlandeep Bhadra](https://github.com/koko1123) | Browser chat page for `lamq serve` (`--ui`) |
+| [khalildh](https://github.com/khalildh) | CUDA Turing (`SM 75`) support in both Inkling engines, faster native Hadamard, and decode-once matvecs for DSpark checks (#16) |
+| [richovercash](https://github.com/richovercash) | 3× faster Inkling CUDA prefill (`matmul` RHT, `tf32x3` attention, `BLOCK_T=64`), Anthropic `system`-role handling, and lifting the 32K CUDA context cap (#18, #19) |
+| [bmfyfz](https://github.com/bmfyfz) | Batched multi-expert scheduling for split Qwen4 on Apple Silicon (adapted from #22) |
+| [Régis RIGAUD](https://github.com/TheCause) | Grouped MoE prompt processing through `packed_matmul` on Qwen4 CUDA (adapted from #26) |
+| [ogaude](https://github.com/ogaude) | Single-stage Qwen4 attention test above the split threshold (#28) |
+| [Hee Seung Yun](https://github.com/HenryYoon) | Optional resident cold-expert placement for split Qwen4 on CUDA (adapted from #31) |
+| [Leonardo Vilela Pereira](https://github.com/LeonardoVilela) | Report motivating prompt-chunk reuse in stacked Inkling MLX serving (#33) |
