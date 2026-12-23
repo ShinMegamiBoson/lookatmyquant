@@ -332,7 +332,7 @@ def load(
     codec: str = "full",
     global_kv: str | None = None,
     router_mode: str | None = None,
-    ple_ram_mb: float = 0.0,
+    ple_ram_mb: float | None = None,
     ple_table: str | Path | None = None,
     memory_preset: str | None = None,
     cache_mb: float | None = None,
@@ -373,7 +373,7 @@ def load(
             raise ValueError("--adapter is unavailable for stacked Inkling")
         if resolve_codec(codec) != "full":
             raise ValueError("--codec latin is unavailable for stacked Inkling")
-        if router_mode is not None or ple_ram_mb or ple_table is not None:
+        if router_mode is not None or ple_ram_mb is not None or ple_table is not None:
             raise ValueError("--router-mode, --ple-ram-mb and --ple-table require a Qwen4 model")
         pair = load_inkling_stacked(
             directory, memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
@@ -394,7 +394,7 @@ def load(
             directory,
             kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
             router_mode=router_mode,
-            ple_ram_mb=float(ple_ram_mb or 0.0),
+            ple_ram_mb=None if ple_ram_mb is None else float(ple_ram_mb),
             ple_table=ple_table,
         )
     else:
@@ -727,7 +727,7 @@ class Runtime:
         codec: str = "full",
         global_kv: str | None = None,
         router_mode: str | None = None,
-        ple_ram_mb: float = 0.0,
+        ple_ram_mb: float | None = None,
         ple_table: str | Path | None = None,
         memory_preset: str | None = None,
         cache_mb: float | None = None,
@@ -756,8 +756,6 @@ class Runtime:
             "cpu_cache_mb": cpu_cache_mb, "cpu_cold_compute": cpu_cold_compute, "head_topk": head_topk,
             "prefetch": prefetch,
         }
-        if fmt == "inkling-stacked-mac-v1" and drafter not in (None, False, "none"):
-            raise ValueError("--drafter is unavailable for stacked Inkling")
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
             raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
         if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
@@ -783,9 +781,9 @@ class Runtime:
 
         if fmt != "qwen4-packed-1" and drafter in (False, "none"):
             drafter = None
-        if drafter is not None and fmt not in ("opgraph-packed-1", "inkling2-packed", "qwen4-packed-1"):
+        if drafter is not None and fmt not in ("opgraph-packed-1", "inkling2-packed", "inkling-stacked-mac-v1", "qwen4-packed-1"):
             raise ValueError(
-                f"speculative drafting requires an opgraph-packed-1, inkling2-packed, or qwen4-packed-1 model, got {fmt}"
+                f"speculative drafting requires an opgraph-packed-1, inkling2-packed, inkling-stacked-mac-v1 or qwen4-packed-1 model, got {fmt}"
             )
         # Build the opgraph verifier from the unmodified gates before attaching adapters.
         build_block = fmt == "opgraph-packed-1" and drafter is not None
@@ -827,6 +825,17 @@ class Runtime:
 
         if drafter is None:
             return cls(m, tok, model_path=model_path, format_name=fmt, vision=vision, vision_mode=vision_mode)
+
+        if fmt == "inkling-stacked-mac-v1":
+            try:
+                if not m._fast:
+                    raise ValueError("--drafter requires a full-size stacked Inkling model")
+                drafter_path = resolve_path(drafter) if isinstance(drafter, (str, Path)) else None
+                draft = m.resolve_drafter(drafter_path or drafter)
+            except BaseException:
+                m.close()
+                raise
+            return cls(m, tok, drafter=draft, model_path=model_path, drafter_path=drafter_path, format_name=fmt)
 
         drafter_path = resolve_path(drafter)
         if fmt == "inkling2-packed":
@@ -1149,7 +1158,7 @@ class Runtime:
         if self.format == "inkling-stacked-mac-v1":
             from .inkling.stacked import stream_stacked
 
-            return stream_stacked(self.model, ids, top_k=top_k, seed=seed, prefill_chunk=prefill_chunk,
+            return stream_stacked(self.model, ids, top_k=top_k, seed=seed, drafter=drafter, prefill_chunk=prefill_chunk,
                                   max_thinking_tokens=max_thinking_tokens, **common)
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial

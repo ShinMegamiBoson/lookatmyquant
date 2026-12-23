@@ -17,16 +17,17 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+
 from runtime_cuda.inkling.stacked.prefill import GEMM_MIN_TOKENS, prefill_size
 from runtime_cuda.inkling.stacked.presets import resolve_stacked_preset
 from runtime_mlx.inkling import model as ink
+from runtime_mlx.inkling.drafter import DSparkDrafterMLX, resolve_drafter_files
 from runtime_mlx.inkling.fast_kernels import (
     DenseStage,
     build_fast_luts,
     gqa_relpos_sinks_sdpa_fast,
 )
 from runtime_mlx.inkling.generate import PromptCache
-from runtime_mlx.runtime import prefill_checkpoints
 from runtime_mlx.inkling.k2v1_disk import TOKEN_RECORD_BYTES
 from runtime_mlx.inkling.k2v1_kernels import (
     gqa_k2v1_lru_sdpa_fast,
@@ -39,7 +40,10 @@ from runtime_mlx.inkling.kernels import (
     rht_apply_out,
     trellis_dense_matmul,
 )
+from runtime_mlx.runtime import prefill_checkpoints
 
+from .native_m4 import get_runner
+from .rtr0p5_metal import paired_base_table
 from .stacked_components import (
     StackedConditionalMoE,
     StackedConditionalStore,
@@ -142,6 +146,7 @@ class StackedCache(ink.Inkling2Cache):
 
     def __init__(self, cfg):
         super().__init__(cfg)
+        self.match_tree_decode = cfg.global_kv_mode == "fp16"
         # The release Q8 codec uses fixed 8x128 records, even in small tests.
         if cfg.global_kv_mode in ("k2v1", "k2v1_disk"):
             if cfg.num_key_value_heads > 8 or cfg.head_dim > 128:
@@ -151,11 +156,40 @@ class StackedCache(ink.Inkling2Cache):
             self._fast = True
         self.slab_bytes_read = 0
 
+    _native = None
+
+    def sync_native(self):
+        if self._native is not None:
+            self._native.sync()
+
+    # Reading either array family from MLX transfers ownership of the cache
+    # back to MLX. Lengths stay current even while Metal owns the buffers.
+    @property
+    def kv_f16(self):
+        self.sync_native()
+        return self._kv_f16
+
+    @kv_f16.setter
+    def kv_f16(self, value):
+        self._kv_f16 = value
+
+    @property
+    def conv_states(self):
+        self.sync_native()
+        return self._conv_states
+
+    @conv_states.setter
+    def conv_states(self, value):
+        self._conv_states = value
+
+    def close(self):
+        if self._native is not None:
+            self._native.sync(discard=True)
+        super().close()
+
     def clone(self) -> StackedCache:
-        # The base clone copies all state but constructs an Inkling2Cache.
-        copy = super().clone()
-        copy.__class__ = type(self)
-        return copy
+        self.sync_native()
+        return super().clone()
 
     def update_kv_f16(self, slot, kv_f16, is_sliding, **kwargs):
         result = super().update_kv_f16(slot, kv_f16, is_sliding, **kwargs)
@@ -285,9 +319,10 @@ class StackedCache(ink.Inkling2Cache):
 
     def _disk_attention(self, slot, dslot, q, rel, proj, q_in, sink_w, length):
         t = q.shape[0]
-        pt, sw = proj.T.astype(mx.float16), sink_w.astype(mx.float16)
         if t > 8:
-            return self.disk_prefill(dslot, q, rel, pt, q_in, sw, length, self.seq_len)[None]
+            return self.disk_prefill(
+                dslot, q, rel, proj.T.astype(mx.float16), q_in, sink_w.astype(mx.float16), length, self.seq_len,
+            )[None]
         k, ks = self.kv_k_u8[slot], self.kv_k_sc[slot]
         v, vs = self.kv_v_u8[slot], self.kv_v_sc[slot]
         cap = self.kv_cap[slot]
@@ -296,7 +331,11 @@ class StackedCache(ink.Inkling2Cache):
             top = min(self.prefetch_topk, dslot.lru_slots - dslot.recent_protect - dslot.n_sinks)
             ids = mx.argpartition(-scores, top - 1)[:top]
             dslot.start_prefetch(np.asarray(ids, dtype=np.int32), cur_len=length)
-            dslot.finish_prefetch()
+        pt, sw = proj.T.astype(mx.float16), sink_w.astype(mx.float16)
+        if length > dslot.lru_slots:
+            # Let the projection conversions run while the selected rows load.
+            mx.async_eval(pt, sw)
+        # get_mlx_lru is the single read barrier for pending rows.
         buf, sc, pos, lookup, count = dslot.get_mlx_lru()
         return gqa_k2v1_lru_sdpa_fast(
             q,
@@ -609,18 +648,20 @@ class StackedPromptCache(PromptCache):
         conv = sum(x.nbytes for row in cache.conv_states for x in row if x is not None)
         return mx.get_active_memory() + cache.kv_bytes() + conv <= budget
 
-    def _snapshot(self, tokens, cache, *, shared=False):
+    def _snapshot(self, tokens, cache, *, shared=False, drafter=None):
         # Evict before cloning to avoid holding an extra snapshot at peak.
         while len(self) >= self.max_entries or not self._fits(cache):
             if not self._entries:
                 return
             oldest = min(range(len(self)), key=lambda i: self._entries[i]["used"])
             self._entries.pop(oldest)["cache"].close()
-        self._checkpoint(tokens, cache, drafter=None, shared=shared)
+        self._checkpoint(tokens, cache, drafter, shared=shared)
 
-    def prefill(self, model, prompt_ids, *, prefill_chunk=None, checkpoint_prefix=None):
+    def prefill(self, model, prompt_ids, *, prefill_chunk=None, checkpoint_prefix=None, drafter=None):
         ids = list(prompt_ids)
         self.validate_mode(model.cfg.global_kv_mode)
+        if isinstance(drafter, (str, Path)):
+            drafter = model.resolve_drafter(drafter)
         chunk = model._prefill_size(len(ids), prefill_chunk)
         # MLX stream handles belong to the creating thread. The server runs
         # requests on one worker, and independent callers must not share them.
@@ -629,13 +670,13 @@ class StackedPromptCache(PromptCache):
         # Small prompts clamp the effective chunk to their own length. The
         # explicit header boundary is independent of that length.
         policy = ("header", prefill_chunk) if checkpoint_prefix else chunk
-        owner = (model, threading.current_thread(), model.gate_kind, model.gate_value, policy)
+        owner = (model, threading.current_thread(), model.gate_kind, model.gate_value, policy, drafter)
         with self._lock:
             eligible = self.max_entries > 0 and (checkpoint_prefix is not None or len(ids) > chunk)
             if eligible and self._owner != owner:
                 self.clear()
                 self._owner = owner
-            hit = self._match(ids, drafting=False) if eligible else None
+            hit = self._match(ids, drafting=drafter is not None) if eligible else None
             if hit is None:
                 cache = model.make_cache()
             elif (not self._fits(hit["cache"]) or
@@ -650,8 +691,13 @@ class StackedPromptCache(PromptCache):
                 cache = hit["cache"].clone()
             reused = cache.seq_len
             try:
+                if drafter is not None:
+                    if hit is None:
+                        drafter.reset()
+                    else:
+                        drafter.restore_context(hit["drafter"])
                 logits = model._last(ids, cache, prefill_chunk=chunk, prompt_cache=self,
-                                     checkpoint_prefix=checkpoint_prefix)
+                                     checkpoint_prefix=checkpoint_prefix, drafter=drafter)
             except BaseException:
                 cache.close()
                 raise
@@ -676,6 +722,7 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         head_cache_bytes=StackedTwoStageLMHead.DEFAULT_CACHE_BYTES,
         head_topk: int | None = None,
         prefetch=True,
+        drafter: DSparkDrafterMLX | str | Path | None = None,
     ):
         root = self.packed_dir = Path(bundle)
         manifest = self.manifest = json.loads((root / "manifest.json").read_text())
@@ -685,10 +732,13 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         self._fast = bool(cfg.use_fast_metal)
         self.split = None
         self.l18_memory = None
+        self._native = self._native_error = None
         self._old_cache_limit = mx.set_cache_limit(24_000_000)
         try:
             self._load(root, manifest, cfg, hot_fraction, cache_bytes, head_cache_bytes, head_topk, prefetch)
             self.set_gate(gate_kind, gate_value)
+            self._drafter_path = self._loaded_drafter = None
+            self.drafter = self.resolve_drafter(drafter)
             gc.collect()
             mx.clear_cache()
         except BaseException:
@@ -700,6 +750,7 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         self.fast_luts = build_fast_luts(luts) if self._fast else None
         if self.fast_luts:
             luts["rtr2_g2"] = self.fast_luts["rtr2_g2"]
+            luts["rtr0p5_g2"] = paired_base_table(luts["rtr0p5"])
         st = _load_steering(root / manifest["steering_file"])
         self.final_in_q = st["model.final_input.query"]
         self.final_norm_w = st["model.norm.weight"]
@@ -776,6 +827,21 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         mx.eval(list(tensors.values()))
         self.spine_bytes = sum(a.nbytes for a in tensors.values())
 
+    def resolve_drafter(self, drafter):
+        if drafter is None:
+            return None
+        if isinstance(drafter, (str, Path)):
+            path = Path(drafter).expanduser().resolve()
+            if path != self._drafter_path:
+                weights, config = resolve_drafter_files(path, self.packed_dir / "config.json")
+                self._loaded_drafter = DSparkDrafterMLX(weights, config)
+                self._drafter_path = path
+            drafter = self._loaded_drafter
+        if (getattr(drafter, "hidden_size", None) != self.cfg.hidden_size or not drafter.target_layer_ids
+                or any(i < 0 or i > self.cfg.total_visits for i in drafter.target_layer_ids)):
+            raise ValueError("--drafter hidden size or target taps do not match stacked Inkling")
+        return drafter
+
     def set_gate(self, kind, value=0):
         if kind not in ("threshold", "energy", "fixed", "base_only") or not np.isfinite(value):
             raise ValueError("invalid gate")
@@ -783,6 +849,9 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
             raise ValueError("energy fraction must be between zero and one")
         if kind == "fixed" and (value != int(value) or not 0 <= value <= self.cfg.num_experts_per_tok):
             raise ValueError("fixed gate requires an integer number of active experts")
+        if self._native is not None:
+            self._native.close()
+            self._native = None
         self.gate_kind, self.gate_value = kind, float(value)
         for layer in self.layers:
             layer.moe.set_gate(kind, value)
@@ -793,12 +862,16 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
     def close(self):
         if self._old_cache_limit is None:
             return
+        if self._native is not None:
+            self._native.close()
+            self._native = None
         # A context manager's target can stay in scope after exiting. Drop the
         # large weight owners now instead of waiting for that name to disappear.
         if hasattr(self, "embed"):
             self.embed.close()
         if hasattr(self, "layers"):
             self.layers.clear()
+        self.drafter = self._loaded_drafter = self._drafter_path = None
         for attr in ("lm_head", "store"):
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -820,7 +893,7 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
         return prefill_size(prefill_chunk, length, default)
 
     def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None, prompt_cache=None,
-              checkpoint_prefix=None):
+              checkpoint_prefix=None, drafter=None):
         chunk = self._prefill_size(len(ids), prefill_chunk)
         first = cache.seq_len if prompt_cache is not None else 0
         # Retain freed matrix and activation buffers for the next expert.
@@ -837,11 +910,16 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
             while start < len(ids):
                 end = min(start + chunk, checkpoints[0] if checkpoints else len(ids))
                 last = end == len(ids)
-                taps = (self.cfg.total_visits,) if last and with_hidden else ()
+                taps = drafter.target_layer_ids if drafter is not None else ()
+                if last and with_hidden and self.cfg.total_visits not in taps:
+                    taps = (*taps, self.cfg.total_visits)
                 try:
                     result = self._forward_core(
                         ids[start:end], cache, skip_logits=not last, tap_visits=taps
                     )
+                    if drafter is not None:
+                        drafter.push_context(result[2][:, :len(drafter.target_layer_ids)], start)
+                        mx.async_eval(drafter.f_rnn, drafter.ctx_k, drafter.ctx_v)
                     if chunk > 1:
                         # Prefill attention reads Q8. Materialize the otherwise
                         # lazy K2V1 writes now so they cannot retain FP16 history.
@@ -857,35 +935,33 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
                     self.store.finish_token()
                 if checkpoints and end == checkpoints[0]:
                     checkpoints.pop(0)
-                    prompt_cache._snapshot(ids[:end], cache, shared=end == checkpoint_prefix)
+                    prompt_cache._snapshot(ids[:end], cache, shared=end == checkpoint_prefix, drafter=drafter)
                 start = end
         finally:
             if old is not None:
                 mx.set_cache_limit(old)
         logits = result[0][0, -1]
-        return (logits, result[2][-1, 0]) if with_hidden else logits
+        return (logits, result[2][-1, taps.index(self.cfg.total_visits)]) if with_hidden else logits
 
     def prefill(self, ids, cache, prefill_chunk: int | None = None):
         return self._last(ids, cache, prefill_chunk=prefill_chunk)
 
     def decode_step(self, token_id, cache):
+        runner = get_runner(self, cache, 1)
+        if runner is not None:
+            logits, _ = runner.step([int(token_id)], cache, None, (), greedy=False)
+            return logits[0]
         return self._last([int(token_id)], cache)
 
-    def generate(self, prompt_ids, max_new_tokens, *, eos_token_id=None):
+    def generate(self, prompt_ids, max_new_tokens, *, eos_token_id=None, drafter=None, copy_only=False):
         """Yield greedy token IDs. The first token comes from prefill."""
         if max_new_tokens <= 0:
             return
-        cache = self.make_cache()
-        try:
-            logits = self.prefill(prompt_ids, cache)
-            for i in range(max_new_tokens):
-                token = int(mx.argmax(logits).item())
-                yield token
-                if token == eos_token_id or i + 1 == max_new_tokens:
-                    break
-                logits = self.decode_step(token, cache)
-        finally:
-            cache.close()
+        eos = () if eos_token_id is None else (eos_token_id,)
+        for chunk in stream_stacked(
+            self, prompt_ids, max_tokens=max_new_tokens, eos_ids=eos, drafter=drafter, copy_only=copy_only,
+        ):
+            yield from chunk
 
     def memory_report(self, cache=None):
         s = self.store
@@ -980,9 +1056,10 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
 
 
 def load_inkling_stacked(path, *, memory_preset=None, cache_mb=None, hot_fraction=None,
-                         head_topk=None, prefetch=True, global_kv_mode=None):
+                         head_topk=None, prefetch=True, global_kv_mode=None, drafter=None):
     """Load the packed model and the same streaming tokenizer as standard Inkling."""
     from mlx_lm.utils import load_tokenizer
+
     from runtime_cuda.inkling.stacked.tokenizer import ensure_chat_template
 
     path = Path(path)
@@ -996,7 +1073,7 @@ def load_inkling_stacked(path, *, memory_preset=None, cache_mb=None, hot_fractio
     model = Inkling2StackedMLX(
         path, hot_fraction=preset["hot_fraction"], cache_bytes=preset["cache_bytes"],
         gate_kind=preset["gate_kind"], gate_value=preset["gate_value"], kv_mode=global_kv_mode,
-        head_topk=preset["head_topk"], prefetch=preset["prefetch"],
+        head_topk=preset["head_topk"], prefetch=preset["prefetch"], drafter=drafter,
     )
     model.active_memory_preset = preset["preset"]
     return model, tokenizer
@@ -1016,10 +1093,19 @@ def stream_stacked(
     max_thinking_tokens=None, stats_out=None, prefill_chunk: int | None = None,
     prompt_cache: StackedPromptCache | None = None,
     checkpoint_prefix: int | None = None,
+    drafter: DSparkDrafterMLX | str | Path | None = None,
+    copy_only: bool = False, max_tree_tokens: int | None = None,
 ) -> Iterator[list[int]]:
-    """Yield raw tokens, including EOS, while retaining the model's warm expert cache."""
+    """Yield raw tokens, including EOS, while retaining the model's warm expert cache.
+
+    A drafter enables adaptive EAGLE-2 plus suffix copy. Use copy_only to
+    check repeated text without loading a proposal model. Non-FP16 caches
+    and small reference geometries retain serial verification.
+    """
     from runtime_mlx.inkling.generate import FORCED_THINK_EXIT, _ThinkCapState
     from runtime_mlx.qwen4.model import _sample_next_mx
+
+    from .speculative import StackedSpeculator
 
     if not len(prompt_ids):
         raise ValueError("prompt must contain at least one token")
@@ -1029,47 +1115,87 @@ def stream_stacked(
         raise ValueError("max_tokens must be an integer")
     if max_tokens <= 0:
         return
+    if max_tree_tokens is not None and (type(max_tree_tokens) is not int or not 1 <= max_tree_tokens <= 16):
+        raise ValueError("max_tree_tokens must be an integer from 1 to 16")
+    drafting = model._fast and model.cfg.global_kv_mode == "fp16" and max_tree_tokens != 1
+    if not drafting or copy_only:
+        drafter = None
+    elif drafter is None:
+        drafter = model.drafter
+    else:
+        drafter = model.resolve_drafter(drafter)
     eos = set(eos_ids)
     cap = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     forced = iter(())
     key = mx.random.key(seed & ((1 << 64) - 1)) if temp and seed is not None else None
     if stats_out is not None:
         disk, hits, requests = _stream_counts(model)
+        runner = getattr(model, "_native", None)
+        native_start = runner.steps if runner is not None else 0
+        gpu_start = runner.gpu_seconds if runner is not None else 0.0
     emitted = 0
     prompt_s = rounds_s = 0.0
     cache = None
     reused = 0
+    spec = None
+
+    def draw(logits, greedy_choice=None):
+        nonlocal key, forced
+        token = next(forced, None)
+        if token is None:
+            token = greedy_choice
+        if token is None:
+            subkey = None
+            if key is not None:
+                key, subkey = mx.random.split(key)
+            token = _sample_next_mx(logits, temp, top_p, top_k, key=subkey)
+        if cap is not None and cap.step(token, eos):
+            forced = iter(FORCED_THINK_EXIT)
+        return token
+
     try:
         start = time.perf_counter()
+        if drafting and (drafter is not None or copy_only):
+            spec = StackedSpeculator(model, drafter, prompt_ids, max_tree_tokens)
         if prompt_cache is not None and prompt_cache.max_entries > 0:
-            logits, cache, reused = prompt_cache.prefill(model, prompt_ids, prefill_chunk=prefill_chunk,
-                                                        checkpoint_prefix=checkpoint_prefix)
+            logits, cache, reused = prompt_cache.prefill(
+                model, prompt_ids, prefill_chunk=prefill_chunk, checkpoint_prefix=checkpoint_prefix, drafter=drafter,
+            )
         else:
             cache = model.make_cache()
-            logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
-        while True:
-            token = next(forced, None)
-            if token is None:
-                draw = None
-                if key is not None:
-                    key, draw = mx.random.split(key)
-                token = _sample_next_mx(logits, temp, top_p, top_k, key=draw)
-            if cap is not None and cap.step(token, eos):
-                forced = iter(FORCED_THINK_EXIT)
-            if emitted == 0:
-                prompt_s = time.perf_counter() - start
+            if drafter is not None:
+                drafter.reset()
+                logits = model._last(prompt_ids, cache, prefill_chunk=prefill_chunk, drafter=drafter)
             else:
-                rounds_s += time.perf_counter() - start
-            emitted += 1
-            yield [token]
-            if emitted == max_tokens or token in eos:
-                break
+                logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
+        token = draw(logits)
+        if spec is not None:
+            spec.copy.ingest([token])
+        prompt_s = time.perf_counter() - start
+        emitted = 1
+        yield [token]
+        while emitted < max_tokens and token not in eos:
             start = time.perf_counter()
-            logits = model.decode_step(token, cache)
+            if spec is None:
+                runner = get_runner(model, cache, 1) if temp == 0 else None
+                if runner is None:
+                    chunk = [draw(model.decode_step(token, cache))]
+                else:
+                    choices, _ = runner.step([token], cache, None, (), greedy=True)
+                    chunk = [draw(None, choices[0])]
+            else:
+                chunk = spec.step(token, cache, max_tokens - emitted, draw, eos, temp == 0, forced=cap is not None)
+            rounds_s += time.perf_counter() - start
+            emitted += len(chunk)
+            token = chunk[-1]
+            yield chunk
     finally:
         if cache is not None:
             cache.close()
         if stats_out is not None:
+            if getattr(model, "_native", None) is not None:
+                stats_out["native_m4_steps"] = model._native.steps - native_start
+                stats_out["native_m4_gpu_s"] = model._native.gpu_seconds - gpu_start
             end_disk, end_hits, end_requests = _stream_counts(model)
             stats_out.update(
                 global_kv_mode=model.cfg.global_kv_mode,
@@ -1080,3 +1206,9 @@ def stream_stacked(
                 ssd_mb_per_tok=(end_disk - disk) / max(1, emitted) / 1e6,
                 l1_hit_rate=(end_hits - hits) / max(1, end_requests - requests),
             )
+            if spec is not None:
+                stats_out.update(
+                    mode="copy" if copy_only else "dspark_eagle2", rounds=spec.rounds,
+                    tokens_per_check=(emitted - 1) / max(1, spec.rounds), verified_nodes=spec.nodes,
+                    ngram_rounds=spec.copies, ngram_accepted=spec.copied, branch_hits=spec.branches,
+                )

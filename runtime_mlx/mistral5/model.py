@@ -703,18 +703,20 @@ class _Bank:
         active, jobs = self.cache.prefetch(
             i, self.fds[i], self.sizes[i], sequence, self.file_offsets.get(i)
         )
+        # Give MLX the final descriptor shape directly. A lazy reshape
+        # here would add another operation between the ID fence and mix.
         if self.mixed:
             # Per-route descriptors point into one stable allocation, including
             # duplicate routes. No packed gather or per-record Metal allocations.
             positions = [_blocks(self.cache.offsets[i, e]) for e in sequence]
             rates = [self.rates[i][e] for e in sequence]
             return (
-                mx.array(positions, mx.uint32).reshape(ids.shape),
+                mx.array(np.asarray(positions, np.uint32).reshape(ids.shape)),
                 mx.array(rates, mx.uint8),
             ), jobs
         if offsets:
             positions = [self.cache.offsets[i, e] for e in sequence]
-            return mx.array(positions, mx.uint64).reshape(ids.shape), jobs
+            return mx.array(np.asarray(positions, np.uint64).reshape(ids.shape)), jobs
         return self.cache.records(i, active), jobs
 
 
@@ -725,15 +727,23 @@ class ModelState:
     journal: dict | None = None
     cursor: mx.array | None = None
     mixer_chunk: int = MIXER_CHUNK
+    _bindings: object | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _frames: list | None = field(default=None, init=False, repr=False, compare=False)
 
     def check_batch(self, batch):
         if self.cache and next(iter(self.cache.values())).shape[0] != batch:
             raise ValueError("batch size does not match decoder state")
 
     def snapshot(self):
-        # Cache writes replace immutable arrays. A shallow fork also rolls
-        # back GDP without retaining a history of all recurrent states.
+        # Neither fork can append to a shared DSA allocation. A subsequent
+        # native write detaches the live prefix once. GDP stays immutable.
+        self._bindings = None
         return ModelState(self.position, self.cache.copy())
+
+    fork_for_cache = snapshot
+    __copy__ = snapshot
 
     def append(self, name, x, fp8=False, block=128):
         def store(key, data):
@@ -1076,6 +1086,7 @@ class _Decoder(_Linears):
         )
 
     def run(self, x, state):
+        state._bindings = state._frames = None
         t = x.shape[1]
         if self.bank.cache is not None:
             try:
@@ -1223,6 +1234,7 @@ class _Decoder(_Linears):
         return self._read_norm(streams, "wide_residual_readout", "norm")
 
     def draft_step(self, embeddings, hidden, state):
+        state._bindings = state._frames = None
         state.check_batch(embeddings.shape[0])
         t = embeddings.shape[1]
         if embeddings.shape[0] * t > 4 or not self._can_compile(t, state):
@@ -1502,6 +1514,8 @@ class M5RuntimeMLX:
             stack.callback(mx.set_cache_limit, previous)
             self.cache_paths = [root]
             self._embeddings = OrderedDict()
+            self.embed_gpu = None
+            self._native_m4 = self._native_m4_error = None
             self.fd = _open(stack, root / "embed_bf16/embed.bin")
             if os.fstat(self.fd).st_size != c.vocab_size * c.dim * 2:
                 raise ValueError("wrong BF16 embedding table size")
@@ -1541,26 +1555,12 @@ class M5RuntimeMLX:
             start = i + 1
         return rows
 
-    def embed(self, ids):
-        ids = np.asarray(ids, dtype=np.int64)
+    def _embedding_rows(self, ids, tokens=None):
         cache = self._embeddings
-        if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
-            token = int(ids.item())
-            if token in cache:
-                cache.move_to_end(token)
-            else:
-                cache.update(self._read_rows([token]))
-                if len(cache) > 4096:
-                    cache.popitem(last=False)
-            return (
-                mx.array(np.frombuffer(cache[token], np.uint16))
-                .view(mx.bfloat16)
-                .reshape(*ids.shape, self.config.dim)
-            )
-        unique, inverse = np.unique(ids, return_inverse=True)
-        if not unique.size or unique[0] < 0 or unique[-1] >= self.config.vocab_size:
+        if tokens is None:
+            tokens = sorted(set(ids.ravel().tolist()))
+        if not tokens or tokens[0] < 0 or tokens[-1] >= self.config.vocab_size:
             raise ValueError("invalid token IDs")
-        tokens = unique.tolist()
         rows = {i: cache[i] for i in tokens if i in cache}
         misses = [i for i in tokens if i not in rows]
         if self.cache is not None and len(misses) >= 64:
@@ -1576,6 +1576,21 @@ class M5RuntimeMLX:
             cache.move_to_end(i)
             if len(cache) > 4096:
                 cache.popitem(last=False)
+        return rows
+
+    def _embedding_bytes(self, ids):
+        rows = self._embedding_rows(ids)
+        return b"".join(rows[i] for i in ids.flat)
+
+    def embed(self, ids):
+        ids = np.asarray(ids, dtype=np.int64)
+        if ids.size <= 4:
+            raw = self._embedding_bytes(ids)
+            row = np.frombuffer(raw, np.uint16).reshape(*ids.shape, self.config.dim)
+            return mx.view(mx.array(row), mx.bfloat16, stream=mx.cpu)
+        unique, inverse = np.unique(ids, return_inverse=True)
+        tokens = unique.tolist()
+        rows = self._embedding_rows(ids, tokens)
         raw = b"".join(rows[i] for i in tokens)
         data = (
             mx.array(np.frombuffer(raw, np.uint16))
@@ -1583,6 +1598,36 @@ class M5RuntimeMLX:
             .reshape(len(unique), -1)
         )
         return data[mx.array(inverse.reshape(ids.shape), mx.int32)]
+
+    def _gpu_embeddings(self):
+        """Load directly into one shared allocation, only for resident drafting."""
+        if self.cache is not None or mx.default_device() != mx.gpu:
+            return None
+        if self.embed_gpu is None:
+            c = self.config
+            budget = mx.device_info().get("max_recommended_working_set_size", 0)
+            spare = budget - mx.get_active_memory() - mx.get_cache_memory()
+            if spare < c.vocab_size * c.dim * 2 + (2 << 30):
+                return None
+            try:
+                table = mx.empty((c.vocab_size, c.dim), mx.uint16)
+                mx.eval(table)
+                _read_into(self.fd, 0, table)
+                self.embed_gpu = mx.view(table, mx.bfloat16, stream=mx.cpu)
+            except (MemoryError, RuntimeError, OSError, EOFError):
+                return None
+        return self.embed_gpu
+
+    def _forward(self, ids, state, *, greedy=False):
+        from . import native_m4
+
+        ids = np.asarray(ids, dtype=np.int64)
+        result = native_m4.try_step(self, ids, state, greedy=greedy)
+        if result is not None:
+            return result
+        h = self.target.run(self.embed(ids), state)
+        logits = self.logits(h)
+        return h, mx.argmax(logits, axis=-1) if greedy else logits
 
     def logits(self, hidden):
         return self.target.linear(hidden.astype(mx.float32), "output")
@@ -1629,6 +1674,15 @@ class M5RuntimeMLX:
             raise ValueError("context capacity exceeded")
         chunks = []
         for start, end in spans:
+            if (
+                not hidden_only
+                and end - start <= 4
+                and (not last_only or (end == ids.shape[1] and end - start == 1))
+            ):
+                _, out = self._forward(ids[:, start:end], state)
+                mx.eval(out, state.cache)
+                chunks.append(out)
+                continue
             h = self.target.run(self.embed(ids[:, start:end]), state)
             if last_only and end < ids.shape[1]:
                 continue
@@ -1651,15 +1705,77 @@ class M5RuntimeMLX:
         if self.mtp is None:
             raise ValueError("load a draft companion first")
         state = state or ModelState()
-        token = int(first_token)
-        tokens = []
-        for _ in range(self.config.mtp_depth if depth is None else depth):
-            hidden = self.mtp.draft_step(self.embed([[token]]), hidden, state)
-            token = mx.argmax(self.logits(hidden)).item()
-            tokens.append(token)
+        steps = self.config.mtp_depth if depth is None else depth
+        if steps <= 0:
+            return [], state
+        tokens, _, _ = self._draft_block(
+            hidden, int(first_token), state, steps, 0.0, 0.0, 1.0, 0, None
+        )
         return tokens, state
 
-    def _verify(self, ids, state):
+    def _draft_block(
+        self, h, token, state, depth, temp, min_p, top_p, top_k, eos_id, repair=None
+    ):
+        from . import native_m4
+
+        if not 0 <= token < self.config.vocab_size:
+            raise ValueError("invalid token IDs")
+        table = self._gpu_embeddings()
+        start = state.position + (len(repair[0]) if repair else 0)
+        if table is not None and not temp:
+            result = native_m4.try_draft(self, h, token, state, depth, repair)
+            if result is not None:
+                guesses, logits = result
+                if eos_id in guesses:
+                    count = guesses.index(eos_id) + 1
+                    state.position = start + count
+                    return guesses[:count], [], logits[:, :count]
+                return guesses, [], logits
+
+        if repair:
+            ids = [repair[0]]
+            x = self.embed(ids) if table is None else table[mx.array(ids, mx.int32)]
+            self.mtp.draft_step(x, repair[1], state)
+        choices, proposals, rows, keys = [], [], [], []
+        if table is not None:
+            token = mx.array(token, mx.int32)
+        for _ in range(depth):
+            x = self.embed([[token]]) if table is None else table[token.reshape(1, 1)]
+            h = self.mtp.draft_step(x, h, state)
+            logits = self.logits(h)
+            choice, dist = _pick(logits[0, 0], temp, min_p, top_p, top_k)
+            rows.append(logits)
+            if temp:
+                proposals.append(dist)
+                if eos_id is not None:
+                    keys.append(mx.random.state[0])
+            if table is None:
+                mx.eval(choice, state.cache)
+                token = int(choice.item())
+                choices.append(token)
+                if token == eos_id:
+                    break
+            else:
+                token = choice
+                choices.append(choice)
+        if table is not None:
+            tokens = mx.stack(choices)
+            mx.eval(tokens, state.cache)
+            choices = tokens.tolist()
+            if eos_id in choices:
+                count = choices.index(eos_id) + 1
+                if temp and count < len(choices):
+                    # Discard random draws beyond the first end token.
+                    mx.random.state[0][:] = keys[count - 1]
+                state.position = start + count
+                choices, proposals, rows = (
+                    choices[:count],
+                    proposals[:count],
+                    rows[:count],
+                )
+        return choices, proposals, mx.concatenate(rows, axis=1)
+
+    def _verify(self, ids, state, *, with_logits=False, greedy=False, consume=False):
         c = self.config
         save = (c.key_dim, c.value_dim, c.kernel, c.norm_eps, c.decay_floor) == (
             128,
@@ -1668,11 +1784,15 @@ class M5RuntimeMLX:
             1e-5,
             None,
         )
-        work = state.snapshot()
+        # Generation owns the working state and commits at least one row.
+        # Do not force a copy-on-write detach on every verification block.
+        work = state if consume and save else state.snapshot()
         if save:
             work.journal = {}
-        h = self.target.run(self.embed([ids]), work)
-        return h, work
+        if with_logits or greedy:
+            h, scores = self._forward([ids], work, greedy=greedy)
+            return h, work, scores
+        return self.target.run(self.embed([ids]), work), work
 
     def _commit(self, state, work, candidates, count, h):
         if count != len(candidates):
@@ -1681,9 +1801,20 @@ class M5RuntimeMLX:
                 return h, state
             # The DSA caches are append-only. Rewind their logical end,
             # and choose the GDP state and convolution window from that step.
-            work.position = state.position + count
-            for name, history in work.journal.items():
-                work.cache[name] = history[count - 1]
+            work.position -= len(candidates) - count
+            if work._frames is None or work._bindings is None:
+                for name, history in work.journal.items():
+                    work.cache[name] = history[count - 1]
+            else:
+                frame = work._frames[count - 1]
+                # A partial commit selects different addresses from those
+                # staged for a full-width continuation.
+                work._bindings = work._bindings._replace(
+                    views=work._bindings.views | frame, ticket=None
+                )
+                for name, binding in frame.items():
+                    work.cache[name] = binding.value
+        work._frames = None
         work.journal = None
         return h[:, :count], work
 
@@ -1726,7 +1857,7 @@ class M5RuntimeMLX:
         if snapshot is None:
             state, draft, last = ModelState(), ModelState(), None
         else:
-            state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
+            state, draft = snapshot.target, snapshot.draft
             last = snapshot.hidden
         features = self.image_prompt(prompt, image) if image is not None else None
         state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
@@ -1750,9 +1881,7 @@ class M5RuntimeMLX:
             last = mx.array(h[:, -1:])
             mx.eval(last, state.cache, draft.cache)
             if prompt_cache is not None and end in (checkpoint, len(prompt)):
-                prompt_cache.store(
-                    prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
-                )
+                prompt_cache.store(prompt[:end], Prefix(state, last, draft))
         return last, state, draft, cached
 
     def generate(
@@ -1805,44 +1934,52 @@ class M5RuntimeMLX:
         stats.generated = 1
         remaining -= 1
         yield token
+        repair = None
         while remaining and token != eos_id:
             start = time.perf_counter()
             if not use_mtp or remaining == 1:
                 # Single fence after the selected token AND the updated cache.
-                h = self.target.run(self.embed([[token]]), state)
-                choice, _ = _pick(self.logits(h), temp, min_p, top_p, top_k)
-                mx.eval(choice, state.cache)
+                h, choice = self._forward([[token]], state, greedy=not temp)
+                if temp:
+                    choice, _ = _pick(choice, temp, min_p, top_p, top_k)
+                if not isinstance(choice, np.ndarray):
+                    mx.eval(choice, state.cache)
                 produced = [int(choice.item())]
             else:
                 depth = min(remaining - 1, self.config.mtp_depth)
-                mark = draft_state.position
-                guesses, proposal = [], []
-                z = h
-                for _ in range(depth):
-                    previous = guesses[-1] if guesses else token
-                    z = self.mtp.draft_step(self.embed([[previous]]), z, draft_state)
-                    choice, dist = _pick(self.logits(z)[0, 0], temp, min_p, top_p, top_k)
-                    mx.eval(choice, draft_state.cache)
-                    guesses.append(int(choice.item()))
-                    if temp:
-                        proposal.append(dist)
-                    if guesses[-1] == eos_id:
-                        break
+                mark = draft_state.position + (len(repair[0]) if repair else 0)
+                guesses, proposal, _ = self._draft_block(
+                    h,
+                    token,
+                    draft_state,
+                    depth,
+                    temp,
+                    min_p,
+                    top_p,
+                    top_k,
+                    eos_id,
+                    repair,
+                )
                 depth = len(guesses)
                 candidates = [token, *guesses]
-                check, work = self._verify(candidates, state)
-                logits = self.logits(check)[0]
+                check, work, scores = self._verify(
+                    candidates,
+                    state,
+                    with_logits=bool(temp),
+                    greedy=not temp,
+                    consume=True,
+                )
                 if not temp:
-                    winners = mx.argmax(logits, axis=-1)
-                    mx.eval(winners, work.cache)
-                    predictions = winners.tolist()
+                    if not isinstance(scores, np.ndarray):
+                        mx.eval(scores, work.cache)
+                    predictions = scores.tolist()[0]
                     accepted = next(
                         (i for i, g in enumerate(guesses) if g != predictions[i]), depth
                     )
                     bonus = predictions[accepted]
                 else:
                     count, choice = verify_proposals(
-                        probabilities(logits, temp, min_p, top_p, top_k),
+                        probabilities(scores[0], temp, min_p, top_p, top_k),
                         mx.stack(proposal),
                         guesses,
                         mx.random.uniform(shape=(depth,)),
@@ -1858,12 +1995,9 @@ class M5RuntimeMLX:
                 # Root used the true preceding hidden state. Replace later
                 # draft entries with accepted tokens and true target states.
                 draft_state.position = mark + 1
-                if accepted:
-                    self.mtp.draft_step(
-                        self.embed([guesses[:accepted]]),
-                        check[:, :accepted],
-                        draft_state,
-                    )
+                # Defer correction until there is a next block. Metal 4
+                # encodes it with the next proposals in one submission.
+                repair = (guesses[:accepted], check[:, :accepted]) if accepted else None
                 h = check[:, -1:]
                 produced = guesses[:accepted] + [bonus]
             stats.decode_seconds += time.perf_counter() - start
@@ -1881,6 +2015,10 @@ class M5RuntimeMLX:
         return info
 
     def close(self):
+        if self._native_m4 is not None:
+            self._native_m4.close()
+            self._native_m4 = None
+        self.embed_gpu = None
         self._resources.close()
         self._embeddings.clear()
         metal.clear_constants()

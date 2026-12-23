@@ -1586,7 +1586,7 @@ class Engine:
             from .inkling.stacked import stream_stacked
 
             gen = stream_stacked(
-                self.m, ids, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
+                self.m, ids, drafter=self.drafter, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
                 prefill_chunk=self.args.prefill_chunk,
                 **cache_options,
                 top_p=job["top_p"], top_k=job["top_k"], seed=job.get("seed"), stats_out=stats,

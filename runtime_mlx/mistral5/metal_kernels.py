@@ -45,8 +45,8 @@ def _signs(n, seed):
 
 
 @lru_cache(None)
-def _paley_kernel():
-    return mx.fast.metal_kernel(
+def _paley_kernel(*, factory=None):
+    return (factory or mx.fast.metal_kernel)(
         name="nano_paley",
         input_names=["x", "b"],
         output_names=["y"],
@@ -61,10 +61,10 @@ def _paley_kernel():
 
 
 @lru_cache(None)
-def _rotate12_kernel():
+def _rotate12_kernel(*, factory=None):
     # 64 to 512 lanes handle all 12 Paley columns together. The first five
     # Sylvester levels stay in registers and only the last levels use SRAM.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_rotate12",
         input_names=["x", "signs", "paley"],
         output_names=["out"],
@@ -385,12 +385,48 @@ def _mixed_bindings(rows, n, down, streaming):
     return args, bind, body, vals
 
 
+def _projection_threads(rate, n, *, unpack=False):
+    # On M5, four SIMD groups per workgroup keep more independent long
+    # rows in flight. Unpacking uses the original 512-thread tile.
+    if unpack or n < 768 or rate == "mxfp4":
+        return 512
+    return 256 if rate == "lm8" else 128
+
+
+def _row_tile(rate, rows, n, batch):
+    # Two rows share each 16-column activation load. Keep the original
+    # lane stride and accumulator order for bitwise parity at every width.
+    return (
+        2
+        if rate in ("lm6", "lm8")
+        and n in (1536, 3072, 4096, 6144, 12288)
+        and rows % (_projection_threads(rate, n) // 16) == 0
+        and 1 <= batch <= 4
+        else 1
+    )
+
+
 @lru_cache(None)
-def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, grouped):
-    """One SIMD group per row in GEMV, or one lane per eight weights in GEMM prep."""
+def _projection(
+    rate,
+    rows,
+    n,
+    count,
+    offset,
+    unpack,
+    activate,
+    short,
+    paired,
+    grouped,
+    *,
+    tile=1,
+    factory=None,
+):
+    """One SIMD group per row tile in GEMV, or one lane per eight weights in GEMM prep."""
     if n % 8:
         raise ValueError("packed rows must contain complete eight-column groups")
     stock = rate == "mxfp4"
+    threads = _projection_threads(rate, n, unpack=unpack)
     if rate == "mixed":
         args, bind, body, vals = _mixed_bindings(rows, n, offset, count == -2)
         stage, stride = "", "stride"
@@ -417,8 +453,8 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
             "auto tg_scalar_lut = book;"
             if count and not unpack
             else f"""
-            threadgroup half tg_scalar_lut[4096];
-            for (uint j=tid; j<{entries}u; j+=512u) tg_scalar_lut[j] = book[j];
+            threadgroup half tg_scalar_lut[{entries}];
+            for (uint j=tid; j<{entries}u; j+={threads}u) tg_scalar_lut[j] = book[j];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         """
         )
@@ -505,7 +541,38 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
             for j in range(0, step, 4)
         )
         products = " + ".join(f"dot(vec4[{j}],w{j})" for j in range(step // 4))
-        finish = f"""
+        if tile == 2:
+            # Hold both partial sums in registers, with one unpacked row
+            # live at a time. The compiler hoists x across the unrolled pair.
+            finish = f"""
+                constexpr uint B=BATCH;
+                uint lane=tid & 31u;
+                uint first=thread_position_in_grid.x/32*2;
+                float acc[2][B]={{0}};
+                for (uint col=lane*{step}; col<N; col+={step * 32}) {{
+                    #pragma unroll
+                    for (uint r=0; r<2; ++r) {{
+                        auto row_data=raw+(first+r)*STRIDE;
+                        {body}
+                        {weight_decl}
+                        #pragma unroll
+                        for (uint token=0;token<B;++token) {{
+                            auto vec4=reinterpret_cast<const device float4*>(x+token*N+col);
+                            acc[r][token]+={products};
+                        }}
+                    }}
+                }}
+                #pragma unroll
+                for (uint r=0; r<2; ++r) {{
+                    #pragma unroll
+                    for (uint token=0;token<B;++token) {{
+                        float sum=simd_sum(acc[r][token])*float(scale[first+r]);
+                        if (!lane) out[token*M+first+r]=T(sum);
+                    }}
+                }}
+            """
+        else:
+            finish = f"""
             constexpr uint B=BATCH;
             uint lane = tid & 31u;
             uint row = thread_position_in_grid.x / 32;
@@ -534,7 +601,7 @@ def _projection(rate, rows, n, count, offset, unpack, activate, short, paired, g
             }}
         """
         inputs, outputs = ["x"] + args + ["book"], ["out"]
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name=f"nano_{rate}_{'unpack' if unpack else 'gemv'}",
         input_names=inputs,
         output_names=outputs,
@@ -598,6 +665,14 @@ def _apply(
     if groups is not None:
         inputs.append(groups)
     inputs.append(table.astype(mx.float16))
+    tile = (
+        _row_tile(rate, rows, n, x.size // n)
+        if dense
+        and x is not None
+        and not (activate or short or groups is not None)
+        and repeat == 1
+        else 1
+    )
     kernel = _projection(
         rate,
         rows,
@@ -609,6 +684,7 @@ def _apply(
         short,
         paired,
         groups is not None,
+        tile=tile,
     )
     if x is None:
         return kernel(
@@ -629,8 +705,8 @@ def _apply(
     return kernel(
         inputs=[x] + inputs,
         template=[("REPEAT", repeat), ("T", dtype), ("BATCH", batch)],
-        grid=((rows + 15) // 16 * 512, grid_y, 1),
-        threadgroup=(512, 1, 1),
+        grid=(rows * 16 if tile == 2 else (rows + 15) // 16 * 512, grid_y, 1),
+        threadgroup=(_projection_threads(rate, n), 1, 1),
         output_shapes=[(routes, rows)],
         output_dtypes=[dtype],
     )[0]
@@ -682,10 +758,10 @@ def clamped_relu2(x, *, routed=False):
 
 
 @lru_cache(None)
-def _input_kernel():
+def _input_kernel(*, factory=None):
     # A SIMD group spans one 32-element E4M3 block. The clamp to 448
     # is implicit in the upward-rounded scale. rint uses ties-to-even.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_expert_input",
         input_names=["x", "signs"],
         output_names=["z"],
@@ -1037,22 +1113,22 @@ def _prefill(
 
 
 @lru_cache(None)
-def _route_groups():
+def _route_groups(*, factory=None):
     # Four one-based route indices fit in one word. Only the first route
     # for an expert runs the two projections. No readback during mx.compile.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_route_groups",
         input_names=["ids"],
         output_names=["groups"],
         source="""
             uint i = thread_position_in_grid.x;
-            uint earlier = 0;
-            for (uint j=0; j<i; ++j) earlier += ids[i] == ids[j];
+            uint id = ids[i], earlier = 0;
+            for (uint j=0; j<i; ++j) earlier += id == ids[j];
             uint word = 0;
             if (!(earlier % 4)) {
                 uint shift = 0;
                 for (uint j=i; j<R && shift<32; ++j) {
-                    if (ids[i] == ids[j]) {
+                    if (id == ids[j]) {
                         word |= (j+1) << shift;
                         shift += 8;
                     }
@@ -1120,7 +1196,7 @@ def mixed_moe(x, records, ids, books, inter):
                 ("BATCH", 4 if grouped else 1),
             ],
             grid=(rows * 32, routes.size, 1),
-            threadgroup=(512, 1, 1),
+            threadgroup=(_projection_threads("mixed", n), 1, 1),
             output_shapes=[(*routes.shape, rows)],
             output_dtypes=[x.dtype],
         )[0]
@@ -1220,10 +1296,10 @@ def moe(
 
 
 @lru_cache(None)
-def _plain_kernel():
+def _plain_kernel(*, factory=None):
     # MLX may select a different matrix multiply when verifying four
     # tokens. Match the dot product order even for FP32 router logits.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_plain",
         input_names=["x", "w"],
         output_names=["out"],
@@ -1232,12 +1308,11 @@ def _plain_kernel():
         uint lane=thread_position_in_grid.x%32;
         float sum[B]={0};
         for(uint j=lane*4;j<N;j+=128){
-            auto p=w+row*N+j;
-            float4 weight=float4(p[0],p[1],p[2],p[3]);
+            float4 weight=float4(reinterpret_cast<const device vec<W,4>*>(w+row*N+j)[0]);
             #pragma unroll
             for(uint t=0;t<B;t++){
-                auto a=x+t*N+j;
-                sum[t]+=dot(weight,float4(a[0],a[1],a[2],a[3]));
+                auto a=reinterpret_cast<const device vec<X,4>*>(x+t*N+j);
+                sum[t]+=dot(weight,float4(a[0]));
             }
         }
         #pragma unroll
@@ -1255,7 +1330,14 @@ def plain(x, w, *, router=False):
     if x.size // n <= 4 and n % 4 == 0:
         return _plain_kernel()(
             inputs=[x, w],
-            template=[("M", m), ("N", n), ("B", x.size // n), ("T", dtype)],
+            template=[
+                ("M", m),
+                ("N", n),
+                ("B", x.size // n),
+                ("T", dtype),
+                ("X", x.dtype),
+                ("W", w.dtype),
+            ],
             grid=(32 * m, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(*x.shape[:-1], m)],
@@ -1265,8 +1347,8 @@ def plain(x, w, *, router=False):
 
 
 @lru_cache(None)
-def _route_kernel():
-    return mx.fast.metal_kernel(
+def _route_kernel(*, factory=None):
+    return (factory or mx.fast.metal_kernel)(
         name="nano_route",
         input_names=["logits", "bias"],
         output_names=["ids", "weights"],
@@ -1317,8 +1399,8 @@ def routing(logits, bias, top, scale):
 
 
 @lru_cache(None)
-def _read_kernel():
-    return mx.fast.metal_kernel(
+def _read_kernel(*, factory=None):
+    return (factory or mx.fast.metal_kernel)(
         name="nano_residual_read",
         input_names=["streams", "factors", "norm"],
         output_names=["out"],
@@ -1370,11 +1452,11 @@ def residual_write(streams, update, write, keep):
 
 
 @lru_cache(None)
-def _gdp_fused_kernel():
+def _gdp_fused_kernel(*, factory=None):
     # Each group advances one head. Each SIMD group retains four value
     # columns for the entire chunk. Convolution, updates, gate and RMS
     # normalization never write temporary activations to device memory.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_gdp_step",
         input_names=[
             "q",
@@ -1396,11 +1478,10 @@ def _gdp_fused_kernel():
         uint tid=thread_position_in_threadgroup.x,lane=tid%32,group=tid/32;
         uint bh=threadgroup_position_in_grid.x,b=bh/H,h=bh%H;
         threadgroup float work[W],z[V];
-        float s[4][4];
+        float4 s[4];
         #pragma unroll
         for (uint r=0;r<4;r++)
-            for (uint c=0;c<4;c++)
-                s[r][c]=state[(bh*K+r*32+lane)*V+group+16*c];
+            s[r]=reinterpret_cast<const device float4*>(state)[(bh*K+r*32+lane)*16+group];
         // Keep three previous inputs per channel in registers.
         float hist[2][3];
         uint columns[2];
@@ -1411,6 +1492,7 @@ def _gdp_fused_kernel():
             columns[u]=col;
             if(j<W) for(uint l=0;l<3;l++) hist[u][l]=float(window[(3*b+l)*D+col]);
         }
+        #pragma unroll 1
         for (uint t=0;t<L;t++) {
             uint tok=b*L+t,pos=tok*H+h;
             #pragma unroll
@@ -1446,7 +1528,7 @@ def _gdp_fused_kernel():
                 for(uint c=0;c<4;c++) {
                     float sum=0;
                     for(uint r=0;r<4;r++) sum+=s[r][c]*key[r];
-                    float err=(work[4*K+step*V+group+16*c]-simd_sum(sum))*coef;
+                    float err=(work[4*K+step*V+group*4+c]-simd_sum(sum))*coef;
                     for(uint r=0;r<4;r++) s[r][c]+=key[r]*err;
                 }
             }
@@ -1457,7 +1539,7 @@ def _gdp_fused_kernel():
             for(uint c=0;c<4;c++) {
                 float sum=0;
                 for(uint r=0;r<4;r++) sum+=work[32*r+lane]*s[r][c];
-                uint i=group+16*c;
+                uint i=group*4+c;
                 float y=float(bfloat(simd_sum(sum)*inv));
                 float g=float(gate[pos*V+i]);
                 if(!lane) z[i]=y*(g/(1.f+exp(-g)));
@@ -1473,8 +1555,8 @@ def _gdp_fused_kernel():
                 for(uint u=0;u<2;u++) if(tid+512*u<W)
                     for(uint l=0;l<3;l++) new_window[(3*dst+l)*D+columns[u]]=bfloat(hist[u][l]);
                 #pragma unroll
-                for (uint r=0;r<4;r++) for(uint c=0;c<4;c++)
-                    new_state[((dst*H+h)*K+r*32+lane)*V+group+16*c]=s[r][c];
+                for (uint r=0;r<4;r++)
+                    reinterpret_cast<device float4*>(new_state)[((dst*H+h)*K+r*32+lane)*16+group]=s[r];
             }
             if(L>1) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1903,14 +1985,14 @@ def _index_scores(q, keys, weights, position):
         )[0]
         parts.append(scores)
         if n > width:
-            # Bound outstanding expanded key/dot tiles, then release all
-            # scratch before allocating partition indices for this query.
+            # A ready score tensor does not guarantee MLX has retired its
+            # expanded keys and dot products. Drain groups of three tiles
+            # before reusing their workspace or allocating partition indices.
             mx.async_eval(scores)
-            if len(parts) > 2:
-                mx.eval(parts[-3])
+            if len(parts) % 3 == 0 or end == n:
+                mx.synchronize()
     if len(parts) == 1:
         return parts[0]
-    mx.eval(parts[-1])
     return mx.concatenate(parts, -1)
 
 
@@ -1940,7 +2022,9 @@ def index_topk(q, keys, weights, position, topk):
             winners = mx.contiguous(order[..., :topk])
             del scores, order
         if t > chunk:
-            mx.eval(winners)
+            # Retire the partition workspace before the next query chunk.
+            mx.async_eval(winners)
+            mx.synchronize()
         parts.append(winners)
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
 
@@ -2096,10 +2180,10 @@ def _shared_attention_kernel():
 
 
 @lru_cache(None)
-def _attention_kernel():
+def _attention_kernel(*, factory=None):
     # One threadgroup per query head. Each SIMD group computes an online
     # partial softmax, then group zero combines the partials in shared memory.
-    return mx.fast.metal_kernel(
+    return (factory or mx.fast.metal_kernel)(
         name="nano_sparse_mqa",
         input_names=["q", "k", "k_scale", "v", "v_scale", "lut", "ids", "cursor"],
         output_names=["out"],

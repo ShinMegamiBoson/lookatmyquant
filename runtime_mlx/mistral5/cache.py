@@ -16,6 +16,18 @@ class Prefix:
     hidden: object
     draft: object = None
 
+    def fork(self):
+        """Detach live decoder cursors on both sides of the cache boundary."""
+        # Only copy-on-write states need to revoke write access. Other
+        # runtimes already pass independent copies on store and restore.
+        if not hasattr(self.target, "fork_for_cache"):
+            return self
+        return Prefix(
+            self.target.fork_for_cache(),
+            self.hidden,
+            self.draft.fork_for_cache() if self.draft is not None else None,
+        )
+
     @property
     def nbytes(self):
         return self.hidden.nbytes + sum(
@@ -126,7 +138,7 @@ class PromptCache:
                 snapshot = self.scope[0].load_prefix(path, n, self.scope[1])
                 os.utime(path, None)
                 self._remember(prefix, snapshot)
-                return n, snapshot
+                return n, snapshot.fork()
             except (OSError, ValueError, RuntimeError, KeyError):
                 path.unlink(missing_ok=True)
         return None
@@ -168,9 +180,10 @@ class PromptCache:
         if key is None:
             return 0, None
         self.entries.move_to_end(key)
-        return len(key), self.entries[key]
+        return len(key), self.entries[key].fork()
 
     def store(self, ids, snapshot):
+        snapshot = snapshot.fork()
         key = tuple(map(int, ids))
         if self._remember(key, snapshot) and self.signature:
             self._save(key, snapshot)

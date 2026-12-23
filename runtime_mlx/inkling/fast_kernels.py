@@ -14,27 +14,34 @@ from __future__ import annotations
 
 import math
 import os
+from bisect import bisect_right
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
-from typing import Iterable, Sequence
 
 import mlx.core as mx
 import numpy as np
 
 from .format_metadata import (
-    FMT_ID,
-    CUSTOM_RTR_FORMATS,
-    PERIODIC_RTR_KSEQ,
     _CANONICAL_PERIODIC_SLABS,
+    CUSTOM_RTR_FORMATS,
+    FMT_ID,
+    PERIODIC_RTR_KSEQ,
     rtr_wpr,
 )
-
-from .kernels import HASH_MULT_HEX, _LM_BITS, _TrellisWindow, _lm_index, hadamard_factors_mx, nvfp4_luts_mx
+from .kernels import (
+    _LM_BITS,
+    HASH_MULT_HEX,
+    _lm_index,
+    _TrellisWindow,
+    hadamard_factors_mx,
+    nvfp4_luts_mx,
+)
 from .specevolve_kernels import (
     dense_stage_matmul_evolved,
-    plan_unified_moe_evolved,
-    rht_out_2304_1d_fast,
-    rht_out_3072_fast,
-    rht_out_384_fast,
+    plan_unified_moe_evolved,  # noqa: F401 - public re-export
+    rht_out_384_fast,  # noqa: F401 - public re-export
+    rht_out_2304_1d_fast,  # noqa: F401 - public re-export
+    rht_out_3072_fast,  # noqa: F401 - public re-export
     swiglu_rht_1152_evolved,
     unified_moe_can_use_evolved,
     unified_moe_forward_evolved,
@@ -156,8 +163,13 @@ def _paley_bt_flat(n: int) -> mx.array:
     return out
 
 
+# Twelve SIMD groups cover the 72 columns with six outputs per lane.
+# The 32-lane butterfly and each output's reduction are unchanged.
+_RHT_COLUMNS = 6
+
+
 @lru_cache(maxsize=16)
-def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool = False):
+def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool = False, *, factory=mx.fast.metal_kernel):
     ot = "half" if out_half else "float"
     if transpose_t > 0:
         # Output layout: [n_signs, 2304, 8] (stride 8 even when 2 <= T < 8, zeroing unused columns t >= T)
@@ -180,7 +192,7 @@ def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool
     if (out_idx == 0u) {{
         device {ot}* zp = y + (ulong)threadgroups_per_grid.y * 2304u;
         #pragma unroll
-        for (uint j = 0; j < 9u; j++) zp[lane * 72u + c0 + j] = ({ot})0.0f;
+        for (uint j = 0; j < {_RHT_COLUMNS}u; j++) zp[lane * 72u + c0 + j] = ({ot})0.0f;
     }}
     """
         if pad_zero and transpose_t == 0
@@ -197,10 +209,10 @@ def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool
     device {ot}* op = y + (ulong)out_idx * 2304u;
 
     threadgroup float tg_z[32 * 72];
-    const uint c0 = simd * 9u;
+    const uint c0 = simd * {_RHT_COLUMNS}u;
     const bool h1 = lane & 1u, h2 = lane & 2u, h4 = lane & 4u, h8 = lane & 8u, h16 = lane & 16u;
     #pragma unroll
-    for (uint j = 0; j < 9u; j++) {{
+    for (uint j = 0; j < {_RHT_COLUMNS}u; j++) {{
         const uint c = c0 + j;
         const uint idx = lane * 72u + c;
         float v = xp[idx] * sp[idx];
@@ -216,7 +228,7 @@ def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool
     const threadgroup float* zr = tg_z + lane * 72u;
     constexpr float INV_S = 1.0f / 48.0f;
     #pragma unroll
-    for (uint j = 0; j < 9u; j++) {{
+    for (uint j = 0; j < {_RHT_COLUMNS}u; j++) {{
         const uint c = c0 + j;
         const device float4* br = (const device float4*)(B + c * 72u);
         float acc = 0.0f;
@@ -230,7 +242,7 @@ def _make_rht2304_in_kernel(out_half: bool, transpose_t: int = 0, pad_zero: bool
     }}
     {pad_code}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_rht2304_in_{'h' if out_half else 'f'}_tr{transpose_t}_pz{int(pad_zero)}",
         input_names=["x", "signs", "B", "x_map", "s_map"],
         output_names=["y"],
@@ -363,6 +375,12 @@ def rht_in_2304_fast(
     match_decode: bool = False,
 ) -> mx.array:
     """Single-launch threadgroup Metal RHT-2304 (1 sign or N stacked signs, shared or split Q/K/V)."""
+    # Both kernels read float pointers. In the vectorized path reinterpreting
+    # a half row as float4 would read into the next row and past the buffer.
+    if x.dtype != mx.float32:
+        x = x.astype(mx.float32)
+    if signs.dtype != mx.float32:
+        signs = signs.astype(mx.float32)
     required = 2304 * (5 if split_qkv else n_signs)
     if signs.size < required:
         raise ValueError(f"RHT-2304 requires {required} sign values, got {signs.size}")
@@ -389,8 +407,8 @@ def rht_in_2304_fast(
     kern = _make_rht2304_in_kernel(out_dtype == mx.float16, tr_t, pz)
     out = kern(
         inputs=[x.reshape(-1), signs.reshape(-1), _paley_b_flat(2304), xm, sm],
-        grid=(256, n_out, 1),
-        threadgroup=(256, 1, 1),
+        grid=(2304 // _RHT_COLUMNS, n_out, 1),
+        threadgroup=(2304 // _RHT_COLUMNS, 1, 1),
         output_shapes=[out_shape],
         output_dtypes=[out_dtype],
     )[0]
@@ -792,7 +810,7 @@ def swiglu_rht_1152_fast(
 
 
 @lru_cache(maxsize=4)
-def _make_rht3072_gated_kernel(out_half: bool):
+def _make_rht3072_gated_kernel(out_half: bool, *, factory=mx.fast.metal_kernel):
     ot = "half" if out_half else "float"
     src = f"""
     const uint t = threadgroup_position_in_grid.y;
@@ -840,7 +858,7 @@ def _make_rht3072_gated_kernel(out_half: bool):
         op[a * 12u + c] = ({ot})(acc * INV_S);
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_rht3072_gated_{'h' if out_half else 'f'}",
         input_names=["attn", "gate", "signs", "B"],
         output_names=["out"],
@@ -1661,6 +1679,17 @@ class DenseStage:
             output_dtypes=[mx.float32],
         )[0]
 
+    def matmul_verify(self, x_rot_f16: mx.array, T: int) -> mx.array:
+        """Apply T independent decode products to a small verification tree."""
+        if self._use_evolved and not self._matrix_luts and _has_mpp():
+            return dense_stage_matmul_evolved(
+                x_rot_f16, self.codes, self.scales, self.levels, self.dims,
+                self._slices_tuple, self.fids, self.n, self.total_out, T, self.fast_luts,
+                match_decode=True,
+            )
+        x = x_rot_f16.reshape(self.n_mats, T, self.n)
+        return mx.concatenate([self.matmul_rotated_f16(x[:, j, :], 1) for j in range(T)])
+
     def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, W_cached: mx.array | None = None) -> mx.array:
         """Execute `x_rot_f16` (shape `[n_mats, T, n]` or `[T, n]` for n_mats==1) -> `float32[T, total_out]`."""
         if (
@@ -1834,7 +1863,7 @@ def _make_unified_moe_kernel(
     lpr = math.gcd(n // 16, lpr)
     iters = n // (lpr * 16)
     groups_per_simd = 32 // lpr
-    shift_lane = int(round(math.log2(lpr)))
+    shift_lane = round(math.log2(lpr))
     mask_lane = lpr - 1
     has_ht1 = 0 in fids
     has_ht2 = 1 in fids
@@ -2228,7 +2257,7 @@ def _has_mpp() -> bool:
         )[0]
         mx.eval(out)
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional Metal compiler capability probe
         return False
 
 
@@ -2655,7 +2684,7 @@ def _make_unified_moe_prefill_v2_kernel(
             for nb_val in (1, 2, 4):
                 max_t = 8 * nb_val
                 mma_fn = (
-                    lambda j: f"simdgroup_multiply_accumulate(Acc[i][0], Am, Xm[0][{j}], Acc[i][0]);"
+                    lambda j, nb_val=nb_val: f"simdgroup_multiply_accumulate(Acc[i][0], Am, Xm[0][{j}], Acc[i][0]);"
                     if nb_val == 1
                     else f"\n            #pragma unroll\n            for (uint b = 0; b < {nb_val}u; b++) simdgroup_multiply_accumulate(Acc[i][b], Am, Xm[b][{j}], Acc[i][b]);"
                 )
@@ -2994,7 +3023,7 @@ class UnifiedMoESide:
         slab_by_fid = {int(fid): (np.ascontiguousarray(c).view(np.uint32), np.asarray(s, dtype=np.float16))
                        for fid, c, s, _, _ in slabs}
         if self.has_nvfp4:
-            c_nv, s_nv_u8, out_nv_f32 = nvfp4_slab
+            c_nv, _, _ = nvfp4_slab
             c_nv_np = np.ascontiguousarray(c_nv).view(np.uint32).reshape(-1, rg_rows, self.n_cols // 8)
             slab_by_fid[7] = (c_nv_np, np.zeros((1, 64), dtype=np.float16))
         codes_parts, scales_parts = [], []
@@ -3559,7 +3588,7 @@ def sigmoid_top8_norm_and_plan_fast(
 # ----------------------------------------------------------------------------- Fused Glue Metal Kernels
 
 @lru_cache(maxsize=4)
-def _make_block_attn_res_kernel(with_norm: bool):
+def _make_block_attn_res_kernel(with_norm: bool, *, factory=mx.fast.metal_kernel):
     norm_inputs = ["q", "blocks", "partial", "norm_w", "meta"] if with_norm else ["q", "blocks", "partial", "meta"]
     store_code = (
         """
@@ -3673,7 +3702,7 @@ def _make_block_attn_res_kernel(with_norm: bool):
         {store_code}
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_bar_v2_n{int(with_norm)}",
         input_names=norm_inputs,
         output_names=["out"],
@@ -3763,7 +3792,7 @@ def make_tree_spec(parents: tuple[int, ...]) -> dict:
 
 
 @lru_cache(maxsize=2)
-def _make_bar_norm_rht_kernel():
+def _make_bar_norm_rht_kernel(*, factory=mx.fast.metal_kernel):
     # Fuses BlockAttnRes(num_q=1) + RMSNorm + float16 cast + RHT-2304(gu_signs) in ONE launch (eliminates 24 RHT launches + 24 casts)!
     # Uses bijective channel layout ch = lane * 72 + (simd * 9 + j) so acc[j] feeds Sylvester-32 warp shuffle directly with ZERO transpose!
     src = """
@@ -3875,7 +3904,7 @@ def _make_bar_norm_rht_kernel():
         rp[lane * 72u + c] = (half)(racc * INV_S);
     }
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name="ink_bar_norm_rht_f16",
         input_names=["q", "blocks", "partial", "norm_w", "gu_signs", "B", "meta"],
         output_names=["h_f16_out", "x_rot_out"],
@@ -3904,7 +3933,7 @@ def block_attn_res_norm_rht_fast(
 
 
 @lru_cache(maxsize=2)
-def _make_msg_blend_norm_rht_kernel():
+def _make_msg_blend_norm_rht_kernel(*, factory=mx.fast.metal_kernel):
     # Fuses MLP message blend + RMSNorm + float16 cast + RHT-2304(gu_signs) in ONE launch (eliminates 24 RHT launches + 24 casts)!
     src = """
     const uint lane = thread_index_in_simdgroup;
@@ -3970,7 +3999,7 @@ def _make_msg_blend_norm_rht_kernel():
         rop[lane * 72u + c] = (half)(racc * INV_S);
     }
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name="ink_msg_blend_norm_rht_f16",
         input_names=["h", "msg", "fg_mg", "norm_w", "gu_signs", "B"],
         output_names=["h_f16_out", "x_rot_out"],
@@ -4053,7 +4082,7 @@ def msg_blend_norm_fused(h: mx.array, msg: mx.array, fg_mg_bf16: mx.array, norm_
 
 
 @lru_cache(maxsize=2)
-def _make_msg_blend_norm_3x_kernel():
+def _make_msg_blend_norm_3x_kernel(*, factory=mx.fast.metal_kernel):
     # Fuses 3x Q/K/V message blend + RMSNorm into ONE launch outputting `[3, T, 2304]` ready for split_qkv RHT!
     # meta = [T, h_shared (1 for sliding, 0 for global), norm_shared (1 for sliding, 0 for global)]
     src = """
@@ -4094,7 +4123,7 @@ def _make_msg_blend_norm_3x_kernel():
         op[ch] = v[e] * ir * nwp[ch];
     }
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name="ink_msg_blend_norm_3x",
         input_names=["h", "msgs", "fg_mg3", "norm_w", "meta"],
         output_names=["out"],
@@ -4122,7 +4151,7 @@ def msg_blend_norm_3x_fused(
 
 
 @lru_cache(maxsize=4)
-def _make_q_rel_clip_kernel(tree_mode: bool = False):
+def _make_q_rel_clip_kernel(tree_mode: bool = False, *, factory=mx.fast.metal_kernel):
     # Fuses q * q_scale + l2_clip(+log_scale) AND rel * rel_scale + l2_clip(+log_scale) in ONE launch!
     pos_expr = "(q_pos0 + tree_depth[t])" if tree_mode else "(q_pos0 + t)"
     in_names = ["q_raw", "q_scale", "rel_raw", "rel_scale", "meta", "cfg"] + (["tree_depth"] if tree_mode else [])
@@ -4164,7 +4193,7 @@ def _make_q_rel_clip_kernel(tree_mode: bool = False):
         rel_out[r_off] = rv * r_mul;
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_q_rel_clip_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["q_out", "rel_out"],
@@ -4292,7 +4321,7 @@ def kv_sconv4_norm_fused(
 
 
 @lru_cache(maxsize=4)
-def _make_qkv_rel_prep_sliding_kernel(tree_mode: bool = False):
+def _make_qkv_rel_prep_sliding_kernel(tree_mode: bool = False, *, factory=mx.fast.metal_kernel):
     # Single launch for ALL 40 sliding visits: Q+Rel clip AND K+V static 4-tap conv + norm -> unified kv_out[2, 8, T, 128]!
     lag_expr = "tree_lag[t * 4u + k]" if tree_mode else "((int)t + (int)k - 3)"
     in_names = ["y_qkv", "q_scale", "rel_scale", "k_prev", "k_w", "v_prev", "v_w", "meta", "cfg"] + (["tree_lag"] if tree_mode else [])
@@ -4367,7 +4396,7 @@ def _make_qkv_rel_prep_sliding_kernel(tree_mode: bool = False):
         }}
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_qkv_rel_prep_sl_u2_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["q_out", "rel_out", "kv_out", "k_new_prev", "v_new_prev"],
@@ -4405,7 +4434,7 @@ def qkv_rel_prep_sliding_fused(
 
 
 @lru_cache(maxsize=4)
-def _make_kv_dyn_sconv4_norm_kernel(tree_mode: bool = False):
+def _make_kv_dyn_sconv4_norm_kernel(tree_mode: bool = False, *, factory=mx.fast.metal_kernel):
     # Single launch for ALL 8 global visits: dynamic weight proj + 4-tap conv + K L2Clip + V RMSNorm -> unified kv_out[2, 8, T, 128]!
     lag_expr = "tree_lag[t * 4u + (3u - lag)]" if tree_mode else "((int)t - (int)lag)"
     in_names = ["k_prev", "k_raw", "k_in", "k_st", "k_pr", "v_prev", "v_raw", "v_in", "v_st", "v_pr", "meta", "cfg"] + (["tree_lag"] if tree_mode else [])
@@ -4497,7 +4526,7 @@ def _make_kv_dyn_sconv4_norm_kernel(tree_mode: bool = False):
         }}
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_kv_dyn_sconv4_u2_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["kv_out", "k_new_prev", "v_new_prev"],
@@ -4993,11 +5022,28 @@ def fp8_e4m3_quantize_f16_to_u8(x: mx.array) -> mx.array:
     )[0]
 
 
+# Map a logical path position onto its physical tree row. Skipping masked
+# siblings in a physical scan puts later tokens in different SIMD groups,
+# changing the softmax reduction order relative to serial decode.
+_TREE_KV_ROW = """
+    const uint base = kv_len - meta[0];
+    if (j >= base) {
+        uint path = tree_mask[t];
+        for (uint k = base; k < j; ++k) path &= path - 1u;
+        j = base + ctz(path);
+    }
+"""
+
+
 @lru_cache(maxsize=8)
-def _make_gqa_relpos_sdpa_kernel(tree_mode: bool = False, kv_fp8: bool = False):
+def _make_gqa_relpos_sdpa_kernel(tree_mode: bool = False, kv_fp8: bool = False, match_decode: bool = False, *, factory=mx.fast.metal_kernel):
     # Fuses sink_proj directly inside SDPA threadgroup; reads unified KV[2, 8, kv_cap, 128] + optional tree mask/depth!
     in_names = ["q", "KV", "rel_st", "rel_proj_t", "q_in", "sink_w", "meta"] + (["tree_depth", "tree_mask"] if tree_mode else [])
-    if tree_mode:
+    if match_decode:
+        qpos_decl = "const uint q_pos = meta[3] + tree_depth[t];"
+        jhi_decl = "const uint j_hi = kv_len - T + tree_depth[t] + 1u;"
+        dist_block = "const uint dist = q_pos - (kv_start + logical);" + _TREE_KV_ROW
+    elif tree_mode:
         qpos_decl = "const uint q_pos = meta[3] + tree_depth[t]; const uint kv_base = kv_len - T; const uint my_mask = tree_mask[t];"
         jhi_decl = "const uint j_hi = kv_len;"
         dist_block = """
@@ -5072,7 +5118,8 @@ def _make_gqa_relpos_sdpa_kernel(tree_mode: bool = False, kv_fp8: bool = False):
     float l_loc = 0.0f;
     float4 acc = float4(0.0f);
 
-    for (uint j = j_lo + simd; j < j_hi; j += 4u) {{
+    for (uint logical = j_lo + simd; logical < j_hi; logical += 4u) {{
+        uint j = logical;
         {dist_block}
         {k_read}
         float score = simd_sum(dot(qv, kf));
@@ -5110,8 +5157,8 @@ def _make_gqa_relpos_sdpa_kernel(tree_mode: bool = False, kv_fp8: bool = False):
         op[lane] = a_all * (1.0f / l_all);
     }}
     """
-    return mx.fast.metal_kernel(
-        name=f"ink_gqa_relpos_sdpa_u2_tr{int(tree_mode)}_fp8{int(kv_fp8)}",
+    return factory(
+        name=f"ink_gqa_relpos_sdpa_u2_tr{int(tree_mode)}_fp8{int(kv_fp8)}_serial{int(match_decode)}",
         input_names=in_names,
         output_names=["out"],
         header=_FP8_E4M3_HEADER if kv_fp8 else "",
@@ -5422,11 +5469,14 @@ def _build_gqa_fused_sdpa_kernel(
     tree_mode: bool = False,
     t_cap: int = 4,
     split_k: bool = False,
+    factory=mx.fast.metal_kernel,
 ):
     assert t_cap in (1, 4, 8)
     out_names = ["part_m", "part_l", "part_o"] if split_k else ["out"]
 
     if t_cap == 1:
+        # One independent decode group per candidate and split. Only the
+        # gather varies by path. The arithmetic stays identical to T=1.
         if split_k:
             sink_merge = """
     if (simd == 0u) {
@@ -5446,10 +5496,10 @@ def _build_gqa_fused_sdpa_kernel(
             }
             const uint h = kvh * 3u + g;
             if (lane == 0u) {
-                part_m[(ulong)split_id * 24u + h] = m_all;
-                part_l[(ulong)split_id * 24u + h] = l_all;
+                part_m[part * 24u + h] = m_all;
+                part_l[part * 24u + h] = l_all;
             }
-            *((device float4*)(part_o + ((ulong)split_id * 24u + h) * 128u) + lane) = a_all;
+            *((device float4*)(part_o + (part * 24u + h) * 128u) + lane) = a_all;
         }
     }
 """
@@ -5458,7 +5508,7 @@ def _build_gqa_fused_sdpa_kernel(
     float sk_arr[3];
     for (uint g = 0u; g < 3u; g++) {{
         const uint h = kvh * 3u + g;
-        const device float2* qin2 = (const device float2*)q_in;
+        const device float2* qin2 = (const device float2*)(q_in + t * 2304u);
         const device half2* sw2 = (const device half2*)(sink_w + (ulong)h * 2304u);
         float skp = 0.0f;
         #pragma unroll
@@ -5489,7 +5539,7 @@ def _build_gqa_fused_sdpa_kernel(
                 }}
             }}
             const float4 a_out = a_all * (1.0f / l_all);
-            *((device float4*)(out + (ulong)h * 128u) + lane) = {unrot_expr};
+            *((device float4*)(out + (t * 24u + h) * 128u) + lane) = {unrot_expr};
         }}
     }}
 """
@@ -5504,7 +5554,9 @@ def _build_gqa_fused_sdpa_kernel(
 
     const uint kv_len = meta[1];
     const uint kv_start = meta[2];
-    const uint q_pos = meta[3];
+    const uint t = threadgroup_position_in_grid.z;
+    const ulong part = (ulong)split_id * meta[0] + t;
+    const uint q_pos = meta[3] + {"tree_depth[t]" if tree_mode else "0u"};
     const uint kv_cap = meta[4];
     const uint is_sliding = meta[5];
 
@@ -5513,9 +5565,9 @@ def _build_gqa_fused_sdpa_kernel(
     float4 qv[3], rs0[3], rs1[3], rs2[3], rs3[3];
     for (uint g = 0u; g < 3u; g++) {{
         const uint h = kvh * 3u + g;
-        qv[g] = *((const device float4*)(q + (ulong)h * 128u) + lane) * (LOG2E / 11.313708498984761f);
+        qv[g] = *((const device float4*)(q + (t * 24u + h) * 128u) + lane) * (LOG2E / 11.313708498984761f);
         {q_rot}
-        const device float4* rsp = (const device float4*)(rel_st + (ulong)h * 16u);
+        const device float4* rsp = (const device float4*)(rel_st + (t * 24u + h) * 16u);
         rs0[g] = rsp[0] * LOG2E; rs1[g] = rsp[1] * LOG2E;
         rs2[g] = rsp[2] * LOG2E; rs3[g] = rsp[3] * LOG2E;
     }}
@@ -5541,7 +5593,9 @@ def _build_gqa_fused_sdpa_kernel(
         for (uint p = 0u; p < 4u; p++) {{
             const uint r = simd + p * 4u;
             if (r < r_hi) {{
-                {load_kv_expr("tile0 + r")}
+                uint j = tile0 + r;
+                {_TREE_KV_ROW if tree_mode else ""}
+                {load_kv_expr("j")}
             }}
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5770,7 +5824,7 @@ def _build_gqa_fused_sdpa_kernel(
     {write_out}
 """
 
-    return mx.fast.metal_kernel(
+    return factory(
         name=name,
         input_names=in_names,
         output_names=out_names,
@@ -5780,7 +5834,7 @@ def _build_gqa_fused_sdpa_kernel(
 
 
 @lru_cache(maxsize=48)
-def _make_gqa_fused_sdpa_kernel(tree_mode: bool = False, kv_mode: str = "fp16", t_cap: int = 4, split_k: bool = False):
+def _make_gqa_fused_sdpa_kernel(tree_mode: bool = False, kv_mode: str = "fp16", t_cap: int = 4, split_k: bool = False, *, factory=mx.fast.metal_kernel):
     """GQA+T fused Flash-Decoding kernel supporting fp16, fp8, and Hadamard-rotated 4-bit (q4)."""
     assert kv_mode in ("fp16", "fp8", "q4")
     in_names = ["q", "KV"] + (["KV_sc"] if kv_mode == "q4" else []) + ["rel_st", "rel_proj_t"]
@@ -5831,6 +5885,7 @@ def _make_gqa_fused_sdpa_kernel(tree_mode: bool = False, kv_mode: str = "fp16", 
     elif kv_mode == "q4":
         header += _H128_HEADER
     return _build_gqa_fused_sdpa_kernel(
+        factory=factory,
         name=f"ink_gqa_fused_sdpa_{kv_mode}_tc{t_cap}_tr{int(tree_mode)}_sp{int(split_k)}",
         in_names=in_names,
         header=header,
@@ -5894,7 +5949,7 @@ def _make_gqa_fused_sdpa_lm_kernel(
 
 
 @lru_cache(maxsize=4)
-def _make_gqa_splitk_reduce_kernel(apply_h128: bool = False, apply_rht_inv: bool = False):
+def _make_gqa_splitk_reduce_kernel(apply_h128: bool = False, apply_rht_inv: bool = False, *, factory=mx.fast.metal_kernel):
     """Pass-2 Split-K merge + inline sink logit (+ optional H128 / RHT128 inverse) for fused GQA Flash-Decoding."""
     assert not (apply_h128 and apply_rht_inv)
     header = "#define LOG2E 1.4426950408889634f\n" + (_H128_HEADER if (apply_h128 or apply_rht_inv) else "")
@@ -5960,13 +6015,17 @@ def _make_gqa_splitk_reduce_kernel(apply_h128: bool = False, apply_rht_inv: bool
         *((device float4*)(out + ((ulong)t * 24u + h) * 128u) + lane) = {unrot};
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_gqa_splitk_reduce_h{int(apply_h128)}_r{int(apply_rht_inv)}",
         input_names=["part_m", "part_l", "part_o", "q_in", "sink_w", "meta"],
         output_names=["out"],
         header=header,
         source=src,
     )
+
+
+# A verification path must stay within one serial attention reduction regime.
+DECODE_SPLIT_BOUNDARIES = (256, 2048, 8192, 32768, 131072)
 
 
 def gqa_relpos_sinks_sdpa_fast(
@@ -5987,6 +6046,7 @@ def gqa_relpos_sinks_sdpa_fast(
     kv_fp8: bool = False,
     kv_q4_scales: mx.array | None = None,
     kv_lm_spec: tuple[mx.array, mx.array, mx.array, mx.array, int, int] | None = None,
+    match_decode: bool = False,
 ) -> mx.array:
     tree_mode = tree_depth is not None and tree_mask is not None
     kv_lm = kv_lm_spec is not None
@@ -6040,26 +6100,18 @@ def gqa_relpos_sinks_sdpa_fast(
         or (
             env_fused
             and (
-                (T == 1 and span >= 256)
+                (T == 1 and span >= DECODE_SPLIT_BOUNDARIES[0])
                 or (2 <= T <= 4 and span >= 1024)
                 or (5 <= T <= 8 and not is_sliding and span >= t8_span_min)
             )
         )
     )
+    if match_decode:
+        span = min(kv_len - T + 1, 1025) if is_sliding else kv_len - T + 1
+        use_fused = force_fused or (env_fused and span >= DECODE_SPLIT_BOUNDARIES[0])
     if use_fused:
-        t_cap = 1 if T == 1 else (4 if T <= 4 else 8)
-        if span < 256:
-            n_splits = 1
-        elif span < 2048:
-            n_splits = 4
-        elif span < 8192:
-            n_splits = 8
-        elif span < 32768:
-            n_splits = 16
-        elif span < 131072:
-            n_splits = 32
-        else:
-            n_splits = 64
+        t_cap = 1 if T == 1 or match_decode else (4 if T <= 4 else 8)
+        n_splits = (1, 4, 8, 16, 32, 64)[bisect_right(DECODE_SPLIT_BOUNDARIES, span)]
         split_k = n_splits > 1
         if kv_lm:
             K_buf, K_sc, V_buf, V_sc, k_bits, v_bits = kv_lm_spec
@@ -6083,7 +6135,7 @@ def gqa_relpos_sinks_sdpa_fast(
                 ins.extend([tree_depth, tree_mask])
             return kern(
                 inputs=ins,
-                grid=(128, 8, 1),
+                grid=(128, 8, T if match_decode else 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(T, 3072)],
                 output_dtypes=[mx.float32],
@@ -6093,7 +6145,7 @@ def gqa_relpos_sinks_sdpa_fast(
             ins.extend([tree_depth, tree_mask])
         pm, pl, po = kern(
             inputs=ins,
-            grid=(128, 8 * n_splits, 1),
+            grid=(128, 8 * n_splits, T if match_decode else 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(n_splits, T, 24), (n_splits, T, 24), (n_splits, T, 24, 128)],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
@@ -6113,7 +6165,7 @@ def gqa_relpos_sinks_sdpa_fast(
     ]
     if tree_mode:
         ins.extend([tree_depth, tree_mask])
-    return _make_gqa_relpos_sdpa_kernel(tree_mode, kv_fp8=kv_fp8)(
+    return _make_gqa_relpos_sdpa_kernel(tree_mode, kv_fp8=kv_fp8, match_decode=match_decode)(
         inputs=ins,
         grid=(128, 24 * T, 1),
         threadgroup=(128, 1, 1),
@@ -6123,7 +6175,7 @@ def gqa_relpos_sinks_sdpa_fast(
 
 
 @lru_cache(maxsize=8)
-def _make_short_conv4_res_kernel(with_res: bool, tree_mode: bool = False):
+def _make_short_conv4_res_kernel(with_res: bool, tree_mode: bool = False, *, factory=mx.fast.metal_kernel):
     in_names = (["prev", "x", "w", "res", "meta"] if with_res else ["prev", "x", "w", "meta"]) + (["tree_lag"] if tree_mode else [])
     add_res = " + res[(ulong)t * C + c]" if with_res else ""
     lag_expr = "tree_lag[t * 4u + k]" if tree_mode else "((int)t + (int)k - 3)"
@@ -6146,7 +6198,7 @@ def _make_short_conv4_res_kernel(with_res: bool, tree_mode: bool = False):
         }}
     }}
     """
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_sconv4_r{int(with_res)}_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["out", "new_prev"],
@@ -6190,7 +6242,7 @@ def short_conv4_res_fused(
 
 
 @lru_cache(maxsize=4)
-def _make_moe_wsum_sconv4_res_kernel(tree_mode: bool = False):
+def _make_moe_wsum_sconv4_res_kernel(tree_mode: bool = False, *, factory=mx.fast.metal_kernel):
     # Fuses: mlp[t, c] = sum_{k=0..7, wk!=0} y_dn[(t*8+k)*2304 + c] * w_norm[t*8+k] -> short_conv4 -> + residual!
     # Uniform `if (wk != 0.0f)` guard avoids IEEE-754 `NaN * 0.0f = NaN` on skipped dynamic-TopK slots with 0 overhead!
     if tree_mode:
@@ -6249,7 +6301,7 @@ def _make_moe_wsum_sconv4_res_kernel(tree_mode: bool = False):
         new_prev[4608u + c] = p2;
         """
         in_names = ["y_dn", "w_norm", "prev", "conv_w", "residual", "meta"]
-    return mx.fast.metal_kernel(
+    return factory(
         name=f"ink_moe_wsum_sconv4_res_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["out", "new_prev", "raw_out"],
@@ -6421,7 +6473,11 @@ def embed_lookup_gpu(
 # ----------------------------------------------------------------------------- Self-test
 
 def _selftest():
-    from .kernels import rht_apply_in, rht_apply_out, trellis_dense_matmul, lm_dense_matmul
+    from .kernels import (
+        lm_dense_matmul,
+        rht_apply_in,
+        trellis_dense_matmul,
+    )
 
     rng = np.random.default_rng(13)
     print(f"Testing fast_kernels on {mx.device_info().get('architecture')}...", flush=True)
@@ -6632,7 +6688,7 @@ def _selftest():
     assert np.array_equal(np.array(e_fast).reshape(8, 8), np.array(top_ref)), "sigmoid_top8_norm eids mismatch!"
     err_r = float(mx.max(mx.abs(w_fast.reshape(8, 8) - wn_ref)))
     assert err_r < 1e-5, f"sigmoid_top8_norm w fail: {err_r}"
-    e_p, w_p, gp, dp = sigmoid_top8_norm_and_plan_fast(logits_f16, rbias, 8.0, umoe.exp_fid, umoe.fids, umoe.exp_fid, umoe.fids)
+    e_p, w_p, gp, _ = sigmoid_top8_norm_and_plan_fast(logits_f16, rbias, 8.0, umoe.exp_fid, umoe.fids, umoe.exp_fid, umoe.fids)
     y_up = umoe(xt[:8].astype(mx.float16), e_p, x_div=8, plan=gp)
     y_un = umoe(xt[:8].astype(mx.float16), e_p, x_div=8)
     mx.eval(e_p, w_p, y_up, y_un)

@@ -226,7 +226,9 @@ def test_affine_builder_bytes_and_matmul(mixed):
         {"cache_gb": 0.0},
     ],
 )
-def test_mixed_streaming(mixed, options):
+def test_mixed_streaming(mixed, options, monkeypatch):
+    # This test inspects the MLX graph cache, including the resident reference.
+    monkeypatch.setenv("LAMQ_DISABLE_NATIVE_M4", "1")
     mx = pytest.importorskip("mlx.core")
     from runtime_mlx.mistral5.model import load_tier
 

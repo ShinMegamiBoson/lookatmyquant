@@ -14,19 +14,38 @@ from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
-from runtime_cuda.inkling.stacked.prefill import GEMM_MIN_PAIRS, GEMM_MIN_TOKENS, PAIR_CHUNK, expert_batches
+
+from runtime_cuda.inkling.stacked.prefill import (
+    GEMM_MIN_PAIRS,
+    GEMM_MIN_TOKENS,
+    PAIR_CHUNK,
+    expert_batches,
+)
 from runtime_mlx.inkling.fast_kernels import (
     DenseStage,
     _has_mpp,
     build_rtr_multitable,
     moe_wsum_sconv4_res_fused,
     rht_in_2304_fast,
+    rht_out_2304_fast,
     swiglu_rht_1152_fast,
 )
 from runtime_mlx.inkling.kernels import rht_apply_in, trellis_matvec
-from runtime_mlx.inkling.model import batched_matvec, softcap, softcapped_swiglu
+from runtime_mlx.inkling.model import (
+    PackedLMHead,
+    batched_matvec,
+    softcap,
+    softcapped_swiglu,
+)
 
-from .rtr0p5_metal import decode_expert_f16, dual_swiglu_rht, route_top8, stacked_moe_matmul, stacked_moe_matvec
+from .rtr0p5_metal import (
+    decode_expert_f16,
+    dual_swiglu_rht,
+    indexed_refine,
+    route_top8,
+    stacked_moe_matmul,
+    stacked_moe_matvec,
+)
 
 
 class _Records:
@@ -202,9 +221,15 @@ class StackedTwoStageLMHead(_Records):
         self.fd = self._open(root / info["res_file"], self.vocab * self.row_bytes)
         self.resident = resident or cache_bytes >= os.fstat(self.fd).st_size
         self.pread_bytes = self.pread_calls = 0
+        self._draft_ids = self._draft_score = self._device_rows = None
         if self.resident:
             # The disk table also contains every hot row. Keep just one copy.
-            self._resident_rows = np.empty(self.vocab, dtype=self._record)
+            if fast_luts is not None and self.dim == 2304 and self.row_bytes % 4 == 0 and _has_mpp():
+                self._device_rows = mx.empty((self.vocab, self.row_bytes // 4), mx.uint32)
+                mx.eval(self._device_rows)
+                self._resident_rows = np.asarray(self._device_rows).view(self._record).reshape(-1)
+            else:
+                self._resident_rows = np.empty(self.vocab, dtype=self._record)
             _read_into(self.fd, self._resident_rows.ctypes.data, self._resident_rows.nbytes, 0)
             self._stage_raw = np.empty(self.topk, dtype=self._record)
         else:
@@ -376,11 +401,53 @@ class StackedTwoStageLMHead(_Records):
                             self._bank_scales[slot] = scales[i]
         return self.stage_codes[: len(ids)], self.stage_scales[: len(ids)]
 
+    def draft_scorer(self, shortlist_ids):
+        """Reconstruct both rotations only for the drafter's four-bit shortlist."""
+        if self.coarse_stage is None:
+            raise ValueError("--drafter requires a full-size stacked Inkling model")
+        if self._draft_score is not None and self._draft_ids is shortlist_ids:
+            return self._draft_score
+        if shortlist_ids is None:
+            ids = np.flatnonzero(self.id_to_hot >= 0).astype(np.int32)
+        else:
+            ids = np.unique(np.asarray(shortlist_ids, dtype=np.int32))
+            ids = ids[(ids >= 0) & (ids < self.vocab)]
+        if ids.size < 3:
+            raise ValueError("EAGLE-2 needs at least three distinct in-vocabulary shortlist tokens")
+        stage = self.coarse_stage
+        base = stage.codes[: self.vocab * (self.dim // 32)].reshape(self.vocab, -1)
+
+        def decode(fmt, codes, scales, sign):
+            item = {"fmt": fmt, "codes": codes, "scales": scales, "m": len(scales)}
+            weights = DenseStage([item], self.dim, stage.fast_luts).dequant_f16()
+            return rht_out_2304_fast(
+                weights.astype(mx.float32), self.signs[sign:sign + 1], mx.zeros(len(scales), mx.uint32)
+            )
+
+        # Bound temporary FP32 weights by one refinement batch. Keep only
+        # the packed shortlist after setup, including on the streaming preset.
+        mx.eval(self._pending)
+        parts = []
+        for start in range(0, len(ids), self.topk):
+            batch = ids[start:start + self.topk]
+            idx = mx.array(batch)
+            coarse = decode("rtr1", base[idx], stage.scales[idx], 0)
+            residual = decode("rtr3", *self._gather(batch), 1)
+            part = mx.quantize((coarse + residual).astype(mx.float16), group_size=64, bits=4)
+            mx.eval(*part)
+            parts.append(part)
+        packed = [mx.concatenate(items) for items in zip(*parts, strict=True)]
+        mx.eval(*packed)
+        self._draft_ids = shortlist_ids
+        self._draft_score = PackedLMHead.draft_scorer(self.cap, *packed, mx.array(ids), 4)
+        return self._draft_score
+
     def __call__(self, h, delta_ord=None):
         x = h.reshape(-1, self.dim)
         if self.coarse_stage is not None:
             both = rht_in_2304_fast(x.astype(mx.float32), self.signs, n_signs=2, T=len(x))
-            coarse = self.coarse_stage.matmul_rotated_f16(both[: len(x)], len(x))
+            project = self.coarse_stage.matmul_verify if 1 < len(x) <= 16 else self.coarse_stage.matmul_rotated_f16
+            coarse = project(both[: len(x)], len(x))
             xr = both[len(x) :]
         else:
             coarse = trellis_matvec(
@@ -398,6 +465,13 @@ class StackedTwoStageLMHead(_Records):
             )
             xr = rht_apply_in(x, self.res_signs)
         ids = mx.argpartition(-coarse, self.topk - 1, axis=-1)[:, : self.topk]
+        if self._device_rows is not None:
+            delta = indexed_refine(xr, self._device_rows, ids, self.coarse_stage.fast_luts["rtr3_g2"])
+            logits = mx.put_along_axis(coarse, ids, mx.take_along_axis(coarse, ids, axis=1) + delta, axis=1)
+            self.tokens += len(x)
+            self.lru_hits += ids.size
+            logits = logits.reshape(*h.shape[:-1], self.vocab)
+            return softcap(logits if delta_ord is None else logits + delta_ord.reshape(logits.shape), self.cap)
         # Force the last reader of the shared stage before overwriting it,
         # including when callers keep a lazy result from an earlier head call.
         mx.eval(ids, xr, self._pending)
@@ -793,7 +867,9 @@ class StackedConditionalStore(_Records):
         if not self.resident:
             dtype = mx.uint64 if self._desc_type == np.uint64 else mx.uint32
             for _ in range(2):
-                desc = mx.empty((cfg.num_experts_per_tok, 4), dtype)
+                # One frame for each side of the decode pipeline. A tree
+                # has at most 16 nodes, each with its own top-k descriptors.
+                desc = mx.empty((16 * cfg.num_experts_per_tok, 4), dtype)
                 mx.eval(desc)
                 self._desc_buffers.append((desc, np.asarray(desc)))
             self._desc_index = 0
@@ -953,7 +1029,7 @@ class StackedConditionalStore(_Records):
         self.prefetch_wasted += len(reserved) - len(ready)
         return ready
 
-    def _request(self, keys):
+    def _request(self, keys, lookahead=None):
         ready = self.finish_prefetch(keys) if self._pending else ()
         misses = self.pool.reserve(keys, ready)
         nb = sum(1 for key in keys if not key[0])
@@ -961,14 +1037,22 @@ class StackedConditionalStore(_Records):
         if misses:
             start = time.perf_counter()
             try:
-                jobs = self._submit(misses, background=False)
-                if jobs:
-                    self._join(jobs)
+                # Submit demand work first. Once the addresses are reserved,
+                # predictions can fill disjoint slack while these reads run.
+                jobs = self._submit(misses, background=lookahead is not None)
+                try:
+                    if lookahead is not None:
+                        self.start_prefetch(*lookahead)
+                finally:
+                    if jobs:
+                        self._join(jobs)
             except BaseException:
                 self.pool.discard(misses)
                 raise
             self.read_seconds += time.perf_counter() - start
             rb, rr = self._charge(misses)
+        elif lookahead is not None:
+            self.start_prefetch(*lookahead)
         if ready:
             pref_res = sum(key[0] for key in ready)
             rb += len(ready) - pref_res
@@ -993,7 +1077,14 @@ class StackedConditionalStore(_Records):
             return self.pinned[layer], self.arena_u32, mx.array(desc)
         return self._stream_descriptors(layer, ids.ravel().tolist(), mask.ravel().tolist(), len(ids))
 
-    def _stream_descriptors(self, layer, eids, enabled, visits):
+    def _next_descriptors(self, count):
+        buf, view = self._desc_buffers[self._desc_index]
+        if count > len(view):
+            return None, np.empty((count, 4), dtype=self._desc_type)
+        self._desc_index ^= 1
+        return buf[:count], view[:count]
+
+    def _stream_descriptors(self, layer, eids, enabled, visits, lookahead=None, buffer=None):
         lookup = self._keys[layer]
         keys = []
         for eid, expand in zip(eids, enabled, strict=True):
@@ -1002,7 +1093,15 @@ class StackedConditionalStore(_Records):
                 keys.append(base)
             if expand:
                 keys.append(res)
-        self._request(keys)
+        if visits > 1:
+            # Reserve each shared row once. Each additional use is a cache hit.
+            unique = list(dict.fromkeys(keys))
+            extra = sum(k[0] for k in keys) - sum(k[0] for k in unique)
+            self.res_lru_hits += extra
+            self.base_lru_hits += len(keys) - len(unique) - extra
+            self._request(unique, lookahead)
+        else:
+            self._request(keys, lookahead)
         self.token_visits += visits
         expanded = sum(enabled)
         self.expanded += expanded
@@ -1010,12 +1109,7 @@ class StackedConditionalStore(_Records):
         slots, stride, pin = self.pool.slots, self.pool.unit // 4, self.pin_stride // 4
         # The caller fenced the previous reader via its dependent router.
         # Prefill chunks can exceed a decode buffer and own their descriptors.
-        buf, desc = self._desc_buffers[self._desc_index]
-        if len(eids) == len(desc):
-            self._desc_index ^= 1
-        else:
-            buf = None
-            desc = np.empty((len(eids), 4), dtype=self._desc_type)
+        buf, desc = self._next_descriptors(len(eids)) if buffer is None else buffer
         for i, eid in enumerate(eids):
             index, base, res = lookup[eid]
             desc[i] = (
@@ -1089,6 +1183,7 @@ class StackedConditionalMoE:
             luts["rtr0p5"],
             luts["rtr2_g2"] if "rtr2_g2" in luts else build_rtr_multitable(luts["rtr2"], 2, 2),
         )
+        self.gu_luts = (luts.get("rtr0p5_g2", self.luts[0]), self.luts[1])
         prefix = f"model.layers.{layer_idx}.mlp.gate."
         self.router = steering[prefix + "weight"].astype(mx.float32)
         self.bias = steering[prefix + "e_score_correction_bias"].astype(mx.float32)
@@ -1264,8 +1359,9 @@ class StackedConditionalMoE:
 
     def _project(self, xb, xr, packed, fast, x_div=None):
         store, cfg = self.store, self.cfg
+        tables = self.gu_luts if xb.dtype == mx.float16 else self.luts
         gu = stacked_moe_matvec(
-            xb, xr, *packed, *self.luts, 2 * cfg.intermediate_size, store.offsets["gu"], x_div or self.k
+            xb, xr, *packed, *tables, 2 * cfg.intermediate_size, store.offsets["gu"], x_div or self.k
         )
         mid = self._activate(gu, fast)
         return stacked_moe_matvec(*mid, *packed, *self.luts, cfg.hidden_size, store.offsets["dn"])
@@ -1287,20 +1383,24 @@ class StackedConditionalMoE:
     def forward_fast_fused_prerot(self, h, xb, residual, conv, cache, cache_slot, T, tree_lag=None):
         flat = h.astype(mx.float32)
         store = self.store
-        target = self.lookahead.get(cache_slot) if T == 1 else None
+        # If a whole verification tree fits, descriptors can stay in router
+        # order. Avoid a sort, two gathers and a second host fence per visit.
+        direct = T == 1 or (tree_lag is not None and 5 * self.k * T <= store.pool.demand_units)
+        target = self.lookahead.get(cache_slot) if direct else None
         ahead = (flat @ target[1].T, target[2]) if target is not None else None
         grouped = T >= GEMM_MIN_TOKENS and tree_lag is None
         ids, weights, expand = route_top8(
             self._scores(flat), self.bias, self.params, store.resident and not grouped, lookahead=ahead
         )
-        if grouped or not store.resident:
-            # This single fence also retires all readers of the previous
-            # visit's slots. The residual rotation can stay lazy until MoE.
+        streaming = direct and not store.resident
+        if streaming:
+            mx.async_eval(ids, expand)
+        elif grouped or not store.resident:
             mx.eval(ids, expand)
         # Match the single-token reduction order before rounding to FP16.
         xr = xb if self.base_only else rht_in_2304_fast(flat, self.signs[1, "gu"], T=T, match_decode=True)
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
-        if grouped or (T > 1 and not store.resident):
+        if grouped or (not direct and not store.resident):
             dn = self._grouped(ids, expand, xb, xr, fast=True, tree=tree_lag is not None)
         elif store.resident:
             store.token_visits += T
@@ -1308,20 +1408,26 @@ class StackedConditionalMoE:
             store._expansions.append(expand)
             dn = self._project(xb, xr, (store.pinned[self.layer], store.arena_u32, ids), True)
         else:
-            routes = memoryview(ids).tolist()
-            masks = memoryview(expand).tolist()
-            packed = store._stream_descriptors(self.layer, routes[0], masks[0], 1)
-            if target is not None:
-                store.start_prefetch(target[0], routes[1], masks[1])
-                weights = weights[:1]
+            # Build the lazy projection while attention and routing execute.
+            # Do not submit it until both the descriptors and reads are ready.
+            n = T * self.k
+            buffer = store._next_descriptors(n)
+            packed = store.pinned.get(self.layer, store.arena_u32), store.arena_u32, buffer[0]
             dn = self._project(xb, xr, packed, True)
+            if target is not None:
+                weights = weights[:T]
         out, new_prev, raw = moe_wsum_sconv4_res_fused(
             dn, weights, prev, conv, residual, T, tree_lag=tree_lag
         )
         cache.set_conv_after(cache_slot, 3, prev, raw, new_prev)
-        if T == 1 and not store.resident:
-            # Run this visit's experts while Python builds the next attention
-            # graph. Only the next router waits for completion.
+        if streaming:
+            # The dependent router retires all previous readers before any
+            # arena slot is moved or reused. Only this visit's graph is lazy.
+            mx.eval(ids, expand)
+            routes = memoryview(ids).cast("B").cast("I").tolist()
+            masks = memoryview(expand).cast("B").tolist()
+            lookahead = (target[0], routes[n:], masks[n:]) if target is not None else None
+            store._stream_descriptors(self.layer, routes[:n], masks[:n], T, lookahead, buffer)
             mx.async_eval(out)
         return out
 

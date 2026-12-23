@@ -133,13 +133,18 @@ def _ds_decode(f: int, n: int) -> str:
     return "\n".join(src + ["return v;", "}"])
 
 
-def _ds_vector(f: int, n: int, t: int, m: int, lanes: int, rps: int) -> str:
+def _ds_vector(f: int, n: int, t: int, m: int, lanes: int, rps: int, *, indexed=False) -> str:
+    # Indexed rows are interleaved records with the scale following the codes.
+    row = "ids[first*width+row]" if indexed else "row"
+    scale = (f"((device const half*)code)[ids[first*width+row0+r]*wpr*2+{n*3//16}]"
+             if indexed else "scale[row0+r]")
     lut = f"lut{f}" if 3 <= f <= 5 else "levels"
     red = "\n".join(
         f"v+=simd_shuffle_xor(v,{1 << i}u);"
         for i in range(lanes.bit_length() - 2, -1, -1)
     )
     return f"""
+    const uint first=threadgroup_position_in_grid.y*{t}u;
     for(uint rb=block;rb<nb;rb+=workers) {{
         uint row0=rb*{m}u+(tid/{lanes}u)*{rps}u;
         uint sub=tid%{lanes}u;
@@ -148,14 +153,14 @@ def _ds_vector(f: int, n: int, t: int, m: int, lanes: int, rps: int) -> str:
             float4 xx[{t}][4];
             #pragma unroll
             for(uint u=0;u<{t}u;++u) {{
-                device const half4* xp=(device const half4*)(xin+u*{n}u+16*c);
+                device const half4* xp=(device const half4*)(xin+min(first+u,tokens-1u)*{n}u+16*c);
                 #pragma unroll
                 for(uint j=0;j<4;++j) xx[u][j]=float4(xp[j]);
             }}
             #pragma unroll
             for(uint r=0;r<{rps}u;++r) {{
                 uint row=min(row0+r,rows-1u);
-                Chunk w=unpack{f}(code+ulong(row)*wpr,c,tab,{lut});
+                Chunk w=unpack{f}(code+ulong({row})*wpr,c,tab,{lut});
                 #pragma unroll
                 for(uint j=0;j<4;++j) {{
                     float4 ww=float4(w.q[j]);
@@ -172,8 +177,8 @@ def _ds_vector(f: int, n: int, t: int, m: int, lanes: int, rps: int) -> str:
                 float4 a=acc[r][u];
                 float v=(a.x+a.y)+(a.z+a.w);
                 {red}
-                if(sub==0 && row0+r<rows)
-                    y[ulong(u)*width+out0+row0+r]=v*float(scale[row0+r]);
+                if(sub==0 && row0+r<rows && first+u<tokens)
+                    y[ulong(first+u)*width+out0+row0+r]=v*float({scale});
             }}
         }}
     }}
@@ -254,6 +259,7 @@ def _ds_kernel(
     rps: int,
     limit: int,
     splits: int,
+    factory=mx.fast.metal_kernel,
 ):
     cap = max(4, max(_DS_SIZE.get(f, 0) for f in fs))
     assert 2 * (cap + (m + t) * k) <= 32768
@@ -326,7 +332,7 @@ def _ds_kernel(
         }
         """
     tag = "_".join(map(str, fs))
-    return mx.fast.metal_kernel(
+    return factory(
         name=(
             f"ink_se_ds_{mode}_n{n}_f{tag}_m{m}_t{t}_k{k}_s{sg}"
             f"_l{lanes}_r{rps}_p{limit}_z{splits}"
@@ -337,6 +343,18 @@ def _ds_kernel(
         source=src,
         header=header,
     )
+
+
+def _dot_tile(total_out, tokens, match_decode):
+    """Shared MLX and Metal 4 launch geometry for the dense dot product."""
+    large = total_out >= 32768
+    sg = (8 if match_decode else 4) if large else 2
+    lanes = 8 if large and (tokens == 1 or match_decode) else 16
+    rows = 4 if large and tokens == 1 else (2 if tokens == 1 or large else 1)
+    # Two candidates reuse the unpack without spilling four independent
+    # FP32 accumulators per row on M5.
+    tile = min(tokens, 2) if match_decode else tokens
+    return sg * 32 // lanes * rows, tile, sg, lanes, rows, 640 if large else 0
 
 
 def dense_stage_matmul_evolved(
@@ -351,6 +369,7 @@ def dense_stage_matmul_evolved(
     total_out: int,
     T: int,
     fast_luts: dict[str, mx.array],
+    *, match_decode: bool = False,
 ) -> mx.array:
     """SpecEvolve M5 Metal 4 DenseStage matmul (`T==1`, `T>=9`, and large LM head `T>=5`)."""
     fs = tuple(sorted(set(fids)))
@@ -370,14 +389,11 @@ def dense_stage_matmul_evolved(
     ):
         mode = "unpack"
         sg, m, t, k, lanes, rps = 8, 16, 1, 0, 0, 0
-    elif T <= 4:
-        mode = "dot"
-        sg = 4 if large else 2
-        lanes = 8 if large and T == 1 else 16
-        rps = 4 if large and T == 1 else (2 if T == 1 or large else 1)
-        m, t, k = sg * 32 // lanes * rps, T, 0
-        if large:
-            limit = 640
+    elif T <= 4 or match_decode:
+        # A verify tile shares each unpack across candidates, keeping the
+        # single-token lane assignment and FP32 reduction order.
+        mode, k = "dot", 0
+        m, t, sg, lanes, rps, limit = _dot_tile(total_out, T, match_decode)
     else:
         mode = "mpp"
         lanes = rps = 0
@@ -391,7 +407,7 @@ def dense_stage_matmul_evolved(
 
     counts = [(hi - lo + m - 1) // m for lo, hi in slices]
     blocks = sum(min(c, limit) if limit else c for c in counts)
-    ty = (T + t - 1) // t if mode == "mpp" else 1
+    ty = (T + t - 1) // t if mode != "unpack" else 1
     if mode == "mpp" and not large:
         groups = blocks * ty
         bound = 8 if T <= 16 else 4

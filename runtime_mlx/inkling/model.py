@@ -29,49 +29,53 @@ import mlx.core as mx
 import numpy as np
 
 from ..automaton_common import mlx_router_assignments
-from ..lora import _add_deltas, _factors, _match_adapters
-
 from ..inkling_codec import build_latin_codec_mask, resolve_codec
-
+from ..lora import _add_deltas, _factors, _match_adapters
 from .fast_kernels import (
     DenseStage,
     UnifiedMoESide,
     _has_mpp,
     _is_m4,
-    fp8_e4m3_quantize_f16_to_u8,
-    kv_h128_q4_quantize,
-    kv_rht128_lm_quantize,
     block_attn_res_fused,
     block_attn_res_norm_rht_fast,
     build_fast_luts,
     compute_moe_sorted_offsets,
     embed_lookup_gpu,
+    fp8_e4m3_quantize_f16_to_u8,
     gqa_relpos_sinks_sdpa_fast,
     kv_dyn_sconv4_norm_fused,
+    kv_h128_q4_quantize,
+    kv_rht128_lm_quantize,
     kv_sconv4_norm_fused,
-    make_tree_spec,
+    make_tree_spec,  # noqa: F401 - public re-export
     moe_wsum_sconv4_res_fused,
     msg_blend_norm_3x_fused,
-    msg_blend_norm_fused,
+    msg_blend_norm_fused,  # noqa: F401 - public re-export
     msg_blend_norm_rht_fast,
     plan_unified_moe_evolved,
     q_rel_clip_fused,
     qkv_rel_prep_sliding_fused,
     rht_in_2304_fast,
     rht_in_3072_gated_fast,
+    rht_out_384_fast,
     rht_out_1024_fast,
     rht_out_2304_1d_fast,
     rht_out_2304_fast,
     rht_out_3072_fast,
-    rht_out_384_fast,
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
     swiglu_rht_1152_fast,
 )
 from .format_metadata import (
-    CUSTOM_RTR_FORMATS, FMT_ID as FMT_ID, FMT_PARAMS, HASH_MULT_U32,
-    ID_TO_FMT, NVFP4_FID, PERIODIC_RTR_KSEQ, rtr_bit_offsets,
+    CUSTOM_RTR_FORMATS,
+    FMT_ID,  # noqa: F401 - public re-export
+    FMT_PARAMS,
+    HASH_MULT_U32,
+    ID_TO_FMT,
+    NVFP4_FID,
+    PERIODIC_RTR_KSEQ,
+    rtr_bit_offsets,
 )
 from .k2v1_disk import DiskQ8LRUSlot
 from .k2v1_kernels import (
@@ -104,7 +108,6 @@ from .split import (
     load_luts,
     load_packed_arrays,
 )
-
 
 GLOBAL_KV_MODES = (
     "fp16",
@@ -176,7 +179,7 @@ def parse_global_kv_plan(spec: str | dict[int, tuple[int, int]] | None) -> dict[
 
 
 def _resolve_slot_kv_bits(
-    cfg: "Inkling2Config",
+    cfg: Inkling2Config,
     layer_idx: int,
     slot: int,
     is_sliding: bool,
@@ -243,7 +246,7 @@ class Inkling2Config:
             self.global_kv_plan = parse_global_kv_plan(self.global_kv_plan)
 
     @classmethod
-    def from_json(cls, path: Path) -> "Inkling2Config":
+    def from_json(cls, path: Path) -> Inkling2Config:
         raw = json.loads(path.read_text())
         tc = raw.get("text_config", raw)
         lc = tc.get("loop_config", {})
@@ -408,6 +411,8 @@ class Inkling2Cache:
     `mx.concatenate` copies) and falls back cleanly to dynamic `float32` buffers on miniature test configs.
     """
 
+    match_tree_decode = False
+
     def __init__(self, cfg: Inkling2Config):
         self.cfg = cfg
         n_slots = cfg.total_visits
@@ -451,14 +456,14 @@ class Inkling2Cache:
         self._spec_conv_full: list[list[mx.array | None]] = [[None, None, None, None] for _ in range(n_slots)]
         self._spec_conv_pair: list[list[tuple[mx.array, mx.array] | None]] = [[None, None, None, None] for _ in range(n_slots)]
 
-    def clone(self) -> "Inkling2Cache":
+    def clone(self) -> Inkling2Cache:
         """Independent, evaluated copy of this cache (KV, conv state and lengths), e.g. to snapshot a prefilled prompt.
 
         Must not be called mid speculative verify; the copy starts with no verify in progress.
         """
         if self._spec_recording:
             raise RuntimeError("cannot clone an Inkling2Cache during speculative verification")
-        new = object.__new__(Inkling2Cache)
+        new = object.__new__(type(self))
         new.__dict__.update(self.__dict__)
         n_slots = len(self.keys)
 
@@ -920,7 +925,7 @@ class Inkling2Cache:
         return K, V
 
     def update_conv(self, slot: int, conv_idx: int, x_btc: mx.array, kernel_size: int) -> mx.array:
-        B, T, C = x_btc.shape
+        B, _, C = x_btc.shape
         need = kernel_size - 1
         prev = self.conv_states[slot][conv_idx]
         if prev is None:
@@ -1368,12 +1373,12 @@ class PackedEmbed:
                 raw = np.pad(raw, ((0, 0), (0, -raw.shape[1] % 4)))
             offsets, mask, shift, group = _embedding_fields(fmt, self.hidden_size)
             table = arrays[key + "_levels"] if fmt.startswith("lm") else luts[fmt]
-            buckets.append(dict(
-                lo=start, hi=start + rows, codes=raw.view(np.uint32), offsets=offsets,
-                scales=np.asarray(arrays[key + "_scales"]).reshape(rows),
-                table=np.asarray(table).reshape(-1), mask=mask, shift=shift, group=group,
-                signs_in=np.asarray(arrays[key + "_signs_in"], dtype=np.float32),
-            ))
+            buckets.append({
+                "lo": start, "hi": start + rows, "codes": raw.view(np.uint32), "offsets": offsets,
+                "scales": np.asarray(arrays[key + "_scales"]).reshape(rows),
+                "table": np.asarray(table).reshape(-1), "mask": mask, "shift": shift, "group": group,
+                "signs_in": np.asarray(arrays[key + "_signs_in"], dtype=np.float32),
+            })
             start += rows
 
         if self._fast:
@@ -1450,7 +1455,7 @@ class PackedLMHead:
         self._fast = self.hidden_size == 2304 and fast_luts is not None
         npz = load_packed_arrays(packed_dir, "head_packed")
         order_full = np.array(npz["order"], dtype=np.int32)
-        self.vocab_size = int(len(order_full))
+        self.vocab_size = len(order_full)
 
         keep_mask: np.ndarray | None = None
         if self.codec == "latin":
@@ -1464,7 +1469,7 @@ class PackedLMHead:
         else:
             order = order_full
 
-        self.active_vocab_size = int(len(order))
+        self.active_vocab_size = len(order)
         self.order_np = order
         self.order_mx = mx.array(order)
         v2o = np.full(self.vocab_size, -1, dtype=np.int32)
@@ -1765,6 +1770,12 @@ class PackedLMHead:
 
         wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits, shortlist_ids=shortlist_ids)
 
+        cached[cache_key] = self.draft_scorer(cap, wq_all, sc_all, bi_all, order_sub, qbits)
+        return cached[cache_key]
+
+    @staticmethod
+    def draft_scorer(cap, wq_all, sc_all, bi_all, order_sub, qbits):
+        """Score an independently packed proposal shortlist in vocabulary order."""
         def _make_compiled_post(k_val: int):
             if k_val == 1:
                 @mx.compile
@@ -1799,7 +1810,6 @@ class PackedLMHead:
                 post_by_k[k] = fn
             return fn(scores)
 
-        cached[cache_key] = _batched_topk_probs
         return _batched_topk_probs
 
     def get_draft_head_sampler(
@@ -2013,6 +2023,15 @@ def _msg_1x_compiled(h: mx.array, msg: mx.array, dh: mx.array, dm: mx.array, fm:
     hn = mx.fast.rms_norm(h, None, 1e-6).astype(mx.bfloat16)
     mn = mx.fast.rms_norm(msg, None, 1e-6).astype(mx.bfloat16)
     return (hn @ dh.T + mn @ dm.T) @ fm.T
+
+
+@mx.compile
+def _msg_verify(h, msg, dh, dm, fm):
+    # Keep the token axis in the batch even for a wide candidate tree.
+    hn = mx.fast.rms_norm(h, None, 1e-6).astype(mx.bfloat16)
+    mn = mx.fast.rms_norm(msg, None, 1e-6).astype(mx.bfloat16)
+    g = batched_matvec(hn, dh[..., None, :, :]) + batched_matvec(mn, dm[..., None, :, :])
+    return batched_matvec(g, fm[..., None, :, :])
 
 
 _ATTN_PROJECTIONS = {
@@ -2231,27 +2250,28 @@ class PackedDecoderLayer:
         tree_mask = tree_spec["mask_mx"] if tree_spec is not None else None
 
         # 1. Attn input AttnRes + optional batched message gates + layernorm + 5-matrix batched RHT-2304
-        use_qkv_sg8 = (4 <= T <= 8) if _is_m4() else (5 <= T <= 8)
+        exact_tree = tree_spec is not None and cache.match_tree_decode
+        use_qkv_sg8 = not exact_tree and (4 if _is_m4() else 5) <= T <= 8
         if self.is_sliding:
             if messages is None:
                 if self.attn_in_q is not None:
                     q_in = block_attn_res_fused(self.attn_in_q, blocks_cat, n_blocks, h, norm_w=self.in_ln)[0]
                 else:
                     q_in = rms_norm(h, self.in_ln, cfg.rms_norm_eps)
-                x_rot5 = rht_in_2304_fast(q_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=False, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
+                x_rot5 = rht_in_2304_fast(q_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=False, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8, match_decode=exact_tree)
             else:
                 h_a = block_attn_res_fused(self.attn_in_q, blocks_cat, n_blocks, h)[0]
-                fg_mg3 = _msg_3x_shared_h_compiled(h_a, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
+                fg_mg3 = (_msg_verify if exact_tree else _msg_3x_shared_h_compiled)(h_a, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
                 qkv_in = msg_blend_norm_3x_fused(h_a, messages[:3], fg_mg3, self.in_ln, T, h_shared=True, norm_shared=True)
                 q_in = qkv_in[0]
-                x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
+                x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8, match_decode=exact_tree)
         else:
             if self.attn_in_q is None:
                 qkv_h = mx.broadcast_to(h[None, :, :], (3, T, 2304))
             else:
                 qkv_h = block_attn_res_fused(self.attn_in_q, blocks_cat, n_blocks, h)
             if messages is not None:
-                fg_mg3 = _msg_3x_split_h_compiled(qkv_h, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
+                fg_mg3 = (_msg_verify if exact_tree else _msg_3x_split_h_compiled)(qkv_h, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
                 qkv_in = msg_blend_norm_3x_fused(qkv_h, messages[:3], fg_mg3, self.qkv_in_ln, T, h_shared=False, norm_shared=False)
                 q_in, k_in, v_in = qkv_in[0], qkv_in[1], qkv_in[2]
             else:
@@ -2259,14 +2279,17 @@ class PackedDecoderLayer:
                 k_in = rms_norm(qkv_h[1], self.k_in_ln, cfg.rms_norm_eps)
                 v_in = rms_norm(qkv_h[2], self.v_in_ln, cfg.rms_norm_eps)
                 qkv_in = mx.stack([q_in, k_in, v_in], axis=0)
-            x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
+            x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8, match_decode=exact_tree)
 
         # 2. Fused 5-matrix QKV + Rel + O_Gate stage (1 launch!)
         # Sliding prep consumes a single unsplit buffer. Adapted projections must
         # first return to the original basis, before clipping or convolution.
         fused_sliding = self.is_sliding and not self.has_qkv_out_rot and not self.user_loras
-        use_split_parts = (T > 8) and not fused_sliding
-        if use_split_parts:
+        use_split_parts = (T > 8) and not fused_sliding and not exact_tree
+        if exact_tree:
+            y_qkv = self.qkv_stage.matmul_verify(x_rot5, T)
+            o_gate_raw = y_qkv[:, 5504:8576]
+        elif use_split_parts:
             q_raw, k_raw, v_raw, rel_raw, o_gate_raw = self.qkv_stage.matmul_rotated_f16_parts(x_rot5, T, W_cached=qkv_w_cached)
             y_qkv = None
         else:
@@ -2378,12 +2401,13 @@ class PackedDecoderLayer:
                 q, KV_buf, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
                 T, kv_len, kv_start, q_pos0, kv_cap, self.is_sliding,
                 tree_depth=tree_depth, tree_mask=tree_mask,
-                kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc, kv_lm_spec=kv_lm_spec,
+                kv_fp8=kv_is_fp8, kv_q4_scales=kv_q4_sc, kv_lm_spec=kv_lm_spec, match_decode=exact_tree,
             )
 
         # 5. Fused Gate*Attn + RHT-3072 -> O projection -> Post-Attn ShortConv4 (+ Residual)
         o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
-        o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
+        o_out = (self.o_stage.matmul_verify(o_rot, T) if exact_tree
+                 else self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached))
         if self.o_out_rot is not None:
             o_out = rht_out_2304_1d_fast(o_out, self.o_out_rot) if o_out.shape[-1] == 2304 else rht_apply_out(o_out, self.o_out_rot)
         if "o_lin" in self.user_loras:
@@ -2407,7 +2431,7 @@ class PackedDecoderLayer:
             h_mlp_f16, x_rot_gu = block_attn_res_norm_rht_fast(self.mlp_in_q, local_blocks, n_local, h_post, self.post_attn_ln, self.moe.gu_signs_in)
         else:
             h_m = block_attn_res_fused(self.mlp_in_q, local_blocks, n_local, h_post)[0]
-            fg_mg = _msg_1x_compiled(h_m, messages[3], self.mlp_dh, self.mlp_dm, self.mlp_fm)
+            fg_mg = (_msg_verify if exact_tree else _msg_1x_compiled)(h_m, messages[3], self.mlp_dh, self.mlp_dm, self.mlp_fm)
             h_mlp_f16, x_rot_gu = msg_blend_norm_rht_fast(h_m, messages[3], fg_mg, self.post_attn_ln, self.moe.gu_signs_in)
 
         return self.moe.forward_fast_fused_prerot(h_mlp_f16, x_rot_gu, residual, self.post_mlp_conv_w, cache, cache_slot, T, tree_lag=tree_lag)
@@ -2424,7 +2448,7 @@ class PackedDecoderLayer:
         kv_commit: bool = True,
     ) -> mx.array:
         cfg = self.cfg
-        B, T, H = hidden_states.shape
+        B, T, _ = hidden_states.shape
         block_residual = hidden_states
 
         if self.is_sliding:
@@ -2646,9 +2670,7 @@ class Inkling2LoopPackedMLX:
     def _use_l18_memory(self) -> bool:
         if self.l18_memory is None:
             return False
-        if self.split is not None and self.split.bypass_l18_for_mode(self._active_router_mode):
-            return False
-        return True
+        return self.split is None or not self.split.bypass_l18_for_mode(self._active_router_mode)
 
     def make_cache(self) -> Inkling2Cache:
         c = Inkling2Cache(self.cfg)

@@ -12,7 +12,7 @@ from . import server
 from .cli import build_parser
 from .inkling.stacked import Inkling2StackedMLX, StackedPromptCache, stream_stacked
 from .inkling.stacked.model import StackedCache
-from .test_inkling_stacked import tiny as tiny
+from .test_inkling_stacked import tiny as tiny  # noqa: PLC0414 - pytest fixture
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -187,3 +187,34 @@ def test_cuda_keeps_its_own_cache_options(tiny, monkeypatch):
     monkeypatch.setattr(cuda_server, "Engine", check)
     with pytest.raises(RuntimeError, match="reached CUDA"):
         server.serve(args)
+
+
+def test_draft_snapshots_follow_exact_prefix_and_drafter_identity(model):
+    class TapHistory:
+        target_layer_ids = (0, model.cfg.total_visits)
+
+        def reset(self):
+            self.ctx_k = []
+            self.ctx_v = []
+
+        def push_context(self, taps, start):
+            assert start == sum(len(x) for x in self.ctx_k)
+            self.f_rnn = taps[-1]
+            self.ctx_k.append(taps)
+
+        def context_state(self):
+            return list(self.ctx_k)
+
+        def restore_context(self, state):
+            self.ctx_k = list(state)
+            self.ctx_v = []
+
+    entries = StackedPromptCache()
+    a, b = TapHistory(), TapHistory()
+    for drafter, expected in [(a, 0), (a, 8), (a, 8), (b, 0), (None, 0)]:
+        _, cache, reused = entries.prefill(model, list(range(10)), prefill_chunk=4, drafter=drafter)
+        with closing(cache):
+            assert reused == expected
+            if drafter is not None:
+                assert [len(t) for t in drafter.ctx_k] == [4, 4, 2]
+                assert len(entries._entries[0]["drafter"]) == 2

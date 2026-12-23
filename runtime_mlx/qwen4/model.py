@@ -13,32 +13,33 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 import weakref
-from functools import lru_cache, partial
+from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
+from functools import cache, lru_cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, e4m3_table_np, rtr_wpr
 from runtime_cuda.qwen4.codec import (
-    ColdExpertBlobStore,
     E2M1_NP,
     ID_TO_FMT,
     PERIODIC_RTR_KSEQ,
-    PLETableReader,
+    ColdExpertBlobStore,
     Qwen4Config,
     SplitRouters,
     build_expert_slabs,
     compute_qwen4_ngram_ids_np,
+    decode_trellis_np,
     expert_lut_overrides,
     expert_slab_formats,
-    decode_trellis_np,
     fwht_pow2_np,
     h16_matrix_np,
     is_rtr_fmt,
@@ -52,13 +53,11 @@ from runtime_mlx.automaton_common import mlx_router_assignments
 
 from .. import lamq as L
 from ..chunk_gdn import CHUNK_SIZE, chunk_gated_delta_mlx
-from ..model import _with_vjp
-from ..vision_common import IMAGE_TOKEN_ID
-from ..prompt_cache_disk import CudaPromptCache
-from ..runtime import match_prompt, prefill_checkpoints, store_prompt
+from ..inkling.fast_kernels import (
+    FMT_ID as FK_FMT_ID,
+)
 from ..inkling.fast_kernels import (
     DenseStage,
-    FMT_ID as FK_FMT_ID,
     UnifiedMoESide,
     _is_m4,
     _lut_inputs,
@@ -75,6 +74,12 @@ from ..inkling.fast_kernels import (
 )
 from ..inkling.kernels import trellis_dense_matmul
 from ..inkling.model import logits_to_probs
+from ..model import _with_vjp
+from ..prompt_cache_disk import CudaPromptCache
+from ..runtime import match_prompt, prefill_checkpoints, store_prompt
+from ..vision_common import IMAGE_TOKEN_ID
+from . import decode, gdn
+from .tables import PackedRows, PLETableReader
 
 if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
@@ -142,8 +147,8 @@ def _block16_rht_in_mx(x: mx.array, s_blk: mx.array) -> mx.array:
     return (xb @ H16.T).reshape(orig)
 
 
-_q4_group_sum_k = mx.fast.metal_kernel(
-    name="q4_group_sum", input_names=["x"], output_names=["out"],
+_q4_group_norm_k = mx.fast.metal_kernel(
+    name="q4_group_norm", input_names=["x", "weight", "eps"], output_names=["out"],
     source="""
         #pragma clang fp contract(off)
         uint row = threadgroup_position_in_grid.x;
@@ -158,9 +163,11 @@ _q4_group_sum_k = mx.fast.metal_kernel(
         uint lane = thread_index_in_simdgroup;
         if (lane == 0) buf[simdgroup_index_in_threadgroup] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simdgroup_index_in_threadgroup == 0) {
-            sum = simd_sum(lane < D / 128 ? buf[lane] : 0.f);
-            if (lane == 0) out[row] = sum;
+        sum = simd_sum(lane < D / 128 ? buf[lane] : 0.f);
+        float scale = metal::precise::rsqrt(sum * (1.f / D) + eps);
+        for (uint j = 0; j < 4; ++j) {
+            uint i = base + j;
+            out[i] = ACT((float(x[i]) * scale) * (1.f + float(weight[i % W])));
         }
     """,
 )
@@ -168,17 +175,14 @@ _q4_group_sum_k = mx.fast.metal_kernel(
 
 @mx.compile
 def _q4_group_norm(x, weight, eps, group_size):
-    # Read four values per thread in MLX reduction order, without writing
-    # expanded FP32 activations or their squares. Let MLX apply its own
-    # reciprocal and rsqrt so the last BF16 rounding matches mx.mean.
-    sums = _q4_group_sum_k(
-        inputs=[x], template=[("D", group_size)],
+    # Each SIMD group repeats the small final reduction so it can apply
+    # the gain immediately, in MLX's FP32 reduction and rounding order.
+    return _q4_group_norm_k(
+        inputs=[x, weight, mx.array(eps, mx.float32)],
+        template=[("D", group_size), ("W", weight.size), ("ACT", x.dtype)],
         grid=(x.size // 4, 1, 1), threadgroup=(group_size // 4, 1, 1),
-        output_shapes=[(x.size // group_size, 1)], output_dtypes=[mx.float32],
+        output_shapes=[x.shape], output_dtypes=[x.dtype],
     )[0]
-    xg = x.astype(mx.float32).reshape(-1, group_size)
-    out = (xg * mx.rsqrt(sums * (1.0 / group_size) + eps)).reshape(x.shape)
-    return (out * (1.0 + weight.astype(mx.float32))).astype(x.dtype)
 
 
 _q4_hc_mix_k = mx.fast.metal_kernel(
@@ -434,7 +438,7 @@ _q4_gdn_pre_batch_k = mx.fast.metal_kernel(
 )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _q4_gdn_prefill_k(n_states: int):
     # Separate output buffers let rollback free rejected states immediately.
     # Long histories use one time-major buffer to stay within Metal's binding limit.
@@ -492,7 +496,7 @@ def _q4_gdn_prefill_k(n_states: int):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _q4_gdn_post_batch_k(eps: float, gate_sigmoid: bool):
     # Flatten B, T and HV into the grid. Each DV threads normalize one head.
     src = """
@@ -750,7 +754,8 @@ class PackedQwen4LinearMLX:
 
     def _as_q8(self, extra_rows=None):
         codes, scales, biases = _repack_packed_linear_to_mlx_q8(self, extra_rows)
-        return PackedQwen4LinearMLX("q8", (self.m, self.n), dict(codes=codes, scales=scales, biases=biases), {})
+        tensors = {"codes": codes, "scales": scales, "biases": biases}
+        return PackedQwen4LinearMLX("q8", (self.m, self.n), tensors, {})
 
     def _q8(self, x):
         return _q8_matmul(x, (self.codes, self.scales, self.biases))
@@ -807,9 +812,7 @@ class FusedDenseStageMLX:
         x2 = x.reshape(-1, self.n)
         T = x2.shape[0]
         nm = len(self.linears)
-        # Note: L.rot_apply indexes signs by (v % srows), so tile [T, nm, n] -> rot -> transpose [nm, T, n]
-        x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.n))
-        xr = _rot_apply_vec(x_tnm, self.s_in_stack, out_half=True).transpose(1, 0, 2)
+        xr = _rotate_inputs(x2, self.s_in_stack)
         if self.all_same_m_rot:
             m0 = self.linears[0].m
             y_all = self.stage.matmul_rotated_f16(xr, T)  # [T, nm * m0]
@@ -824,6 +827,13 @@ class FusedDenseStageMLX:
         return outs
 
 
+def _rotate_inputs(x, signs):
+    if x.shape[1] == 2048 and 1 <= x.shape[0] <= 4 and mx.default_device() == mx.gpu:
+        return decode.rotate_inputs(x, signs)
+    expanded = mx.broadcast_to(x[:, None], (x.shape[0], signs.shape[0], x.shape[1]))
+    return _rot_apply_vec(expanded, signs, out_half=True).transpose(1, 0, 2)
+
+
 class PackedQwen4EmbedMLX:
     """Stream untouched 16-bit embeddings, keeping quantized buckets on the CPU."""
 
@@ -831,6 +841,8 @@ class PackedQwen4EmbedMLX:
         self.meta = json.loads((packed_dir / "embed_meta.json").read_text())
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         path = packed_dir / "embed_packed.safetensors"
+        self._path = path
+        self._gpu = self._dense_gpu = None
         self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
         if self._stream is not None:
             return
@@ -853,8 +865,36 @@ class PackedQwen4EmbedMLX:
             self.buckets.append(d)
 
     def close(self) -> None:
+        self._gpu = self._dense_gpu = None
         if self._stream is not None:
             self._stream.close()
+
+    def enable_gpu(self) -> bool:
+        """Keep the original embedding precision for dependent draft tokens."""
+        if mx.default_device() != mx.gpu or os.getenv("LAMQ_DISABLE_QWEN4_GPU_EMBED") == "1":
+            return False
+        if self._gpu is not None:
+            return True
+        device = mx.device_info()
+        if (device["memory_size"] < 64 * 1024**3
+                or device["max_recommended_working_set_size"] - mx.get_active_memory() < 4 * self.V * self.D):
+            return False
+        if self._stream is not None:
+            # The 14 GB pack is an unquantized BF16 bucket. Preserve its
+            # optional permutation without materializing a reordered copy.
+            bucket = self.meta["buckets"][0].get("bucket", 0)
+            table = mx.load(str(self._path))[f"b{bucket}.dense"]
+            local = self._stream.local_rows
+            order = None if local is None else mx.array(local, mx.int32)
+            mx.eval(table, order)
+            self._dense_gpu = (table, order)
+            self._gpu = lambda ids: table[ids if order is None else order[ids]].astype(mx.bfloat16)
+        elif 0 < self.D <= 8192 and not self.D & (self.D - 1):
+            self._gpu = PackedRows(self)
+        return self._gpu is not None
+
+    def lookup_gpu(self, ids: mx.array) -> mx.array:
+        return self._gpu(ids)
 
     def lookup(self, ids_np: np.ndarray | mx.array) -> mx.array:
         """Decode rows, preserving the stored precision of dense 16-bit embeddings."""
@@ -982,9 +1022,7 @@ class PackedQwen4LMHeadMLX:
         parts = []
         for g in self._fast_groups:
             if g["kind"] == "stage":
-                nm = g["n_mats"]
-                x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
-                xr = _rot_apply_vec(x_tnm, g["s_in"], out_half=True).transpose(1, 0, 2)
+                xr = _rotate_inputs(x2, g["s_in"])
                 parts.append(g["stage"].matmul_rotated_f16(xr, T))
             else:
                 bk = g["bucket"]
@@ -1089,6 +1127,7 @@ _qwen4_softmax_top8_norm_k = mx.fast.metal_kernel(
         for (uint i = 0; i < 8; ++i) {
             uint id = 4 * lane + (i & 3) + (i / 4) * 128;
             p[i] = logits[row * 256 + id];
+            if constexpr (SPLIT > 0) p[i] += logits[SPLIT + row * 256 + id];
             m = max(m, p[i]);
         }
         m = simd_max(m);
@@ -1120,9 +1159,11 @@ _qwen4_softmax_top8_norm_k = mx.fast.metal_kernel(
 
 
 def _qwen4_softmax_top8_norm(logits):
-    rows = logits.shape[0]
+    # Native verification can pass two split-K partials as [2, tokens, 256].
+    rows = logits.shape[-2]
+    split = rows * 256 if logits.ndim == 3 else 0
     return _qwen4_softmax_top8_norm_k(
-        inputs=[logits], grid=(32 * rows, 1, 1), threadgroup=(32, 1, 1),
+        inputs=[logits], template=[("SPLIT", split)], grid=(32 * rows, 1, 1), threadgroup=(32, 1, 1),
         output_shapes=[(rows, 8)] * 2, output_dtypes=[mx.uint32, mx.float32],
     )
 
@@ -1221,7 +1262,7 @@ class PackedQwen4MoEMLX:
 
         self.H = int(em["hidden_size"])
         self.I = int(em["intermediate_size"])
-        self.E = int(len(self.gu_fmt))
+        self.E = len(self.gu_fmt)
         self.gu_slabs: dict[str, dict[str, mx.array]] = {}
         self.dn_slabs: dict[str, dict[str, mx.array]] = {}
 
@@ -1339,6 +1380,19 @@ class PackedQwen4MoEMLX:
         # Both unified buffers and their sign tables are materialized at this point.
         self.gu_slabs.clear()
         self.dn_slabs.clear()
+        self._short_moe = (
+            self.H == 2048 and self.I == 512 and self.E == 256
+            and self._gu_s_out_all is None and self._dn_s_out_all is None
+            and all(s._periodic and not s.has_nvfp4 for s in (self._gu_side, self._dn_side))
+            and mx.default_device() == mx.gpu and mx.device_info()["architecture"].startswith("applegpu_g17")
+        )
+        self._joint_signs = None
+        if (self._short_moe and self.shared_gu_fused.can_fuse and self.shared_down._stage is not None
+                and self.shared_gate.m == self.shared_up.m == self.shared_down.n == 512
+                and all(p.s_out is None and p.lora_A is None and p.row_scale is None
+                        for p in (self.shared_gate, self.shared_up, self.shared_down))):
+            self._joint_signs = mx.concatenate([self.shared_gu_fused.s_in_stack, self.gu_s_in.reshape(1, self.H)])
+            mx.eval(self._joint_signs)
         self._fast_moe = True
 
     @staticmethod
@@ -1350,11 +1404,15 @@ class PackedQwen4MoEMLX:
             return mx.slice(buffer, offsets[e:e + 1], [0], [m * width]).reshape(m, width)
 
         if fmt == "nvfp4r":
-            return dict(codes=take(side.codes, side.exp_code_off, n // 8).view(mx.uint8),
-                        block_scales=take(side.nv_scales, side.exp_nv_scale_off, n // 16),
-                        outer=side.nv_outer[e], s_blk=s_blk[e])
-        weights = dict(codes=take(side.codes, side.exp_code_off, rtr_wpr(n, fmt)),
-                       scales=take(side.scales, side.exp_scale_off, 1).reshape(m))
+            return {
+                "codes": take(side.codes, side.exp_code_off, n // 8).view(mx.uint8),
+                "block_scales": take(side.nv_scales, side.exp_nv_scale_off, n // 16),
+                "outer": side.nv_outer[e], "s_blk": s_blk[e],
+            }
+        weights = {
+            "codes": take(side.codes, side.exp_code_off, rtr_wpr(n, fmt)),
+            "scales": take(side.scales, side.exp_scale_off, 1).reshape(m),
+        }
         if s_out is not None and (mask is None or np.asarray(mask)[e]):
             weights["s_out"] = s_out[e]
         return weights
@@ -1399,12 +1457,21 @@ class PackedQwen4MoEMLX:
         mid = _pc_swiglu_c(gu_out, self.I)
         return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts), gu_out
 
-    def _fast_experts(self, x, part, top_w=None, sh=None):
+    def _fast_experts(self, x, part, top_w=None, sh=None, xr_gu=None):
         """Reuse one expert ordering for both tiled projections."""
         k = part.shape[1]
         eids = part.reshape(-1).astype(mx.uint32)
         order = compute_moe_sorted_offsets(eids, self.E) if eids.size > _MAX_ROUTED_SLOTS else None
-        xr_gu = _rot_apply_vec(x, self.gu_s_in, out_half=True)
+        if xr_gu is None:
+            xr_gu = _rot_apply_vec(x, self.gu_s_in, out_half=True)
+
+        if (self._short_moe and not self._training_mode and k == 8 and 1 <= x.shape[0] <= 4
+                and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu):
+            plan = decode.verify_plan(eids) if eids.size > 8 else None
+            gu = decode.project(self._gu_side, xr_gu, eids, k, plan)
+            xr_dn = decode.routed_swiglu(gu, self._dn_s_in_all, eids)
+            down = decode.project(self._dn_side, xr_dn, eids, 1, plan)
+            return _q4_moe_sum(down, top_w, sh)
 
         if self._gu_s_blk_all is not None:
             x_rep = mx.repeat(x, k, axis=0)
@@ -1467,8 +1534,20 @@ class PackedQwen4MoEMLX:
         k = self.cfg.num_experts_per_tok
         kth = min(k, self.E - 1)  # argpartition needs an in-range index even when routing to every expert.
 
-        sh_g, sh_u = self.shared_gu_fused(x)
-        sh = self.shared_down(nn.silu(sh_g) * sh_u)
+        xr_gu = None
+        if (self._fast_moe and self._joint_signs is not None and not self._training_mode
+                and 1 <= N <= 4 and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu
+                and not (self.shared_gate.user_loras or self.shared_up.user_loras or self.shared_down.user_loras)):
+            # Rotate for all three projections once. The shared expert has
+            # no output rotation or adapter, so keep its gate/up pair packed.
+            xr = decode.rotate_inputs(x, self._joint_signs)
+            xr_gu = xr[2]
+            gu = self.shared_gu_fused.stage.matmul_rotated_f16(xr[:2], N)
+            down_in = decode.routed_swiglu(gu, self.shared_down.s_in, mx.zeros((N,), mx.uint32))
+            sh = self.shared_down._stage.matmul_rotated_f16(down_in, N).astype(x.dtype)
+        else:
+            sh_g, sh_u = self.shared_gu_fused(x)
+            sh = self.shared_down(nn.silu(sh_g) * sh_u)
         sh = mx.sigmoid(_steering_linear(x, self.shared_gate_w)) * sh
 
         logits = x.astype(mx.float32) @ self.router_w.T
@@ -1504,6 +1583,8 @@ class PackedQwen4MoEMLX:
             dn, _ = _with_vjp(routed, self._experts_vjp)(x, part)
             return _moe_reduce_c(dn, top_w, sh, N, k, H).reshape(B, T, H)
 
+        if xr_gu is not None:
+            return self._fast_experts(x, part, top_w, sh, xr_gu).reshape(B, T, H)
         if N <= chunk_n:
             return run(x, part, top_w, sh).reshape(B, T, H)
         chunks = []
@@ -2097,6 +2178,7 @@ class Qwen4DecoderLayerMLX:
             if native:
                 # The native packer leaves both matrices in steering at source precision.
                 k_weight, v_weight = attn_weight("k_proj"), attn_weight("v_proj")
+                self.mtp_kv = (k_weight, v_weight)
                 q_proj = self.q_proj
                 self.qkv_fused = lambda x: (q_proj(x), _steering_linear(x, k_weight), _steering_linear(x, v_weight))
             else:
@@ -2165,23 +2247,27 @@ class Qwen4DecoderLayerMLX:
             out = out + cat_f[:, off : off + T, :] * w_kc[ki][None, None, :]
         return nn.silu(out).astype(x_btc.dtype), new_state
 
+    def _ple_input(self, ids, cache, dtype):
+        # A native submission and the MLX fallback must hash exactly the same
+        # prefix. Publish the new context only after the lookup succeeds.
+        cfg = self.cfg
+        prev = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
+        if prev is None:
+            prev = np.full((ids.shape[0], cfg.ngram_size - 1), cfg.eos_token_id, dtype=np.int64)
+        rows, ctx = compute_qwen4_ngram_ids_np(
+            ids, prev, self.ple_mult, self.ple_vsizes, self.ple_offsets,
+            eos_token_id=cfg.eos_token_id, ngram_size=cfg.ngram_size, heads_per_ngram=cfg.heads_per_ngram,
+        )
+        emb = self.ple_reader.lookup_rows(rows).reshape(*ids.shape, cfg.ple_embed_dim)
+        return mx.array(emb, dtype=dtype), prev, ctx
+
     def _run_ple(self, hidden_states: mx.array, input_ids_np: np.ndarray, cache: Qwen4CacheMLX | None, *, record_hist: bool = False) -> mx.array:
         B, T, _ = hidden_states.shape
-        ctx_len = self.cfg.ngram_size - 1
-        prev_ctx = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
-        if prev_ctx is None:
-            prev_ctx = np.full((B, ctx_len), self.cfg.eos_token_id, dtype=np.int64)
-        ng_ids, new_ctx = compute_qwen4_ngram_ids_np(
-            input_ids_np, prev_ctx, self.ple_mult, self.ple_vsizes, self.ple_offsets,
-            eos_token_id=self.cfg.eos_token_id, ngram_size=self.cfg.ngram_size, heads_per_ngram=self.cfg.heads_per_ngram,
-        )
+        emb, prev_ctx, new_ctx = self._ple_input(input_ids_np, cache, hidden_states.dtype)
         if cache is not None:
             cache.ple_ctx[self.layer_idx] = new_ctx
             if record_hist:
                 cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
-
-        emb_np = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
-        emb = mx.array(emb_np, dtype=hidden_states.dtype)
 
         k_raw, val = self.ple_kv_fused(emb)
         norm = _rms_norm_group_c if self._training_mode else qwen4_rms_norm_mx
@@ -2241,41 +2327,46 @@ class Qwen4DecoderLayerMLX:
                 S = mx.zeros((B, HV, DV, DK), dtype=mx.float32)
 
             hist = record_hist and cache is not None and T > 1
-            steps = (T,) if hist else ()
-            dims = [("HK", HK), ("HV", HV), ("DK", DK), ("HIST", hist)]
-            x_gdn, conv, gates = _q4_gdn_pre_batch_k(
-                inputs=[mixed_qkv, c_st, self.conv_w, ab, self.A_exp_neg, self.dt_bias],
-                template=dims + [("CD", CD), ("ACT", mixed_qkv.dtype)],
-                grid=(CD, T, B),
-                threadgroup=(DK, 1, 1),
-                output_shapes=[mixed_qkv.shape, steps + (B, 3, CD), (B, T, HV, 2)],
-                output_dtypes=[mx.float32, mixed_qkv.dtype, mx.float32],
-            )
-            # Verification uses at most five proposals plus the anchor.
-            n_states = T if hist and T <= 6 else 1
-            state_shape = (B, HV, DV, DK) if n_states > 1 else steps + (B, HV, DV, DK)
-            y, *states = _q4_gdn_prefill_k(n_states)(
-                inputs=[x_gdn, gates, S],
-                template=dims + [("DV", DV)],
-                grid=(32, DV, B * HV),
-                threadgroup=(32, 1, 1),
-                output_shapes=[(B, T, HV * DV)] + [state_shape] * n_states,
-                output_dtypes=[mx.float32] * (1 + n_states),
-            )
-            post_k = _q4_gdn_post_batch_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
-            (core,) = post_k(
-                inputs=[y, z_raw, self.gdn_norm_w],
-                template=[("DV", DV), ("ACT", x.dtype)],
-                grid=(B * T * HV * DV, 1, 1),
-                threadgroup=(DV, 1, 1),
-                output_shapes=[y.shape],
-                output_dtypes=[x.dtype],
-            )
-            if cache is not None:
-                if record_hist:
+            if gdn.can_fuse(self.cfg, x, hist):
+                core, c_hist, states = gdn.short_gdn(self, mixed_qkv, z_raw, ab, c_st, S)
+                conv = c_hist[-1]
+            else:
+                steps = (T,) if hist else ()
+                dims = [("HK", HK), ("HV", HV), ("DK", DK), ("HIST", hist)]
+                x_gdn, conv, gates = _q4_gdn_pre_batch_k(
+                    inputs=[mixed_qkv, c_st, self.conv_w, ab, self.A_exp_neg, self.dt_bias],
+                    template=dims + [("CD", CD), ("ACT", mixed_qkv.dtype)],
+                    grid=(CD, T, B),
+                    threadgroup=(DK, 1, 1),
+                    output_shapes=[mixed_qkv.shape, steps + (B, 3, CD), (B, T, HV, 2)],
+                    output_dtypes=[mx.float32, mixed_qkv.dtype, mx.float32],
+                )
+                # Verification uses at most five proposals plus the anchor.
+                n_states = T if hist and T <= 6 else 1
+                state_shape = (B, HV, DV, DK) if n_states > 1 else steps + (B, HV, DV, DK)
+                y, *states = _q4_gdn_prefill_k(n_states)(
+                    inputs=[x_gdn, gates, S],
+                    template=dims + [("DV", DV)],
+                    grid=(32, DV, B * HV),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(B, T, HV * DV)] + [state_shape] * n_states,
+                    output_dtypes=[mx.float32] * (1 + n_states),
+                )
+                post_k = _q4_gdn_post_batch_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
+                (core,) = post_k(
+                    inputs=[y, z_raw, self.gdn_norm_w],
+                    template=[("DV", DV), ("ACT", x.dtype)],
+                    grid=(B * T * HV * DV, 1, 1),
+                    threadgroup=(DV, 1, 1),
+                    output_shapes=[y.shape],
+                    output_dtypes=[x.dtype],
+                )
+                if record_hist and cache is not None:
                     c_hist = [mx.array(conv[t]) for t in range(T)] if hist else [conv]
                     if hist and n_states == 1:
                         states = [mx.array(states[0][t]) for t in range(T)]
+            if cache is not None:
+                if record_hist:
                     cache.gdn_conv_hist[self.layer_idx] = c_hist
                     cache.gdn_rec_hist[self.layer_idx] = states
                     conv = c_hist[-1]
@@ -2494,7 +2585,10 @@ class Qwen4DecoderLayerMLX:
         li = self.layer_idx
         cache.gdn_conv[li], cache.gdn_rec[li] = conv, state
         h_in, hyper_in, inj = self.attn_hc(hidden)
-        y = self._finish_layer(hyper_in, self._run_gdn(h_in, cache), inj)
+        verify = hidden.shape[1] > 1
+        y = self._finish_layer(hyper_in, self._run_gdn(h_in, cache, record_hist=verify), inj)
+        if verify:
+            return y, cache.gdn_conv_hist[li], cache.gdn_rec_hist[li]
         return y, cache.gdn_conv[li], cache.gdn_rec[li]
 
     def forward_pass1(
@@ -2515,12 +2609,19 @@ class Qwen4DecoderLayerMLX:
             hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
 
         li = self.layer_idx
-        if (not self._training_mode and self._decode_step is not None and not record_hist and hidden_states.shape[1] == 1
+        length = hidden_states.shape[1]
+        if (not self._training_mode and self._decode_step is not None
+                and ((not record_hist and length == 1) or (record_hist and 2 <= length <= 4
+                     and gdn.can_fuse(self.cfg, hidden_states, True)))
                 and cache is not None and li in cache.gdn_rec and li in cache.gdn_conv
-                and mx.default_device() == mx.gpu):
-            y, cache.gdn_conv[li], cache.gdn_rec[li] = self._decode_step(
+                and mlx_router_assignments.get() is None and mx.default_device() == mx.gpu):
+            y, conv, rec = self._decode_step(
                 hidden_states, cache.gdn_conv[li], cache.gdn_rec[li],
             )
+            if record_hist:
+                cache.gdn_conv_hist[li], cache.gdn_rec_hist[li] = conv, rec
+                conv, rec = conv[-1], rec[-1]
+            cache.gdn_conv[li], cache.gdn_rec[li] = conv, rec
             return y
 
         h_in, hyper_in, inj = self.attn_hc(hidden_states)
@@ -2593,12 +2694,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         packed_dir: str | Path,
         router_mode: str | None = None,
         cold_cache_mb: int | None = None,
-        ple_ram_mb: float = 0.0,
+        ple_ram_mb: float | None = None,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self._training_mode = False
+        self._native_m4 = self._native_m4_error = None
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
@@ -2666,6 +2768,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         return {name: lin for layer in self.layers for name, lin in layer.named_lora_targets().items()}
 
     def set_training_mode(self, enabled: bool, first_trainable: int = 0) -> None:
+        if enabled:
+            self._close_native_m4()
         self._training_mode = self.lm_head._training_mode = enabled
         self._first_trainable = first_trainable if enabled else 0
         for i, layer in enumerate(self.layers):
@@ -2703,7 +2807,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             active.clear()
         self._adapters_changed()
 
+    def _close_native_m4(self):
+        if getattr(self, "_native_m4", None) is not None:
+            self._native_m4.close()
+        self._native_m4 = self._native_m4_error = None
+
     def _adapters_changed(self):
+        self._close_native_m4()
         # Compiled single-token steps capture the adapter stack at trace time.
         for layer in self.layers:
             if layer._decode_step is not None:
@@ -2720,6 +2830,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self.active_router_mode = mode
 
     def close(self) -> None:
+        self._close_native_m4()
         self._close_files()
 
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
@@ -2787,9 +2898,21 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             x = self.embed.lookup_np(ids_np)
         if cache is not None:
             cache.ensure_capacity(end_pos, batch_size=B)
+        custom_rope = position_ids_3d is not None or delta != 0
+        if (cache is not None and B == 1 and 1 <= T <= 4 and logits_mode == "all"
+                and not self._training_mode and not self.is_split and not custom_rope
+                and inputs_embeds is None and image_embeds is None and self.config.hidden_size == 2048
+                and mlx_router_assignments.get() is None and mx.default_device() == mx.gpu):
+            from .native_m4 import try_step
+
+            native = try_step(self, cache, ids_np, x, record_hist)
+            if native is not None:
+                logits, hidden, wide = native
+                if return_wide_hidden:
+                    return logits, wide
+                return (logits, hidden) if return_hidden else logits
         h = mx.tile(x, (1, 1, self.config.hc_count))
 
-        custom_rope = position_ids_3d is not None or delta != 0
         # Overlap decode with construction of the following layers.
         submit = not self._training_mode and T <= 6 and not self.is_split and mx.default_device() == mx.gpu
         for i, layer in enumerate(self.layers):
@@ -3172,7 +3295,7 @@ Qwen4PackedModelMLX = Qwen4MLXModel
 def load_qwen4(
     path_or_dir: str | Path,
     router_mode: str | None = None,
-    ple_ram_mb: float = 0.0,
+    ple_ram_mb: float | None = None,
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
     cold_cache_mb: int | None = None,
@@ -3249,6 +3372,8 @@ def stream_qwen4(
         draft_steps = drafter.default_draft_steps if drafter is not None else 0
     drafter = drafter if draft_steps > 0 else None
     wide = drafter is not None and drafter.needs_wide_hidden
+    gpu_draft = (wide and draft_steps > 1 and max_tokens > 2 and not model.is_split
+                 and not model._training_mode and model.embed.enable_gpu())
     d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
     reused = 0
     if image_embeds is not None or position_ids_3d is not None or rope_delta:
@@ -3294,6 +3419,7 @@ def stream_qwen4(
     logits, h_cur = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk,
                                   drafter=drafter, d_kv=d_kv, image_embeds=image_embeds,
                                   image_token_id=image_token_id, position_ids_3d=position_ids_3d, rope_delta=rope_delta)
+    native_proposals = gpu_draft and not sampling and position_ids_3d is None and not rope_delta and image_embeds is None
     del image_embeds, position_ids_3d
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
@@ -3328,11 +3454,18 @@ def stream_qwen4(
             assert drafter is not None and d_kv is not None
             d_base = d_kv.seen
             draft_ids: list[int] = []
+            proposals = []
             draft_probs: list[mx.array] = []
             h_d = h_cur
-            t_d = next_id
-            for _ in range(k_d):
-                emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
+            t_d = mx.array(next_id, mx.int32) if gpu_draft else next_id
+            native_draft = None
+            if native_proposals:
+                from .native_m4 import try_draft
+
+                native_draft = try_draft(model, drafter, d_kv, next_id, h_cur, k_d)
+            for _ in range(k_d if native_draft is None else 0):
+                emb_d = (model.embed.lookup_gpu(t_d.reshape(1, 1)) if gpu_draft
+                         else model.embed.lookup_np(np.array([[t_d]], dtype=np.int64)))
                 if wide:
                     lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
                 else:
@@ -3344,10 +3477,18 @@ def stream_qwen4(
                     tok_d = _draw_token(q, next_key())
                 else:
                     tok_d = mx.argmax(lg_d[0, 0])
-                # The packed embeddings live on the host and need this token ID.
-                mx.eval(tok_d, h_d)
-                t_d = int(tok_d.item())
-                draft_ids.append(t_d)
+                if gpu_draft:
+                    proposals.append(tok_d)
+                    t_d = tok_d
+                else:
+                    mx.eval(tok_d, h_d)
+                    t_d = int(tok_d.item())
+                    draft_ids.append(t_d)
+            if native_draft is not None:
+                draft_ids = native_draft[0]
+            elif gpu_draft:
+                # Only the target's n-gram hashes need the IDs on the host.
+                draft_ids = mx.stack(proposals).tolist()
 
             start_pos = cache.seen_tokens
             verify_ids = [next_id] + draft_ids

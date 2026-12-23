@@ -253,7 +253,9 @@ def test_grouped_moe_exact_for_banks_offsets_and_lists(rate):
 
 
 @pytest.mark.parametrize("preset", ["all", "24gb_mac", "16gb"])
-def test_mtp_matches_greedy_across_cache_growth(bundle, preset):
+def test_mtp_matches_greedy_across_cache_growth(bundle, preset, monkeypatch):
+    # This test inspects the MLX graph cache, including the resident reference.
+    monkeypatch.setenv("LAMQ_DISABLE_NATIVE_M4", "1")
     prompt = [1, 7, 17]
     with model.load_tier(bundle) as resident:
         baseline = list(resident.generate(prompt, max_tokens=70))

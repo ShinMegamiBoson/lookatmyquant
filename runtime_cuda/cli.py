@@ -103,8 +103,8 @@ def validate_draft_args(args):
 
 def add_qwen4_args(parser):
     parser.add_argument("--router-mode", help="split Qwen4 router mode (see the available modes in lamq info)")
-    parser.add_argument("--ple-ram-mb", type=float, default=0.0,
-                        help="RAM budget in MB for hot compressed n-gram buckets (default 0, stream from disk)")
+    parser.add_argument("--ple-ram-mb", type=float, default=None,
+                        help="RAM budget in MB for hot compressed n-gram buckets (default 256 on Apple Silicon GPU, 0 on CUDA; pass 0 to stream from disk)")
     table = parser.add_mutually_exclusive_group()
     table.add_argument("--ple-table", metavar="PATH_OR_HF_REPO", help="use this Qwen4 n-gram fact table")
     table.add_argument("--full-table", dest="ple_table", action="store_const", const=QWEN4_FULL_TABLE_REPO,
@@ -160,7 +160,7 @@ def qwen4_load_kwargs(args):
     options = {}
     if getattr(args, "router_mode", None) is not None:
         options["router_mode"] = args.router_mode
-    if getattr(args, "ple_ram_mb", 0.0):
+    if getattr(args, "ple_ram_mb", None) is not None:
         options["ple_ram_mb"] = args.ple_ram_mb
     if getattr(args, "ple_table", None) is not None:
         options["ple_table"] = args.ple_table

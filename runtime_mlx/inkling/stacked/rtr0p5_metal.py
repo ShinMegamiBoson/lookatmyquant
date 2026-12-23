@@ -210,11 +210,45 @@ def decode_rtr2_f16(buf, word_offset, code_off, scale_off, lut_res, m, n):
     return decode_expert_f16(buf, buf, desc, lut_res, m, n, (0, 0, code_off, scale_off), True)[0]
 
 
+def paired_base_table(lut):
+    """Two consecutive 10-bit states share nine bits of their 11-bit window."""
+    index = mx.arange(2048)
+    pairs = lut.reshape(1024, 2)
+    return mx.concatenate([pairs[index >> 1], pairs[index & 1023]], axis=1)
+
+
 @lru_cache(maxsize=64)
-def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
+def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg, paired=False, *, factory=mx.fast.metal_kernel):
     # Each lane consumes 16 columns, i.e. eight one-bit pairs and one whole
     # residual word. The streams run backwards and reset at *each* row.
     bc, bs, rc, rs = offsets
+    if paired:
+        setup = "const device half4* table = (const device half4*)lut_b;"
+        base_dot = """
+            #pragma unroll
+            for (uint p = 0; p < 4; ++p) {
+                const half4 v = table[(bits >> (6 - 2*p)) & 2047];
+                const float4 bx = float4(((const device half4*)xb)[x/4+p]);
+                a += float2(v.xy) * bx.xy;
+                a += float2(v.zw) * bx.zw;
+            }
+        """
+    else:
+        setup = f"""
+    threadgroup half2 table[1024];
+
+    for (uint i = tid; i < 1024; i += {sg * 32})
+        table[i] = ((const device half2 *)lut_b)[i];
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+        base_dot = """
+            #pragma unroll
+            for (uint p = 0; p < 8; ++p) {
+                const half2 v = table[(bits >> (7 - p)) & 1023];
+                a += float2(v) * float2(xb[x+2*p], xb[x+2*p+1]);
+            }
+        """
     src = f"""
     constexpr uint N = {n}, M = {m}, L = {lanes}, R = {rows};
     constexpr uint BW = N / 64, RW = N / 16;
@@ -225,12 +259,7 @@ def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
     const bool expand = d[2] != 0;
     const device uint *b = (d[0] ? arena : pinned) + (ulong)d[1];
     const device uint *r = arena + (ulong)d[3];
-    threadgroup half2 table[1024];
-
-    for (uint i = tid; i < 1024; i += {sg * 32})
-        table[i] = ((const device half2 *)lut_b)[i];
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {setup}
     if (row >= M) return;
 
     float base[R] = {{0}}, res[R] = {{0}};
@@ -244,11 +273,7 @@ def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
             const uint high = bw + 1 < BW ? bp[1] : 0;
             const uint bits = (bp[0] >> shift) | ((high << (31 - shift)) << 1);
             float2 a = 0;
-            #pragma unroll
-            for (uint p = 0; p < 8; ++p) {{
-                const half2 v = table[(bits >> (7 - p)) & 1023];
-                a += float2(v) * float2(xb[x+2*p], xb[x+2*p+1]);
-            }}
+            {base_dot}
             base[j] += a.x + a.y;
             if (expand) {{
                 const device uint *rp = r + {rc // 4} + i * RW + w;
@@ -280,8 +305,8 @@ def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
         }}
     }}
     """
-    return mx.fast.metal_kernel(
-        name=f"stacked_moe_{n}_{m}_{x_div}_{lanes}_{rows}_{sg}",
+    return factory(
+        name=f"stacked_moe_{n}_{m}_{x_div}_{lanes}_{rows}_{sg}_{int(paired)}",
         input_names=["xb", "xr", "pinned", "arena", "desc", "lut_b", "lut_r"],
         output_names=["y"],
         source=src,
@@ -300,7 +325,8 @@ def stacked_moe_matvec(x_base, x_res, pinned, arena, desc, lut_base, lut_res, m,
         or x_div < 1
         or x_base.size * x_div < slots * n
         or x_base.shape != x_res.shape
-        or lut_base.size != 2048
+        or lut_base.size not in (2048, 8192)
+        or (lut_base.size == 8192 and x_base.dtype != mx.float16)
         or lut_res.size not in (4096, 32768)
         or lut_base.dtype != mx.float16
         or lut_res.dtype != mx.float16
@@ -313,8 +339,10 @@ def stacked_moe_matvec(x_base, x_res, pinned, arena, desc, lut_base, lut_res, m,
         from runtime_mlx.inkling.fast_kernels import build_rtr_multitable
 
         lut_res = build_rtr_multitable(lut_res, 2, 2)
-    lanes, rows, sg = 8, 2, 4
-    kernel = _stacked_kernel(n, m, tuple(offsets), x_div, lanes, rows, sg)
+    # Eight lanes fix the summation order. Amortize the shared table
+    # across twice as many rows per threadgroup on the production shapes.
+    lanes, rows, sg = 8, 2, 8 if n in (1152, 2304) and m == 2304 else 4
+    kernel = _stacked_kernel(n, m, tuple(offsets), x_div, lanes, rows, sg, lut_base.size == 8192)
     tile = rows * sg * 32 // lanes
     return kernel(
         inputs=[x_base, x_res, pinned, arena, desc, lut_base, lut_res],
@@ -423,21 +451,21 @@ def stacked_moe_matmul(xb, xr, pinned, arena, desc, lut_b, lut_r, units, tile, m
 
 
 @lru_cache(maxsize=1)
-def _dual_swiglu_kernel():
+def _dual_swiglu_kernel(*, factory=mx.fast.metal_kernel):
     # Apply the common nonlinearity once. A float2 carries both independent
     # sign patterns through the same 16 x 72 Hadamard factorization.
-    return mx.fast.metal_kernel(
+    return factory(
         name="stacked_dual_swiglu_rht",
         input_names=["gu", "base", "res", "B", "caps"],
         output_names=["xb", "xr"],
         source="""
         const uint slot = threadgroup_position_in_grid.y;
         const uint tid = thread_position_in_threadgroup.x;
-        const uint h = tid & 15, c0 = (tid >> 4) * 9;
+        const uint h = tid & 15, c0 = (tid >> 4) * 4;
         const uint row = slot * 2304;
         threadgroup float2 z[1152];
         #pragma unroll
-        for (uint j = 0; j < 9; ++j) {
+        for (uint j = 0; j < 4; ++j) {
             const uint i = h * 72 + c0 + j;
             const float g = gu[row+i], u = gu[row+1152+i];
             const float act = metal::precise::tanh(g * caps[1]) * caps[0]
@@ -453,7 +481,7 @@ def _dual_swiglu_kernel():
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
-        for (uint j = 0; j < 9; ++j) {
+        for (uint j = 0; j < 4; ++j) {
             const uint c = c0+j;
             float2 sum = 0;
             #pragma unroll
@@ -474,15 +502,15 @@ def dual_swiglu_rht(gu, base_signs, res_signs, caps):
     shape = (gu.shape[0], 1152)
     return _dual_swiglu_kernel()(
         inputs=[gu, base_signs, res_signs, hadamard_factors_mx(1152)[2], caps],
-        grid=(128, shape[0], 1),
-        threadgroup=(128, 1, 1),
+        grid=(288, shape[0], 1),
+        threadgroup=(288, 1, 1),
         output_shapes=[shape, shape],
         output_dtypes=[mx.float16, mx.float16],
     )
 
 
 @lru_cache(maxsize=3)
-def _router_kernel(resident, paired):
+def _router_kernel(resident, paired, *, factory=mx.fast.metal_kernel):
     # Selection uses the correction bias. Expansion and final weights use
     # *unbiased* scores, sorted a second time with stable tie breaking.
     output = (
@@ -495,15 +523,16 @@ def _router_kernel(resident, paired):
         if resident
         else "ids[i] = winner;"
     )
-    # Two simdgroups can select the current and predicted experts in one
-    # dispatch. Each uses its own correction bias and the same gate settings.
+    # Current and predicted rows share a dispatch and gate settings, with
+    # independent correction biases for the two layers.
     suffix = "_resident" if resident else "_paired" if paired else ""
-    return mx.fast.metal_kernel(
+    return factory(
         name="stacked_route8" + suffix,
         input_names=["logits", "bias", "params"] + (["predicted", "next_bias"] if paired else []),
         output_names=["ids", "weights", "expand"],
         source="""
         const uint t = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
+        const uint count = threadgroups_per_grid.y / 2;
         float score[4], corrected[4];
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
@@ -548,16 +577,16 @@ def _router_kernel(resident, paired):
             WRITE_IDS
         }
         """.replace("WRITE_IDS", output)
-        .replace("LOGIT", "(t ? predicted[e] : logits[e])" if paired else "logits[128*t+e]")
-        .replace("CORRECTION", "(t ? next_bias[e] : bias[e])" if paired else "bias[e]"),
+        .replace("LOGIT", "(t < count ? logits[128*t+e] : predicted[128*(t-count)+e])" if paired else "logits[128*t+e]")
+        .replace("CORRECTION", "(t < count ? bias[e] : next_bias[e])" if paired else "bias[e]"),
     )
 
 
 def route_top8(logits, bias, params, resident=False, *, lookahead=None):
     paired = lookahead is not None
-    if paired and (resident or logits.shape != (1, 128)):
-        raise ValueError("paired routing requires a single streaming token")
-    t = 2 if paired else logits.shape[0]
+    if paired and (resident or logits.shape != lookahead[0].shape or logits.shape[-1] != 128):
+        raise ValueError("paired routing requires matching streaming router scores")
+    t = logits.shape[0] * (2 if paired else 1)
     return _router_kernel(resident, paired)(
         inputs=[logits, bias, params, *(lookahead or ())],
         grid=(32, t, 1),
@@ -565,3 +594,39 @@ def route_top8(logits, bias, params, resident=False, *, lookahead=None):
         output_shapes=[(8 * t, 4) if resident else (t, 8), (t, 8), (t, 8)],
         output_dtypes=[mx.uint32, mx.float32, mx.bool_],
     )
+
+
+@lru_cache(maxsize=8)
+def _indexed_refine_kernel(n, stride, rows, *, factory=mx.fast.metal_kernel):
+    from ..format_metadata import FMT_ID
+    from ..specevolve_kernels import _ds_decode, _ds_vector
+
+    fmt = FMT_ID["rtr3"]
+
+    # Match the small DenseStage decode exactly, reading each selected row
+    # directly from its immutable disk-layout record on the GPU.
+    return factory(
+        name=f"stacked_refine_{n}_{stride}_{rows}",
+        input_names=["xin", "code", "ids", f"lut{fmt}"],
+        output_names=["y"],
+        header="struct Chunk { half4 q[4]; };\n" + _ds_decode(fmt, n),
+        source=f"""
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint block = threadgroup_position_in_grid.x;
+        constexpr uint rows = {rows}, width = rows, out0 = 0, wpr = {stride};
+        constexpr uint nb = (rows + 7) / 8, workers = nb;
+        const uint tokens = threadgroups_per_grid.y;
+        threadgroup half tab[4];
+        """ + _ds_vector(fmt, n, 1, 8, 16, 2, indexed=True),
+    )
+
+
+def indexed_refine(x, records, ids, lut):
+    tokens, rows = ids.shape
+    return _indexed_refine_kernel(x.shape[-1], records.shape[-1], rows)(
+        inputs=[x, records, ids, lut],
+        grid=(((rows + 7) // 8) * 64, tokens, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(tokens, rows)],
+        output_dtypes=[mx.float32],
+    )[0]
