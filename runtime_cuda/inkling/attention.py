@@ -23,6 +23,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .. import _backend
 from .conv import KV_MODE_IDS, _fwht, _fwht_2d, default_rht_signs, lm_levels_tensor
 
 
@@ -258,6 +259,7 @@ def _prefill_flash_attn_kernel(
     N_REP: tl.constexpr, D: tl.constexpr, REL_EXT: tl.constexpr, WINDOW: tl.constexpr,
     BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
     RING: tl.constexpr, KV_MODE: tl.constexpr, HAS_HOST: tl.constexpr,
+    PREC: tl.constexpr,
 ):
     """Tiled O(1)-memory banded FlashAttention-2 with causal/window block skipping, rel-pos bias, and sinks."""
     h = tl.program_id(0)
@@ -304,8 +306,8 @@ def _prefill_flash_attn_kernel(
             D=D, BK=BLOCK_K, RING=RING, KV_MODE=KV_MODE, HAS_HOST=HAS_HOST,
         )
         # tf32x3: three tensor-core products per dot, ~1e-7 relative like float32; "ieee" ran these dots on CUDA
-        # cores and made this kernel 45% of an 8k-token prefill.
-        s = tl.dot(q, tl.trans(k), input_precision="tf32x3") * scale  # [BQ, BK]
+        # cores and made this kernel 45% of an 8k-token prefill. HIP has no tf32 and keeps "ieee".
+        s = tl.dot(q, tl.trans(k), input_precision=PREC) * scale  # [BQ, BK]
         dist = q_pos[:, None] - kk[None, :]
         ok = q_ok[:, None] & k_valid[None, :] & (dist >= 0)
         if WINDOW > 0:
@@ -325,7 +327,7 @@ def _prefill_flash_attn_kernel(
         alpha = tl.exp(m_i - m_new)
         p = tl.where(ok, tl.exp(s - m_new[:, None]), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="tf32x3")
+        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision=PREC)
         m_i = m_new
 
     out = acc / tl.where(q_ok, l_i, 1.0)[:, None]
@@ -381,6 +383,7 @@ def prefill_attention_kv(
             BLOCK_Q=block_q, BLOCK_K=block_k,
             RING=ring, KV_MODE=mode_id, HAS_HOST=has_host,
             num_warps=4, num_stages=1,
+            PREC=_backend.pick("tf32x3", "ieee"),
         )
     return out
 
@@ -700,6 +703,7 @@ def _prefill_flash_attn_lm_kernel(
     BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
     K_BITS: tl.constexpr, V_BITS: tl.constexpr,
     RING: tl.constexpr, HAS_HOST: tl.constexpr,
+    PREC: tl.constexpr,
 ):
     """Tiled FlashAttention-2 in Hadamard space (`BLOCK_Q=32, BLOCK_K=32, num_stages=1, num_warps=4` for Ada SMEM)."""
     h = tl.program_id(0)
@@ -734,7 +738,7 @@ def _prefill_flash_attn_lm_kernel(
             stride_hkb_h, stride_hkb_t, stride_hks_h, stride_hks_t,
             KV_CAP, VRAM_CELLS, D=D, BK=BLOCK_K, BITS=K_BITS, RING=RING, HAS_HOST=HAS_HOST,
         )
-        s = tl.dot(q, tl.trans(k), input_precision="tf32x3") * scale
+        s = tl.dot(q, tl.trans(k), input_precision=PREC) * scale
         dist = q_pos[:, None] - kk[None, :]
         ok = q_ok[:, None] & k_valid[None, :] & (dist >= 0)
         if WINDOW > 0:
@@ -760,7 +764,7 @@ def _prefill_flash_attn_lm_kernel(
             stride_hvb_h, stride_hvb_t, stride_hvs_h, stride_hvs_t,
             KV_CAP, VRAM_CELLS, D=D, BK=BLOCK_K, BITS=V_BITS, RING=RING, HAS_HOST=HAS_HOST,
         )
-        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision="tf32x3")
+        acc = acc * alpha[:, None] + tl.dot(p, v, input_precision=PREC)
         m_i = m_new
 
     out_rot = acc / tl.where(q_ok, l_i, 1.0)[:, None]
@@ -817,6 +821,7 @@ def prefill_attention_kv_lm(
             K_BITS=k_bits, V_BITS=v_bits,
             RING=ring, HAS_HOST=has_host,
             num_warps=4, num_stages=1,
+            PREC=_backend.pick("tf32x3", "ieee"),
         )
     return out
 

@@ -31,6 +31,7 @@ from triton.testing import do_bench
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from runtime_cuda import _backend  # noqa: E402
 from runtime_cuda.inkling import tuning as TU  # noqa: E402
 from runtime_cuda.inkling.formats import FMT_PARAMS  # noqa: E402
 from runtime_cuda.inkling.gemv import DenseStageGEMV, MoESideGEMV, packed_gemv  # noqa: E402
@@ -238,18 +239,35 @@ def prefill_choice(quick: bool):
     return list(best), {f"{k[0]},{k[1]}": round(v * 1e3, 1) for k, v in res.items()}
 
 
+def _gpu_header(info) -> dict:
+    """The table's "gpu" entry. NVIDIA tables leave out the vendor fields, which the loader defaults."""
+    skip = ("vendor", "arch") if info.vendor == "nvidia" else ()
+    return {**{k: v for k, v in asdict(info).items() if k not in skip}, "key": info.key}
+
+
+def _record_header(info) -> dict:
+    """The table's "gpu", "measured" and "versions" entries. Only HIP tables have a "hip" version."""
+    versions = {"torch": torch.__version__, "triton": triton.__version__, "cuda": torch.version.cuda,
+                "driver": torch.cuda.get_device_properties(0).name, "python": platform.python_version()}
+    if _backend.IS_HIP:
+        versions["hip"] = _backend.hip_version()
+    return {"gpu": _gpu_header(info), "measured": datetime.date.today().isoformat(), "versions": versions}
+
+
+def _card_line(info) -> str:
+    units = f"{info.arch}, {info.sms} CUs" if _backend.IS_HIP else f"sm{info.cc[0]}{info.cc[1]}, {info.sms} SMs"
+    return (f"{info.name}: {units}, {info.l1_per_sm // 1024} KB L1/{'CU' if _backend.IS_HIP else 'SM'}, "
+            f"{info.l2_bytes / 2**20:.0f} MB L2, {info.mem_gbs} GB/s theoretical")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     info = TU.gpu_info(0)
-    print(f"{info.name}: sm{info.cc[0]}{info.cc[1]}, {info.sms} SMs, {info.l1_per_sm // 1024} KB L1/SM, "
-          f"{info.l2_bytes / 2**20:.0f} MB L2, {info.mem_gbs} GB/s theoretical", flush=True)
-    rec = {"gpu": {**asdict(info), "key": info.key}, "measured": datetime.date.today().isoformat(),
-           "versions": {"torch": torch.__version__, "triton": triton.__version__, "cuda": torch.version.cuda,
-                        "driver": torch.cuda.get_device_properties(0).name, "python": platform.python_version()},
-           "params": {}, "detail": {}}
+    print(_card_line(info), flush=True)
+    rec = {**_record_header(info), "params": {}, "detail": {}}
     print("card:", flush=True)
     rec["detail"]["dram_gbs_measured"] = dram_gbs()
     print(f"  DRAM copy {rec['detail']['dram_gbs_measured']} GB/s", flush=True)

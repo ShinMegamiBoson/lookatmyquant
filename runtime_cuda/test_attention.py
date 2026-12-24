@@ -89,7 +89,7 @@ def test_message_gates_fused(G, T):
     assert ((got - want).norm() / want.norm()).item() < 1e-4
 
 
-@pytest.mark.parametrize("n", [2304, 1152, 3072, 384, 1024])
+@pytest.mark.parametrize("n", [2304, 1152, 3072, 384, 1024, 256, 512, 2048, 4096, 8192])
 @pytest.mark.parametrize("S,T", [(1, 1), (5, 1), (1, 7), (3, 2)])
 def test_rht_kernel_matches_reference(n, S, T):
     from runtime_cuda.inkling.formats import _factors, _rht_in, _rht_out

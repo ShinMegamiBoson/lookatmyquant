@@ -113,6 +113,8 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     """Open a packed CUDA decoder and tokenizer. Qwen4 resolves its companion on the first image by default."""
     import os
 
+    from . import _backend
+
     if engine not in ("auto", "native", "triton"):
         raise ValueError(f"Unknown CUDA engine {engine!r}")
     from runtime_mlx.inkling_codec import resolve_codec
@@ -188,7 +190,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         import torch
 
         if not torch.cuda.is_available():
-            raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+            raise RuntimeError("PyTorch could not find a CUDA or HIP device")
         from .inkling.stacked import Inkling2StackedCUDA
         from .inkling.stacked.tokenizer import ensure_chat_template
 
@@ -241,12 +243,13 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         if manifest.get("format") == "qwen4-vision-1":
             raise ValueError("Pass the packed Qwen4 text model as the model and the vision bundle with --vision")
         if str(manifest.get("format", "")).startswith("turbo4-packed"):
+            _backend.require_nvidia("Turbo4 (turbo4-packed manifests)")
             import torch
 
             from .turbo4 import Turbo4CUDAEngine
 
             if not torch.cuda.is_available():
-                raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+                raise RuntimeError("PyTorch could not find a CUDA or HIP device")
             tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
             if drafter is False:
                 drafter = "none"
@@ -314,7 +317,11 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
     )
     needs_triton = bool(triton_features) or compressed_kv
     if engine == "auto":
-        engine = "native" if drafter is not None and not needs_triton else "triton"
+        engine = "triton" if _backend.IS_HIP else ("native" if drafter is not None and not needs_triton else "triton")
+    if _backend.IS_HIP and drafter is not None:
+        raise ValueError("--drafter (DSpark) uses the NVIDIA-only native engine and is not supported on HIP")
+    if engine == "native":
+        _backend.require_nvidia("--engine native")
     if engine == "native" and "experts:nvfp4" in formats:
         raise ValueError("NVFP4 packs require the Triton CUDA engine")
     if engine == "native" and triton_features:
@@ -344,7 +351,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         from .inkling.model import Inkling2LoopPacked
 
         if not torch.cuda.is_available():
-            raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+            raise RuntimeError("PyTorch could not find a CUDA or HIP device")
         loaded = LoadedModel(
             Inkling2LoopPacked(path, f"cuda:{ordinal}", codec=eff_codec, tokenizer=tokenizer, global_kv_mode=eff_kv),
             path,
@@ -400,6 +407,9 @@ def load_drafter(model, spec, *, context, revision=None):
         return None
     if model.engine == "qwen4":
         return _qwen4_drafter(model, spec, revision)[0]
+    from . import _backend
+
+    _backend.require_nvidia("--drafter (DSpark)")
     if model.engine != "native":
         raise ValueError(_DSPARK_REQUIREMENTS)
     from .inkling_cuda.drafter import Drafter

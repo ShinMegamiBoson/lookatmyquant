@@ -620,6 +620,8 @@ class Qwen4VisionCUDA(_Qwen4VisionTower):
         import torch
         import torch.nn.functional as F
 
+        from .. import _backend
+
         qkv = self._linear(self._norm(x, w, "norm1"), w, "attn.qkv")
         q, k, v = qkv.reshape(len(x), 3, self.heads, self.head_dim).unbind(dim=1)
 
@@ -627,7 +629,10 @@ class Qwen4VisionCUDA(_Qwen4VisionTower):
             queries = self._rotate(q[:, heads], cos, sin)
             keys = self._rotate(k[:, heads], cos, sin)
             frames = [t.transpose(0, 1).unsqueeze(0).split(lengths, dim=2) for t in (queries, keys, v[:, heads])]
-            attended = [F.scaled_dot_product_attention(qf, kf, vf).transpose(1, 2) for qf, kf, vf in zip(*frames)]
+            if _backend.IS_HIP and x.is_cuda:  # without a flash kernel, bound the score matrix
+                attended = [self._native_attention(*(t[0] for t in f))[None].transpose(1, 2) for f in zip(*frames)]
+            else:
+                attended = [F.scaled_dot_product_attention(qf, kf, vf).transpose(1, 2) for qf, kf, vf in zip(*frames)]
             return torch.cat(attended, dim=1)[0]
 
         values = self._tiles(self.heads, self._heads_per_tile(len(x)), attend, axis=1)

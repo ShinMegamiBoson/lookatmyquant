@@ -567,6 +567,10 @@ def test_public_chunk_override_preserves_sampled_prefill_logits(engine, monkeypa
 
 @pytest.fixture
 def cuda_device():
+    from runtime_cuda import _backend
+
+    if _backend.IS_HIP:
+        pytest.skip("Turbo4 is NVIDIA-only")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("Turbo4 kernels require a CUDA device with bfloat16 support")
     pytest.importorskip("cupy")
