@@ -10,6 +10,48 @@ from runtime_mlx.gemma4.layout import row_bits
 
 from . import codecs as codec
 
+
+@lru_cache(None)
+def _cuda_info(index):
+    cc = torch.cuda.get_device_capability(index)
+    props = torch.cuda.get_device_properties(index)
+    smem = getattr(props, "shared_memory_per_block_optin", 0) or getattr(
+        props, "max_shared_memory_per_block", 0
+    )
+    return cc, smem
+
+
+def _device_info(device):
+    device = torch.device(device)
+    if device.type != "cuda":
+        return (0, 0), 0
+    return _cuda_info(
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+
+
+def compute_dtype(device):
+    if torch.device(device).type == "cuda" and _device_info(device)[0] < (8, 0):
+        return torch.float16
+    return torch.bfloat16
+
+
+def _kernel_tile_config(device, m):
+    """Return rows, columns, warps and pipeline stages for one projection."""
+    cc, smem = _device_info(device)
+    # Consumer Ampere and Ada report 99 KiB of opt-in shared memory.
+    large = smem >= 160 << 10 or (cc >= (9, 0) and not smem)
+    medium = large or smem >= 99 << 10
+    stages = 3 if large else 2 if medium else 1
+    if m < 16:
+        return 1, 8 if m == 1 else 16, 4, stages
+    if m >= 512 and large:
+        return 64, 64, 8, stages
+    if m >= 64 and medium:
+        return 32, 32, 4, stages
+    return 16, 32, 4, stages
+
+
 if torch.cuda.is_available():
     import triton
     import triton.language as tl
@@ -26,7 +68,17 @@ if torch.cuda.is_available():
         tl.store(Y + off, z * (B**-0.5))
 
     @triton.jit
-    def _dense_tile(W, S, Bias, Table, rows, col, K: tl.constexpr, BITS: tl.constexpr):
+    def _dense_tile(
+        W,
+        S,
+        Bias,
+        Table,
+        rows,
+        col,
+        K: tl.constexpr,
+        BITS: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ):
         if BITS == 4:
             word = tl.load(W + rows[:, None] * (K // 8) + col[None, :] // 8)
             q = ((word >> ((col[None, :] % 8) * 4).to(tl.uint32)) & 15).to(tl.float32)
@@ -34,7 +86,7 @@ if torch.cuda.is_available():
             w = (
                 q * tl.load(S + group).to(tl.float32)
                 + tl.load(Bias + group).to(tl.float32)
-            ).to(tl.bfloat16)
+            ).to(tl.bfloat16 if USE_BF16 else tl.float16)
         else:
             if BITS == 6:
                 addr = W + rows[:, None] * (K // 4 * 3) + (col[None, :] // 4) * 3
@@ -50,11 +102,20 @@ if torch.cuda.is_available():
         return w
 
     @triton.jit
-    def _unpack_once(W, S, Bias, Table, Y, K: tl.constexpr, BITS: tl.constexpr):
+    def _unpack_once(
+        W,
+        S,
+        Bias,
+        Table,
+        Y,
+        K: tl.constexpr,
+        BITS: tl.constexpr,
+        USE_BF16: tl.constexpr,
+    ):
         rows = tl.program_id(0) * 16 + tl.arange(0, 16)
         col = tl.program_id(1) * 64 + tl.arange(0, 64)
-        tile = _dense_tile(W, S, Bias, Table, rows, col, K, BITS)
-        tl.store(Y + rows[:, None] * K + col[None, :], tile)
+        tile = _dense_tile(W, S, Bias, Table, rows, col, K, BITS, USE_BF16)
+        tl.store(Y + rows[:, None] * K + col[None, :], tile.to(Y.dtype.element_ty))
 
     @triton.jit
     def _verify_lm8(
@@ -68,7 +129,7 @@ if torch.cuda.is_available():
             accum += (tl.full((8, 64), 0.0, tl.float32),)
         for start in range(0, K, 64):
             col = start + tl.arange(0, 64)
-            w = _dense_tile(W, S, None, Table, rows, col, K, 8)
+            w = _dense_tile(W, S, None, Table, rows, col, K, 8, False)
             updated = ()
             for j in tl.static_range(M):
                 x = tl.load(X + j * K + col)
@@ -93,7 +154,10 @@ if torch.cuda.is_available():
         BM: tl.constexpr,
         BN: tl.constexpr,
         BK: tl.constexpr,
+        USE_BF16: tl.constexpr,
+        USE_DOT: tl.constexpr,
     ):
+        tl.static_assert(USE_DOT or BM == 1)
         tok = tl.program_id(0) * BM + tl.arange(0, BM)
         rows = tl.program_id(1) * BN + tl.arange(0, BN)
         if BM == 1:
@@ -106,7 +170,7 @@ if torch.cuda.is_available():
             acc = tl.full((BM, BN), 0.0, tl.float32)
         for start in range(0, K, BK):
             col = start + tl.arange(0, BK)
-            w = _dense_tile(W, S, Bias, Table, rows, col, K, BITS)
+            w = _dense_tile(W, S, Bias, Table, rows, col, K, BITS, USE_BF16)
             if BM == 1:
                 x = tl.load(X + tl.program_id(0) * K + col)
                 acc += x[None, :].to(tl.float32) * w.to(tl.float32)
@@ -119,7 +183,8 @@ if torch.cuda.is_available():
                 if BM < 16:
                     acc += x[:, None, :].to(tl.float32) * w[None, :, :].to(tl.float32)
                 else:
-                    acc = tl.dot(x.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)
+                    dot_ty = tl.bfloat16 if USE_BF16 else tl.float16
+                    acc = tl.dot(x.to(dot_ty), tl.trans(w.to(dot_ty)), acc)
         if BM == 1:
             out = tl.sum(acc, 1)[None, :]
         elif BM < 16:
@@ -152,7 +217,10 @@ if torch.cuda.is_available():
         BM: tl.constexpr,
         BN: tl.constexpr,
         BK: tl.constexpr,
+        USE_BF16: tl.constexpr,
+        USE_DOT: tl.constexpr,
     ):
+        tl.static_assert(USE_DOT or BM == 1)
         tile = tl.program_id(0)
         rows = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
         lanes = tl.arange(0, BM)
@@ -201,7 +269,8 @@ if torch.cuda.is_available():
             if BM == 1:
                 acc += x[:, None, :].to(tl.float32) * w[None, :, :].to(tl.float32)
             else:
-                acc = tl.dot(x.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)
+                dot_ty = tl.bfloat16 if USE_BF16 else tl.float16
+                acc = tl.dot(x.to(dot_ty), tl.trans(w.to(dot_ty)), acc)
         if BM == 1:
             out = tl.sum(acc, 2)
         else:
@@ -236,20 +305,31 @@ def dense(x, p, table=None):
         return F.linear(x, codec.decode_dense_matrix(p, dtype=x.dtype, table=table))
     z = x.contiguous() if bits == 4 else rotate(x, p["seed"])
     m = x.numel() // k
+    use_bf16 = x.dtype == torch.bfloat16
     if m >= 64:
         # Decode each weight once across the whole prompt chunk. LM scales
         # apply after accumulation, just as in the fused small-M kernel.
-        w = torch.empty((n, k), device=x.device, dtype=torch.bfloat16)
+        w = torch.empty((n, k), device=x.device, dtype=x.dtype)
         _unpack_once[(n // 16, k // 64)](
-            p["codes"], p["scales"], p.get("biases"), table, w, k, bits
+            p["codes"], p["scales"], p.get("biases"), table, w, k, bits, use_bf16
         )
-        y = torch.mm(z.reshape(m, k).bfloat16(), w.T, out_dtype=torch.float32)
+        z = z.reshape(m, k).to(x.dtype)
+        if use_bf16:
+            try:
+                y = torch.mm(z, w.T, out_dtype=torch.float32)
+            except TypeError:  # PyTorch before mm(out_dtype=...)
+                y = torch.mm(z, w.T).float()
+        else:
+            y = torch.mm(z, w.T).float()
         if bits != 4:
             y.mul_(p["scales"].float())
         return y.to(x.dtype).view(*x.shape[:-1], n)
     y = x.new_empty((*x.shape[:-1], n))
-    bm, bn = (1, 8) if m < 16 else (16, 32)
-    if 1 < m <= 8:
+    use_dot = _device_info(x.device)[0] >= (7, 0)
+    bm, bn, warps, stages = _kernel_tile_config(x.device, m)
+    if m < 16 or not use_dot:
+        bm, bn = 1, 8
+    if use_dot and 1 < m <= 8:
         if bits == 8:
             _verify_lm8[(n // 8,)](z, p["codes"], p["scales"], table, y, m, n, k)
             return y
@@ -270,7 +350,10 @@ def dense(x, p, table=None):
         bm,
         bn,
         64,
-        num_warps=2 if bn == 4 else 4,
+        use_bf16,
+        use_dot,
+        num_warps=2 if bn == 4 else warps,
+        num_stages=stages,
     )
     return y
 
@@ -324,12 +407,11 @@ def moe(x, ids, weights, ptrs, rates, tables, inter):
     layout, bits = metadata(dim, inter, x.device)
     # Verify one route per tile with the decode reduction. At prefill
     # widths, share each unpacked tile across tokens routed to the expert.
-    if len(x) < 16:
-        bm, bn = 1, 8 if len(x) == 1 else 16
-    elif len(x) < 64:
-        bm, bn = 16, 32
-    else:
-        bm = bn = 64 if len(x) >= 512 else 32
+    use_dot = _device_info(x.device)[0] >= (7, 0)
+    bm, bn, warps, stages = _kernel_tile_config(x.device, len(x))
+    if not use_dot:
+        # Pascal has no tensor cores. Reuse the single-route FP32 reduction.
+        bm, bn = 1, 8
     ids = ids.contiguous()
     group = groups(ids, len(rates), bm)
     blocks = ids.numel() if bm == 1 else group[2].numel()
@@ -355,7 +437,10 @@ def moe(x, ids, weights, ptrs, rates, tables, inter):
             bm,
             bn,
             64,
-            num_warps=8 if bm == 64 else 4,
+            x.dtype == torch.bfloat16,
+            use_dot,
+            num_warps=warps,
+            num_stages=stages,
         )
         if not down:
             gate, up = y.chunk(2, -1)

@@ -2,10 +2,11 @@
 
 import gc
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from shutil import copytree
@@ -15,7 +16,7 @@ import pytest
 import torch
 from gemma4_fixture import image_probe, packed_fixture  # noqa: F401
 
-from runtime_cuda.gemma4 import G4RuntimeCUDA, arch, codecs
+from runtime_cuda.gemma4 import G4RuntimeCUDA, arch, codecs, kernels
 from runtime_cuda.gemma4.assistant import verify
 from runtime_cuda.gemma4.model import KVCache
 from runtime_cuda.inspection import inspect_pack
@@ -29,7 +30,7 @@ from runtime_mlx.gemma4 import (
     VERIFY_K,
     VISION_VARIANTS,
 )
-from runtime_mlx.gemma4.bundle import resolve_assistant
+from runtime_mlx.gemma4.bundle import resolve_assistant, resolve_preset
 from runtime_mlx.gemma4.cache import PromptCache
 from runtime_mlx.gemma4.layout import read_manifest
 
@@ -187,6 +188,182 @@ def test_stream_eviction_and_rollback(pack, preset):
         and not model.w.experts.cache
         and model.w.embedding.fd is None
     )
+
+
+def test_read_only_windows_load_and_generate(pack, monkeypatch):
+    from runtime_cuda.gemma4 import model
+
+    ids = torch.tensor([[2, 7, 9, 11, 4]])
+    paths = [p for p in pack.rglob("*") if p.is_file()]
+    monkeypatch.delattr(os, "pread", raising=False)
+    read = model.pread
+    # Force multiple reads even on the tiny checkpoint.
+    monkeypatch.setattr(
+        model, "pread", lambda fd, n, offset: read(fd, min(n, 4096), offset)
+    )
+    try:
+        for path in paths:
+            path.chmod(0o444)
+        with G4RuntimeCUDA(pack, "all", device="cpu") as resident:
+            first = resident.w.experts.record(0, 0)
+            expected, _ = resident.generate(ids, 5, eos=())
+            assert resident.w.experts.pool is None
+        with G4RuntimeCUDA(pack, "4gb", device="cpu") as stream:
+            assert torch.equal(first, stream.w.experts.record(0, 0))
+            assert torch.equal(first, stream.w.experts.record(0, 0))
+            assert stream.w.experts.hits == stream.w.experts.misses == 1
+            assert stream.w.experts.pool is None
+            actual, _ = stream.generate(ids, 5, eos=())
+            assert actual == expected
+            assert stream.w.experts.pool is not None
+            with pytest.raises(EOFError):
+                model._read(stream.w.embedding.fd, 0, 1 << 16, torch.uint8)
+        assert stream.w.experts.pool is None and not stream.w.experts.fds
+    finally:
+        for path in paths:
+            path.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    "cc, kib, dtype, tile",
+    [
+        ((9, 0), 227, torch.bfloat16, (64, 64, 8, 3)),
+        ((8, 9), 99, torch.bfloat16, (32, 32, 4, 2)),
+        ((8, 6), 99, torch.bfloat16, (32, 32, 4, 2)),
+        ((7, 5), 64, torch.float16, (16, 32, 4, 1)),
+        ((7, 0), 96, torch.float16, (16, 32, 4, 1)),
+        ((6, 1), 48, torch.float16, (16, 32, 4, 1)),
+    ],
+)
+def test_cuda_projection_limits(monkeypatch, cc, kib, dtype, tile):
+    from types import SimpleNamespace
+
+    field = (
+        "max_shared_memory_per_block"
+        if cc == (8, 6)
+        else "shared_memory_per_block_optin"
+    )
+    cap = Mock(return_value=cc)
+    props = Mock(return_value=SimpleNamespace(**{field: kib << 10}))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", cap)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
+    kernels._cuda_info.cache_clear()
+    try:
+        assert kernels.compute_dtype("cpu") == torch.bfloat16
+        assert kernels.compute_dtype("cuda:1") == dtype
+        assert kernels._kernel_tile_config(torch.device("cuda:1"), 512) == tile
+        assert kernels._kernel_tile_config("cuda:1", 16)[:3] == (16, 32, 4)
+        if cc == (9, 0):
+            assert kernels._kernel_tile_config("cuda:1", 64)[:3] == (32, 32, 4)
+        cap.assert_called_once_with(1)
+        props.assert_called_once_with(1)
+    finally:
+        kernels._cuda_info.cache_clear()
+
+
+def test_half_precision_runtime(pack):
+    ids = torch.tensor([[2, 7, 8, 9, 10, 12, 20, 1, 35, 38, 95, 71]])
+    with G4RuntimeCUDA(pack, device="cpu", preset="auto") as ref:
+        expected = ref.prefill(ids, 40).logits
+    with G4RuntimeCUDA(pack, device="cpu", dtype=torch.float16) as model:
+        logits = model.prefill(ids, 40).logits
+        assert (
+            model.w.embedding.dtype
+            == model.w.dtype
+            == model.cache.dtype
+            == torch.float16
+        )
+        assert logits.dtype == torch.float16 and logits.isfinite().all()
+        assert not any(t.dtype == torch.bfloat16 for t in model.w.tensors.values())
+        assert model.w["table.lm6"].dtype == torch.float32
+        torch.testing.assert_close(
+            logits.float(), expected.float(), rtol=0.02, atol=0.05
+        )
+        tokens, _ = model.generate(ids, 4, eos=(), variant="assistant_q4")
+        assert tokens[0] == expected.argmax().item()
+        assert model.assistant().w.dtype == torch.float16
+        (features,) = model.image_features(*image_probe(), "4.0bpw", "stream")
+        assert features.dtype == torch.float16 and features.isfinite().all()
+    high = torch.tensor([-60000, 60000], dtype=torch.float16)
+    assert arch.residual(high, high).tolist() == [-65504, 65504]
+    assert torch.equal(arch.residual(high, high, 0.5), high)
+
+
+@pytest.mark.parametrize(
+    "free, expected", [(7.5, "8gb_mac"), (5.5, "6gb"), (4, "4gb"), (80, "all")]
+)
+def test_cuda_auto_preset(monkeypatch, capsys, free, expected):
+    meta = {
+        "files": {"weights.safetensors": {"bytes": 1_711_805_756}},
+        "expert_bytes": 5_309_996_032,
+        "presets": {
+            k: {"expert_cache_bytes": n}
+            for k, n in zip(PRESETS[1:], (3_300_000_000, 2_800_000_000, 2_000_000_000))
+        },
+    }
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    query = Mock(return_value=(int(free * (1 << 30)), 80 << 30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", query)
+    assert resolve_preset(meta, "all", device="cuda:1") == "all"
+    assert (
+        resolve_preset(meta, "all", device="cuda:1", explicit=False, cache_gb=3)
+        == "all"
+    )
+    query.assert_not_called()
+    assert resolve_preset(meta, "auto", device="cuda:1") == expected
+    query.assert_called_once_with("cuda:1")
+    message = capsys.readouterr().err
+    if expected == "all":
+        assert not message
+    else:
+        assert (
+            expected in message
+            and "--preset all" in message
+            and message.count("\n") == 1
+        )
+
+
+@pytest.mark.parametrize("tool", [False, True])
+def test_stable_prefix_cuda(pack, tool):
+    from runtime_cuda.server import Engine
+    from runtime_mlx import cli, server
+    from runtime_mlx.gemma4.tokenizer import parse_call
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    args = cli.build_parser().parse_args(
+        ["serve", str(pack), "--device", device, "--prompt-cache", "1"]
+    )
+    history = [{"role": "user", "content": "Check."}]
+    if tool:
+        call = parse_call("call:find{x:3}")
+        history.extend(
+            [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": call["id"], "content": "found"},
+            ]
+        )
+    with closing(Engine(args)) as engine:
+        session = engine.gemma4
+        request = {"messages": history, "reasoning_effort": "low", "max_tokens": 1}
+        job = engine.prepare(request)
+        if tool:
+            engine.run(job, lambda *_: None, lambda: False)
+            assert session.tok.render(job["ids"]).endswith(
+                "<tool_response|><|channel>thought\n"
+            )
+            stable = len(job["ids"]) - len(session.thought_open)
+            history.append({"role": "assistant", "content": "Done."})
+        else:
+            with pytest.raises(server.ClientGone):
+                engine.run(
+                    job, lambda *_: None, lambda: session.model.stats.generated > 0
+                )
+            stable = len(job["ids"]) - len(session.model_header)
+            assert session.tok.render(job["ids"][:stable]).endswith("<turn|>\n")
+        assert list(session.cache.entries) == [tuple(job["ids"][:stable])]
+        history.append({"role": "user", "content": "Next."})
+        stats, _ = engine.run(engine.prepare(request), lambda *_: None, lambda: False)
+        assert stats["prompt_tokens_details"]["cached_tokens"] == stable
 
 
 def test_generate_at_context_boundary(pack):

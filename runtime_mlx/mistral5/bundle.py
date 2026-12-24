@@ -10,9 +10,10 @@ MTP_REPO = REPO_PREFIX + "mtp"
 VISION_REPO = REPO_PREFIX + "vision"
 
 
-def add_args(parser):
+def add_args(parser, *, preset_action="store"):
     parser.add_argument(
         "--preset",
+        action=preset_action,
         choices=PRESETS,
         default="all",
         help="Nano expert residency or least-recently-used cache budget",

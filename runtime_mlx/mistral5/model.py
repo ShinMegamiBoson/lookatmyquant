@@ -290,8 +290,8 @@ class _Arena:
     A layer's routed IDs fence the previous layer before we reuse its slots.
     """
 
-    def __init__(self, stack, capacity, slots):
-        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+    def __init__(self, stack, capacity, slots, *, workers=4):
+        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
         self.capacity, self.slots = capacity, slots
         self.hot = OrderedDict()
         self.staged = OrderedDict()
@@ -386,7 +386,37 @@ class _Arena:
             self._release(key, size)
         self.transient.clear()
 
-    def prefetch(self, layer, fd, size, sequence, file_offsets=None):
+    def _reserve_tail(self, required):
+        # Gemma reserves its largest tail at load time. A lazily allocated
+        # arena may have only the LRU slots. Extend it before submitting any
+        # reads, keeping every existing word offset and all recency ordering.
+        page = self.width * 4
+        usable = min(page // size * size for size in self.free)
+        extra = (required - self.working_bytes + usable - 1) // usable
+        count = self.slab.shape[0]
+        slab = mx.empty((count + extra, self.width), mx.uint32)
+        host = np.asarray(slab).reshape(-1)
+        host[: self.host.size] = self.host
+        self.slab, self.host = slab, host
+        self.pages.extend(range(count, count + extra))
+        self.working_bytes += extra * usable
+        for records in (self.hot, self.staged):
+            for key, buf in records.items():
+                if buf is not None:
+                    pos = self.offsets[key]
+                    records[key] = host[pos : pos + buf.size]
+
+    def prefetch(
+        self,
+        layer,
+        fd,
+        size,
+        sequence,
+        file_offsets=None,
+        *,
+        admit_prefix: int | None = None,
+    ):
+        """Only the first admit_prefix routes may evict cached records, if set."""
         if self.slab is None:
             self.reserve([size], max(1, self.capacity // size))
         if self.jobs:
@@ -398,7 +428,7 @@ class _Arena:
         all_hits = True
         staged_bytes = 0
         mixed = file_offsets is not None
-        for e in sequence:
+        for index, e in enumerate(sequence):
             key = layer, e
             if key in staged:
                 self.hits += 1
@@ -415,6 +445,11 @@ class _Arena:
                     self.hot.move_to_end(key)
                     active[e] = self.hot[key]
                 continue
+            speculative = admit_prefix is not None and index >= admit_prefix
+            if speculative and e in active:
+                # A repeated tail route shares its first transient read.
+                self.hits += 1
+                continue
             all_hits = False
             self.misses += 1
             can_cache = self.capacity >= n and self.slots != 0
@@ -424,6 +459,11 @@ class _Arena:
                     self.slots is not None and len(self.hot) + len(staged) >= self.slots
                 )
             ):
+                if speculative:
+                    # Keep the slot pinned through this dispatch without
+                    # displacing any hot or newly admitted verified route.
+                    can_cache = False
+                    break
                 if not self.hot:
                     victim, _ = staged.popitem(last=False)
                     staged_bytes -= size[victim[1]] if mixed else size
@@ -442,6 +482,7 @@ class _Arena:
             return active, self.jobs
         pending = []
         moves = self.moves
+        required = self.used + staged_bytes
         try:
             for e, buf in active.items():
                 key = layer, e
@@ -449,7 +490,12 @@ class _Arena:
                 if buf is None:
                     pending.append(e)
                 if key not in staged and key not in self.hot:
-                    if mixed or len(active) * n <= self.working_bytes:
+                    if (
+                        admit_prefix is not None
+                        or mixed
+                        or len(active) * n <= self.working_bytes
+                    ):
+                        required += n
                         if buf is not None:
                             self.transient[key] = n
                     elif buf is not None:
@@ -459,6 +505,9 @@ class _Arena:
                         self._release(key, n)
                     else:
                         active[e] = mx.array(np.empty(n // 4, np.uint32))
+            grew = admit_prefix is not None and required > self.working_bytes
+            if grew:
+                self._reserve_tail(required)
             for e in pending:
                 key = layer, e
                 n = size[e] if mixed else size
@@ -468,12 +517,13 @@ class _Arena:
                         staged[key] = active[e]
                     else:
                         self.transient[key] = n
-            if mixed and moves != self.moves:
+            if grew or (mixed and moves != self.moves):
                 # A later reservation can reclaim a page of a different rate.
                 # Refresh all views before a worker pins a destination address.
                 for e in active:
                     pos = self.offsets[layer, e]
-                    active[e] = self.host[pos : pos + size[e] // 4]
+                    n = size[e] if mixed else size
+                    active[e] = self.host[pos : pos + n // 4]
             for e in pending:
                 start = file_offsets[e] if mixed else e * size
                 self.jobs.append(self.pool.submit(_read_into, fd, start, active[e]))

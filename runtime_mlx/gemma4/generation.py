@@ -160,6 +160,28 @@ class Sampler:
         return len(tokens), self.draw(target[-1])
 
 
+class _StreamingDraftController:
+    """Adapt the next block using completed verifications only."""
+
+    def __init__(self, max_steps, *, warm=False):
+        self.max_steps = max_steps
+        self.steps = max_steps if warm else min(2, max_steps)
+        self.hit_ema = self.accept_ema = None
+
+    def update(self, hits, misses, accepted, proposed):
+        hit = hits / max(1, hits + misses)
+        accept = accepted / proposed
+        if self.hit_ema is None:
+            self.hit_ema, self.accept_ema = hit, accept
+        else:
+            self.hit_ema += 0.25 * (hit - self.hit_ema)
+            self.accept_ema += 0.25 * (accept - self.accept_ema)
+        if self.hit_ema < 0.70 or self.accept_ema < 0.25:
+            self.steps = (self.steps + 1) // 2
+        elif self.hit_ema >= 0.85 and self.accept_ema >= 0.45:
+            self.steps = min(self.max_steps, self.steps + 1)
+
+
 def stream_tokens(
     model,
     ids,
@@ -171,6 +193,7 @@ def stream_tokens(
     prompt_cache=None,
     image=None,
     steps=VERIFY_K,
+    adaptive_draft=True,
     eos_id=EOS,
     variant=None,
     temp=0.0,
@@ -191,6 +214,20 @@ def stream_tokens(
     eos = {eos_id} if isinstance(eos_id, int) else set(eos_id)
     variant = variant or model.drafter
     stats = model.stats = GenerationStats(prompt_tokens=len(ids))
+    bank = getattr(model, "bank", None)
+    arena = None if getattr(bank, "resident", True) else bank.cache
+    controller = None
+    if arena is not None:
+        stats.memory_preset = bank.preset
+        initial = arena.hits, arena.misses, arena.transferred
+        if variant and adaptive_draft:
+            controller = _StreamingDraftController(steps, warm=arena.hits > 0)
+
+    def record_experts():
+        stats.expert_hits = arena.hits - initial[0]
+        stats.expert_misses = arena.misses - initial[1]
+        stats.expert_read_bytes = arena.transferred - initial[2]
+
     start = time.perf_counter()
     out = model.prefill_tokens(
         ids,
@@ -199,8 +236,8 @@ def stream_tokens(
         checkpoint_prefix=checkpoint_prefix if prompt_cache is not None else None,
         prompt_cache=prompt_cache,
         image=image,
-        **({"cache_end": cache_end} if cache_end is not None else {}),
-        **({"gone": gone} if gone is not None else {}),
+        cache_end=cache_end,
+        gone=gone,
     )
     check_cancelled(gone)
     hidden = out.hidden[-1:]
@@ -208,16 +245,24 @@ def stream_tokens(
     ready = time.perf_counter()
     stats.prefill_seconds = ready - start
     stats.generated = 1
+    if arena is not None:
+        record_experts()
     yield token
     while stats.generated < max_tokens and token not in eos:
         check_cancelled(gone)
-        n = min(steps, max_tokens - stats.generated - 1) if variant else 0
+        depth = controller.steps if controller else steps
+        n = min(depth, max_tokens - stats.generated - 1) if variant else 0
         if n:
             pos = model.cache.length
             candidates, q = model.draft(
                 token, hidden, n, variant=variant, sampler=sampler
             )
-            out = model.verify_tokens([token, *candidates])
+        if controller:
+            hits, misses = arena.hits, arena.misses
+        out = model.verify_tokens([token, *candidates] if n else [token])
+        if arena is not None:
+            record_experts()
+        if n:
             keep, bonus = sampler.verify(candidates, q, out.logits)
             # The GPU can propose past EOS in a single submission. Rewind to
             # the actual end of the delivered prefix, including its stop token.
@@ -229,6 +274,8 @@ def stream_tokens(
             stats.proposed += n
             stats.accepted += keep
             stats.blocks += 1
+            if controller:
+                controller.update(arena.hits - hits, arena.misses - misses, keep, n)
             for token in candidates[:keep]:
                 stats.generated += 1
                 stats.decode_seconds = time.perf_counter() - ready
@@ -237,7 +284,6 @@ def stream_tokens(
                     return
             token = bonus
         else:
-            out = model.verify_tokens([token])
             hidden = out.hidden
             token = sampler.draw(out.logits[-1])
         stats.generated += 1

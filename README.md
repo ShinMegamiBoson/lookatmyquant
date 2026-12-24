@@ -10,7 +10,7 @@ The papers, methods, and full results live at [lookatmyquant.com](https://lookat
 
 ### Gemma 4 26B-A4B (7.0 GB to 11.0 GB resident, down to 3.9 GB streaming)
 
-[The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/gemma-4-26b-a4b-lookatmyquant-6b2d06bcb6c4721f06d8b0ca) ships three resident builds of `google/gemma-4-26B-A4B-it` (`lookatmyquant >= 0.8.13`; 26B total parameters, 4B active across 128 routed experts per layer, 52.0 GB native 16-bit weights) paired with Google's official 0.42B shared-KV speculative drafter ([`Gemma-4-26B-A4B-LookAtMyQuant-assistant`](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-assistant), 287 MB 4-bit or 839 MB 16-bit) and four-tier compressed SigLIP vision encoders ([`Gemma-4-26B-A4B-LookAtMyQuant-vision`](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-vision), 179 MB `2.5bpw` to 1.15 GB `bf16`). All three text builds keep the 1.48 GB untouched 16-bit token embedding table on disk (`0 MB` RAM), run torch-free on Apple Silicon with a native Metal 4 single-encoder runner (`runtime_mlx/gemma4/`) and standalone on NVIDIA CUDA with CUDA Graph replay (`runtime_cuda/gemma4/`), and support native 262,144-token context (5.68 GB KV cache), thinking separation (`reasoning_content`), Gemma 4 native tool calling, and exact multi-turn prefix caching.
+[The Hugging Face collection](https://huggingface.co/collections/shinmegamiboson/gemma-4-26b-a4b-lookatmyquant-6b2d06bcb6c4721f06d8b0ca) ships three resident builds of `google/gemma-4-26B-A4B-it` (`lookatmyquant >= 0.8.14`; 26B total parameters, 4B active across 128 routed experts per layer, 52.0 GB native 16-bit weights) paired with Google's official 0.42B shared-KV speculative drafter ([`Gemma-4-26B-A4B-LookAtMyQuant-assistant`](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-assistant), 287 MB 4-bit or 839 MB 16-bit) and four-tier compressed SigLIP vision encoders ([`Gemma-4-26B-A4B-LookAtMyQuant-vision`](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-vision), 179 MB `2.5bpw` to 1.15 GB `bf16`). All three text builds keep the 1.48 GB untouched 16-bit token embedding table on disk (`0 MB` RAM), run torch-free on Apple Silicon with a native Metal 4 single-encoder runner (`runtime_mlx/gemma4/`) and standalone on NVIDIA CUDA across Turing (`sm_75`), Ada (`sm_89`), and Hopper (`sm_90`) GPUs with CUDA Graph replay and Windows-safe file I/O (`runtime_cuda/gemma4/`), and support native 262,144-token context (5.68 GB KV cache), thinking separation (`reasoning_content`), Gemma 4 native tool calling, and turn-end multi-turn prefix caching.
 
 Across the frozen four-part H100 evaluation (240 unclipped 32,768-token thinking-enabled rollouts covering AIME 2025, GPQA Diamond, and LiveCodeBench v6 across two seeds; 200 closed-book TriviaQA questions; 32 multi-needle and 3-hop prompts from 32K to 262K tokens; and 50 ChartQA and DocVQA images; 26.95 H100 GPU-hours total with `0.0` CUDA Graph replay difference across all 87 shards), the 11.0 GB build matches the untouched 52.0 GB 16-bit model within sampling noise on reasoning (`p = 0.215`), TriviaQA (`p = 0.093`), and long-context recall (`100%` multi-needle to 262K), while the 8.5 GB and 7.0 GB builds hold `82.9%` and `81.1%` accuracy on jointly finished reasoning rollouts and solve 34 to 36 of 50 ChartQA/DocVQA images with the 287 MB 4.0-bit vision encoder (versus 33 of 50 for untouched 16-bit):
 
@@ -21,20 +21,20 @@ Across the frozen four-part H100 evaluation (240 unclipped 32,768-token thinking
 | **[8.5 GB](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-8.5GB)** | 8.52 | 10.03 | 72.9% | 53.5% | 17 / 32 | 51.2 | 80.9 | 63.5 | 84.3 |
 | **[7.0 GB](https://huggingface.co/shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-7.0GB)** | 7.02 | 8.53 | 62.5% | 42.5% | 17 / 32 | 45.4 | 92.6 | 63.8 | 93.2 |
 
-Both official assistants verify `64/64` timed greedy tokens plus `8/8` forced post-stop tokens with exact `0.0` graph and logit difference across all three tiers (`1.58×` to `2.04×` speedup on Apple M5 Max with the 287 MB 4-bit drafter; `1.33×` to `1.47×` on NVIDIA H100; 8,192-token H100 prefill reaches 2,748–2,854 tok/s). On tighter memory budgets, pure least-recently-used expert streaming (`--preset 8gb_mac`, `--preset 6gb`, or `--preset 4gb`, bypassing OS file caching on macOS via `F_NOCACHE=1`) runs the 7.0 GB build at 26.9 tok/s (`97.3%` hits, 8.83 MB/tok SSD) in `8gb_mac`, 22.9 tok/s in `6gb`, and 24.2 tok/s (`93.0%` hits) in `4gb` on Apple M5 Max (3.94 GB peak VRAM on CUDA) with exact `0.0` logit difference against resident execution.
+Both official assistants verify `64/64` timed greedy tokens plus `8/8` forced post-stop tokens with exact `0.0` graph and logit difference across all three tiers (`1.58×` to `2.04×` speedup on Apple M5 Max with the 287 MB 4-bit drafter; `1.33×` to `1.47×` on NVIDIA H100; 8,192-token prefill reaches 1,524 tok/s on Apple M5 Max and 2,748–4,298 tok/s on NVIDIA H100). On tighter memory budgets, Gemma 4 defaults to automatic memory-preset selection (`--preset auto`, picking `8gb_mac`, `6gb`, or `4gb` when full residency does not fit and capping the MLX freed-buffer cache to 256 MB); pure least-recently-used expert streaming (`F_NOCACHE=1` on macOS) runs the 7.0 GB build at 26.9 tok/s plain (`97.3%` hits, 8.83 MB/tok SSD) and up to 53.8 tok/s with the 287 MB 4-bit assistant (`4.48` tokens per verification, `97.1%` hits, 11.4 MB/tok SSD, zero 1.48 GB resident embedding load) in `8gb_mac`, and 24.2 tok/s plain or 34.6 tok/s assisted in `4gb` on Apple M5 Max (3.94 GB peak VRAM on CUDA) with exact `0.0` logit difference against resident execution.
 
 ```sh
 # Resident on a 16 GB+ Mac with the 287 MB 4-bit official assistant (92.6 tok/s on M5 Max)
 lamq generate shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-7.0GB \
-    --preset all --drafter auto -p "What is 17 times 23?" --max-tokens 512 --stats
+    --drafter auto -p "What is 17 times 23?" --stats
 
-# Streaming on an 8 GB Mac (26.9 tok/s, 97.3% cache hit rate, 0.0 logit diff) with vision
+# Streaming on an 8 GB Mac (auto-selected 8gb_mac; up to 53.8 tok/s with --drafter auto) with vision
 lamq serve shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-7.0GB \
-    --preset 8gb_mac --vision 4.0bpw --port 8080
+    --preset 8gb_mac --drafter auto --vision 4.0bpw --port 8080
 
-# Resident on an 8 GiB+ NVIDIA GPU (7.98 GB peak decode VRAM, 93.2 tok/s on H100)
+# Resident on an 8 GiB+ NVIDIA GPU (Turing/Ada/Hopper; 7.98 GB peak decode VRAM, 93.2 tok/s on H100)
 lamq generate shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-7.0GB \
-    --device cuda --preset all --drafter auto -p "What is 17 times 23?" --max-tokens 512 --stats
+    --device cuda --drafter auto -p "What is 17 times 23?" --stats
 ```
 
 ### Mistral 5 Nano (95B, 24 GB to 38 GB resident, down to 10.3 GB Mac streaming)

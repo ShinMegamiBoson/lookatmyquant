@@ -5,7 +5,8 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from .arch import Weights, apply_rope, attention, geglu, rms, rotary
+from .arch import Weights, apply_rope, attention, cast, geglu, residual, rms, rotary
+from .kernels import compute_dtype
 
 
 def vision_forward(weights, config, pixels, positions):
@@ -22,7 +23,7 @@ def vision_forward(weights, config, pixels, positions):
     table = w[p + "position_embedding_table"]
     position = table[0, xy[..., 0]] + table[1, xy[..., 1]]
     x = w.linear(p + "input_proj.weight", (2 * (pixels - 0.5)).to(table.dtype))
-    x = x + position.masked_fill(padding[..., None], 0)
+    x = residual(x, position.masked_fill(padding[..., None], 0))
     trig = [
         rotary(pos, dim // 2, c["rope_parameters"]["rope_theta"], 1.0, x.dtype)
         for pos in positions.unbind(-1)
@@ -47,10 +48,10 @@ def vision_forward(weights, config, pixels, positions):
         h = norm("input_layernorm", x)
         v = proj("self_attn.v_proj", h).view(*h.shape[:2], -1, dim)
         att = attention(qk("q", h), qk("k", h), rms(v, eps=eps).transpose(1, 2), mask)
-        x = x + norm("post_attention_layernorm", proj("self_attn.o_proj", att))
+        x = residual(x, norm("post_attention_layernorm", proj("self_attn.o_proj", att)))
         h = norm("pre_feedforward_layernorm", x)
         act = geglu(proj("mlp.gate_proj", h), proj("mlp.up_proj", h))
-        x = x + norm("post_feedforward_layernorm", proj("mlp.down_proj", act))
+        x = residual(x, norm("post_feedforward_layernorm", proj("mlp.down_proj", act)))
     length = x.size(1) // (k * k)
     if length * k * k != x.size(1):
         raise ValueError("incomplete pool")
@@ -69,13 +70,13 @@ def vision_forward(weights, config, pixels, positions):
             "vision_tower.std_scale"
         ].float()
     y = w.linear(
-        "embed_vision.embedding_projection.weight", rms(z.to(x.dtype), eps=eps)
+        "embed_vision.embedding_projection.weight", rms(cast(z, x.dtype), eps=eps)
     )
     return y.split(((~padding).sum(-1) // (k * k)).tolist())
 
 
 class Vision:
-    def __init__(self, folder, device, mode):
+    def __init__(self, folder, device, mode, *, dtype=None):
         from .model import PackedWeights
 
         if mode == "cpu":
@@ -84,17 +85,20 @@ class Vision:
             raise ValueError(mode)
         self.folder = Path(folder)
         self.device, self.mode = device, mode
+        self.dtype = dtype or compute_dtype(device)
         self.weights = (
             None
             if mode == "offload"
-            else PackedWeights(folder, device, stream=mode == "stream")
+            else PackedWeights(
+                folder, device, stream=mode == "stream", dtype=self.dtype
+            )
         )
 
     @torch.inference_mode()
     def __call__(self, pixels, positions):
         from .model import PackedWeights
 
-        w = self.weights or PackedWeights(self.folder, self.device)
+        w = self.weights or PackedWeights(self.folder, self.device, dtype=self.dtype)
         return vision_forward(
             w, w.meta["config"], pixels.to(self.device), positions.to(self.device)
         )

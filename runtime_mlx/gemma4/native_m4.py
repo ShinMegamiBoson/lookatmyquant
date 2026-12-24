@@ -118,10 +118,11 @@ class Plan(BasePlan):
     def __init__(self, device, model, t):
         super().__init__(device, model.config, t)
         self.ops = Transformer(self)
-        # Every plan binds the same cache buffers, even when drafting uses
-        # just the final local and global pair. Switching widths costs no commit.
-        for key in model.cache.cache:
-            self.dynamic(key)
+        # Resident target and assistant plans share a binding set. Streaming
+        # never replays the target, so shared() binds just the two KV pairs.
+        if model.bank.resident:
+            for key in model.cache.cache:
+                self.dynamic(key)
 
     def shared(self, layer):
         return [self.dynamic((layer, field)) for field in ("k", "v")]
@@ -159,9 +160,15 @@ class Plan(BasePlan):
             self.builtin(fn, args, 4, (t, (m + 63) // 64, 1), 32, True)
         else:
             fast = "_fast" if n % 512 == 0 and m % 8 == 0 else ""
-            fn = f"affine_qmv{fast}_float_gs_64_b_4_batch_0"
-            if tuple(map(int, mx.__version__.split(".")[:3])) >= (0, 32, 4):
-                fn += "_pr_0_hgs_0_r_4"
+            fn = f"affine_qmv{fast}_float_gs_64_b_4"
+            version = tuple(map(int, mx.__version__.split(".")[:3]))
+            # MLX 0.33 moved the global-scale flag before the batch flag.
+            if version >= (0, 33, 0):
+                fn += "_hgs_0_batch_0_pr_0_r_4"
+            elif version >= (0, 32, 4):
+                fn += "_batch_0_pr_0_hgs_0_r_4"
+            else:
+                fn += "_batch_0"
             self.builtin(
                 fn,
                 args,
@@ -220,13 +227,42 @@ class Plan(BasePlan):
         self.prepare(draft_depth=n)
         self.outputs = {"logits": ((n, vocab), F)}
 
-    def execute(self, model, hidden=None):
+    def assistant_step(self, model, w):
+        """One proposal from a disk embedding and the preceding hidden row."""
+        d = self.c.hidden_size
+        pair = self.ops.call(
+            "pair_step",
+            [self.device.embedding],
+            """
+            out[i]=a0[i]*bfloat(sqrt(float(D)));
+            out[D+i]=a0[D+i];
+            """,
+            (1, 2 * d),
+            grid=d,
+            D=d,
+        )
+        hidden, z = self.ops.forward(w, pair, 1, model.cache)
+        scores = self.ops.head(w, z, 1, dest=self.dynamic("logits", F))
+        self.choose(scores, self.control.at(2))
+        self.point("g4_hidden", [hidden, self.dynamic("hidden")], d, "a1[i]=a0[i];")
+        self.prepare(draft_depth=1)
+        self.outputs["hidden"] = ((1, d), BF)
+        self.outputs["logits"] = ((1, self.c.vocab_size), F)
+
+    def execute(self, model, hidden=None, *, embed_row=b""):
         device = self.device
         device.host[0] = model.cache.length
-        bindings = {key: Binding(buf) for key, buf in model.cache.cache.items()}
+        bindings = {
+            key: Binding(buf)
+            for key, buf in model.cache.cache.items()
+            if key in self.inputs
+        }
         if hidden is not None:
+            offset = len(embed_row)
+            if offset:
+                device.input_bytes[:offset] = embed_row
             row = np.asarray(mx.view(hidden, mx.uint16, stream=mx.cpu))
-            device.input_bytes[: row.nbytes] = memoryview(row).cast("B")
+            device.input_bytes[offset : offset + row.nbytes] = memoryview(row).cast("B")
         for name, (shape, dtype) in self.outputs.items():
             bindings[name] = device.output(shape, dtype)
         for name, ref in self.inputs.items():
@@ -279,22 +315,39 @@ class Runner:
         return Output(**self.plans[key].execute(model))
 
     def draft(self, model, w, token, hidden, n):
-        if model.embedding is None:
+        if model.embedding is None and model.bank.resident:
             c = model.config
             budget = mx.device_info().get("max_recommended_working_set_size", 0)
             spare = budget - mx.get_active_memory() - mx.get_cache_memory()
-            if spare < c.vocab_size * c.hidden_size * 2 + (2 << 30):
-                return None
-            table = mx.empty((c.vocab_size, c.hidden_size), mx.uint16)
-            mx.eval(table)
-            _read_into(model.fd, 0, table)
-            model.embedding = mx.view(table, BF, stream=mx.cpu)
-            model.rows.clear()
-        key = n, id(w), attention_parts(model.cache.length)
+            if spare >= c.vocab_size * c.hidden_size * 2 + (2 << 30):
+                table = mx.empty((c.vocab_size, c.hidden_size), mx.uint16)
+                mx.eval(table)
+                _read_into(model.fd, 0, table)
+                model.embedding = mx.view(table, BF, stream=mx.cpu)
+                model.rows.clear()
+        staged = model.embedding is None
+        key = (
+            "assistant_step" if staged else n,
+            id(w),
+            attention_parts(model.cache.length),
+        )
         if key not in self.plans:
             plan = Plan(self.device, model, 1)
-            plan.assistant(model, w, n)
+            if staged:
+                plan.assistant_step(model, w)
+            else:
+                plan.assistant(model, w, n)
             self.plans[key] = plan
+        if staged:
+            plan = self.plans[key]
+            tokens, scores = [], []
+            for _ in range(n):
+                out = plan.execute(model, hidden, embed_row=model.row_bytes([token]))
+                token = int(self.device.host[2])
+                hidden = out["hidden"]
+                tokens.append(token)
+                scores.append(out["logits"])
+            return tokens, scores[0] if n == 1 else mx.concatenate(scores)
         self.device.host[1] = token
         scores = self.plans[key].execute(model, hidden)["logits"]
         return self.device.host[2 : 2 + n].tolist(), scores

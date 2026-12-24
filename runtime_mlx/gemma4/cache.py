@@ -1,15 +1,40 @@
 """Prefix checkpoints shared by MLX and CUDA. Device imports stay inside the MLX cache."""
 
+from dataclasses import dataclass
 from mmap import PAGESIZE
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..mistral5.cache import GenerationStats, Prefix, _signature
+from ..mistral5.cache import GenerationStats as _GenerationStats
+from ..mistral5.cache import Prefix, _signature
 from ..mistral5.cache import PromptCache as _Cache
 from . import FULL, VERIFY_K
 
 __all__ = ["GenerationStats", "KVCache", "PromptCache"]
 CHUNK = 512
+
+
+@dataclass
+class GenerationStats(_GenerationStats):
+    """Expert counters cover this request, including its uncached prompt."""
+
+    memory_preset: str | None = None
+    expert_hits: int = 0
+    expert_misses: int = 0
+    expert_read_bytes: int = 0
+
+    def streaming_stats(self):
+        if self.memory_preset is None:
+            return {}
+        return {
+            "memory_preset": self.memory_preset,
+            "expert_hits": self.expert_hits,
+            "expert_misses": self.expert_misses,
+            "expert_read_bytes": self.expert_read_bytes,
+            "ssd_mb_per_tok": self.expert_read_bytes / 1e6 / max(1, self.generated),
+            "l1_hit_rate": self.expert_hits
+            / max(1, self.expert_hits + self.expert_misses),
+        }
 
 
 def _allocation(nbytes):
@@ -33,8 +58,14 @@ class _DiskCache(_Cache):
 
     def lookup(self, ids, scope, hit):
         if self.scope != scope:
-            # Router rounding changed. Older disk snapshots have different KV.
-            self.signature = b"gemma4-v2" + _signature(*scope)
+            # Final-row elision and CUDA precision both affect rounding.
+            model = scope[0]
+            mode = (
+                f"mlx-elide-{model.elide}"
+                if hasattr(model, "elide")
+                else str(model.dtype)
+            )
+            self.signature = b"gemma4-v3" + mode.encode() + _signature(*scope)
             self.scope = scope
         return self._load(tuple(ids), hit)
 

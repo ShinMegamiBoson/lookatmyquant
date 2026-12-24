@@ -15,6 +15,7 @@ from ..mistral5.cache import expert_window
 from ..mistral5.model import _Arena, _blocks, _open, _read_into
 from . import DRAFTER_VARIANTS, TRELLIS_RATES, VERIFY_K
 from . import metal_kernels as metal
+from .bundle import resolve_preset
 from .cache import CHUNK, GenerationStats, KVCache, snapshot
 from .layout import (
     TextConfig,
@@ -22,6 +23,19 @@ from .layout import (
     packed_matrix,
     read_manifest,
 )
+
+
+def _mlx_cache_limit(resident: bool) -> int | None:
+    override = os.getenv("LAMQ_MLX_CACHE_MB")
+    if override is not None:
+        mb = int(override)
+        return None if mb < 0 else mb << 20
+    if (
+        not resident
+        or mx.device_info().get("max_recommended_working_set_size", 0) <= 24 << 30
+    ):
+        return 256 << 20
+    return None
 
 
 @dataclass
@@ -44,6 +58,7 @@ class Weights:
         for name, p in self.packed.items():
             if p["rate"] == "q4_g64":
                 for field in ("scales", "biases"):
+                    p[field + "_bf16"] = p[field]
                     p[field] = self.tensors[name + "." + field] = p[field].astype(
                         mx.float32
                     )
@@ -72,6 +87,7 @@ class Weights:
 class ExpertBank:
     def __init__(self, root, w, stack, preset, limit):
         self.c = w.config
+        self.preset = preset if limit is None else "custom"
         self.resident = preset == "all" and limit is None
         self.limit = cache_limit(w.meta, preset, limit)
         self.tables = mx.stack([w.tensors["table." + r] for r in TRELLIS_RATES])
@@ -83,6 +99,7 @@ class ExpertBank:
         self.directory = []
         self.files = []
         self.sizes = []
+        self.file_offsets = []
         self.cache = None
         for i, layer in enumerate(w.meta["experts"]):
             path = root / f"experts/{i}.bin"
@@ -101,32 +118,52 @@ class ExpertBank:
                 self.files.append(_open(stack, path, nocache=True))
                 self.directory.append(directory)
                 self.sizes.append([r["bytes"] for r in layer])
+                self.file_offsets.append([r["offset"] for r in layer])
         if not self.resident:
-            self.cache = _Arena(stack, self.limit, None)
+            self.cache = _Arena(stack, self.limit, None, workers=8)
             sizes = [s for layer in self.sizes for s in layer]
-            self.cache.reserve(sizes, 1, min_bytes=max(map(sum, self.sizes)))
+            # A full LRU must coexist with one layer's unverified draft rows.
+            # These pinned slots never count towards the admission budget.
+            tail = VERIFY_K * self.c.top_k_experts
+            extra = max(sum(sorted(layer)[-tail:]) for layer in self.sizes)
+            working = max(
+                max(map(sum, self.sizes)), min(sum(sizes), self.limit + extra)
+            )
+            self.cache.reserve(sizes, 1, min_bytes=working)
         mx.eval(self.tables, self.bits, self.desc, self.signs)
 
-    def select(self, layer, ids):
-        if self.resident:
-            return self.slabs[layer], self.directory[layer]
+    def start_select(self, layer, ids, *, admit_prefix=None):
         # Reading the routes also fences the preceding layer's last slab read.
-        routes = ids.reshape(-1).tolist()
-        desc = self.directory[layer]
-        cache = self.cache
-        active, jobs = cache.prefetch(
+        # Flatten on the host. An MLX reshape queued here would also wait
+        # for the independent dense branch submitted after the router.
+        routes = np.asarray(ids).reshape(-1).tolist()
+        active, _ = self.cache.prefetch(
             layer,
             self.files[layer],
             self.sizes[layer],
             routes,
-            file_offsets=(desc[:, 0].astype(np.int64) * 16).tolist(),
+            file_offsets=self.file_offsets[layer],
+            admit_prefix=admit_prefix,
         )
-        if jobs:
-            cache.join()
-        current = desc.copy()
+        return active
+
+    def finish_select(self, layer, active):
+        # The arena finalizes all offsets before submitting reads. Build the
+        # dispatch directory while the worker threads fill their slots.
+        cache = self.cache
+        current = self.directory[layer].copy()
         for e in active:
             current[e, 0] = _blocks(cache.offsets[layer, e])
-        return cache.slab, mx.array(current)
+        records = mx.array(current)
+        if cache.jobs:
+            cache.join()
+        return cache.slab, records
+
+    def select(self, layer, ids, *, admit_prefix=None):
+        if self.resident:
+            return self.slabs[layer], self.directory[layer]
+        active = self.start_select(layer, ids, admit_prefix=admit_prefix)
+        return self.finish_select(layer, active)
 
     def stats(self):
         return (
@@ -155,6 +192,7 @@ class G4RuntimeMLX:
         self.meta = read_manifest(self.folder, verify_files)
         if "experts" not in self.meta:
             raise ValueError("expected a Gemma 4 text tier")
+        preset = resolve_preset(self.meta, preset, cache_gb=cache_gb)
         if cache_gb is not None:
             expert_cache_bytes = int(cache_gb * 1e9)
         self.stack = ExitStack()
@@ -171,6 +209,10 @@ class G4RuntimeMLX:
         self.ops = metal.Transformer()
         self.native_error = None
         try:
+            limit = _mlx_cache_limit(preset == "all" and expert_cache_bytes is None)
+            if limit is not None:
+                previous = mx.set_cache_limit(limit)
+                self.stack.callback(mx.set_cache_limit, previous)
             self.w = Weights(self.folder, self.meta)
             self.config = self.w.config
             self.fd = _open(
@@ -275,7 +317,7 @@ class G4RuntimeMLX:
         self.cache = KVCache(self.config, capacity)
 
     def _native(self, method, *args):
-        if not self.bank.resident or self.native_error:
+        if self.native_error or (not self.bank.resident and method != "draft"):
             return None
         from .native_m4 import Runner, supported
 
@@ -304,6 +346,7 @@ class G4RuntimeMLX:
         *,
         native=True,
         prefill=False,
+        speculative=False,
         skip=False,
         embeds=None,
         images=None,
@@ -326,10 +369,22 @@ class G4RuntimeMLX:
                 cache.seek(cache.length + t)
                 return out
         x = self.embed(ids) if embeds is None else embeds
-        return self._forward(x, t, prefill, skip, images, hidden_only)
+        return self._forward(
+            x, t, prefill, skip, images, hidden_only, speculative=speculative
+        )
 
     def _forward(
-        self, x, t, prefill, skip, images, hidden_only, *, chunks=None, gone=None
+        self,
+        x,
+        t,
+        prefill,
+        skip,
+        images,
+        hidden_only,
+        *,
+        chunks=None,
+        gone=None,
+        speculative=False,
     ):
         cache = self.cache
         h, z = self.ops.forward(
@@ -339,10 +394,14 @@ class G4RuntimeMLX:
             cache,
             bank=self.bank,
             images=images,
-            elide=prefill and self.elide and not self.drafter,
+            # The assistant reads the last hidden row and shared KV. All KV
+            # rows are already written before elision. Use the same final-row
+            # reduction with and without a drafter so greedy starts identically.
+            elide=prefill and self.elide,
             skip=skip,
             chunks=chunks,
             gone=gone,
+            speculative=speculative,
         )
         if skip:
             mx.eval(list(cache.cache.values()))
@@ -499,7 +558,9 @@ class G4RuntimeMLX:
         return tokens, scores if sampled else mx.concatenate(scores, 0)
 
     prefill_tokens = prefill
-    verify_tokens = block
+
+    def verify_tokens(self, ids):
+        return self.block(ids, speculative=not self.bank.resident and len(ids) > 1)
 
     def generate(self, ids, **options):
         from .generation import stream_tokens

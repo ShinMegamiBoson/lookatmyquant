@@ -2,6 +2,7 @@
 
 import os
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from functools import wraps
 from pathlib import Path
@@ -13,9 +14,10 @@ from torch.nn import functional as F
 
 from runtime_mlx.gemma4 import DRAFTER_VARIANTS as DRAFTERS
 from runtime_mlx.gemma4 import EOS, FULL, SLIDING, TRELLIS_RATES, VERIFY_K
+from runtime_mlx.gemma4.bundle import resolve_preset
 from runtime_mlx.gemma4.cache import CHUNK as PREFILL_CHUNK
 from runtime_mlx.gemma4.cache import GenerationStats, snapshot
-from runtime_mlx.gemma4.generation import stream_tokens
+from runtime_mlx.gemma4.generation import check_cancelled, stream_tokens
 from runtime_mlx.gemma4.layout import (
     cache_limit,
     packed_matrix,
@@ -23,9 +25,10 @@ from runtime_mlx.gemma4.layout import (
     validate_assistant,
 )
 
+from ..file_io import READ_ONLY, pread
 from . import codecs as codec
 from . import kernels
-from .arch import Output, TextModel, attention, geglu, inv_freq
+from .arch import Output, TextModel, attention, cast, geglu, inv_freq
 from .assistant import draw, verify
 from .vision import Vision
 
@@ -44,21 +47,25 @@ def _on_device(method):
 
 
 def _read(fd, offset, size, dtype):
-    buf = os.pread(fd, size, offset)
-    if len(buf) != size:
-        raise EOFError("short read from packed model")
-    return torch.frombuffer(bytearray(buf), dtype=dtype)
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = pread(fd, min(size - len(buf), 1 << 28), offset + len(buf))
+        if not chunk:
+            raise EOFError("short read from packed model")
+        buf.extend(chunk)
+    return torch.frombuffer(buf, dtype=dtype)
 
 
 class DiskRows:
-    def __init__(self, path, c, device, capacity=4096):
+    def __init__(self, path, c, device, capacity=4096, *, dtype=None):
         self.dim = c.hidden_size
         self.count = c.vocab_size
         self.device = device
+        self.dtype = dtype or kernels.compute_dtype(device)
         self.capacity = capacity
         if path.stat().st_size != self.dim * self.count * 2:
             raise ValueError("wrong embedding size")
-        self.fd = os.open(path, os.O_RDONLY)
+        self.fd = os.open(path, READ_ONLY)
         self.rows = OrderedDict()
 
     def __call__(self, ids):
@@ -69,6 +76,7 @@ class DiskRows:
             row = self.rows.pop(token, None)
             if row is None:
                 row = _read(self.fd, token * 2 * self.dim, 2 * self.dim, torch.bfloat16)
+                row = cast(row, self.dtype)
             self.rows[token] = row
             if len(self.rows) > self.capacity:
                 self.rows.popitem(last=False)
@@ -94,6 +102,7 @@ class ExpertBank:
         self.used = self.hits = self.misses = self.read_bytes = 0
         self.cache = OrderedDict()
         self.fds = {}
+        self.pool = None
         self.slabs = []
         self.ptrs = []
         self.rates = []
@@ -111,9 +120,8 @@ class ExpertBank:
                 )
             )
             if self.resident:
-                slab = torch.from_file(str(path), size=end, dtype=torch.uint8).to(
-                    device
-                )
+                with path.open("rb") as f:
+                    slab = _read(f.fileno(), 0, end, torch.uint8).to(device)
                 self.slabs.append(slab)
                 self.ptrs.append(
                     torch.tensor(
@@ -124,27 +132,54 @@ class ExpertBank:
                 )
 
     def record(self, i, e):
-        rec = self.records[i][e]
-        size, off = rec["bytes"], rec["offset"]
+        return self._select(i, (e,))[e]
+
+    def _select(self, i, experts):
+        layer = self.records[i]
         if self.resident:
-            return self.slabs[i][off : off + size]
-        key = (i, e)
-        blob = self.cache.pop(key, None)
-        if blob is None:
-            if i not in self.fds:
-                self.fds[i] = os.open(self.files[i], os.O_RDONLY)
+            return {
+                e: self.slabs[i].narrow(0, layer[e]["offset"], layer[e]["bytes"])
+                for e in experts
+            }
+        # Hold hits until both projections launch, even if a later miss evicts
+        # them. Only positional file reads run on workers, never CUDA or the LRU.
+        active = {}
+        cold = []
+        for e in experts:
+            key = i, e
+            if key in self.cache:
+                active[e] = self.cache[key]
+                self.cache.move_to_end(key)
+                self.hits += 1
+            else:
+                cold.append(e)
+        if not cold:
+            return active
+        if i not in self.fds:
+            self.fds[i] = os.open(self.files[i], READ_ONLY)
+        fd = self.fds[i]
+
+        def read(e):
+            rec = layer[e]
+            return _read(fd, rec["offset"], rec["bytes"], torch.uint8)
+
+        if len(cold) > 1:
+            if self.pool is None:
+                self.pool = ThreadPoolExecutor(max_workers=4)
+            loaded = self.pool.map(read, cold)
+        else:
+            loaded = map(read, cold)
+        for e, raw in zip(cold, loaded, strict=True):
+            size = raw.numel()
             while self.cache and self.used + size > self.limit:
                 self.used -= self.cache.popitem(last=False)[1].numel()
-            blob = _read(self.fds[i], off, size, torch.uint8).to(self.device)
+            active[e] = raw.to(self.device)
             self.read_bytes += size
             self.misses += 1
-            if size > self.limit:
-                return blob
-            self.used += size
-        else:
-            self.hits += 1
-        self.cache[key] = blob
-        return blob
+            if size <= self.limit:
+                self.cache[i, e] = active[e]
+                self.used += size
+        return active
 
     def __call__(self, i, x, ids, weights, observer=None):
         c = self.c
@@ -153,9 +188,7 @@ class ExpertBank:
                 ptrs = self.ptrs[i]
             else:
                 # Only the selected records survive until both projection launches.
-                active = {
-                    e: self.record(i, e) for e in dict.fromkeys(ids.flatten().tolist())
-                }
+                active = self._select(i, dict.fromkeys(ids.flatten().tolist()))
                 ptrs = torch.tensor(
                     [
                         active[e].data_ptr() if e in active else 0
@@ -174,11 +207,13 @@ class ExpertBank:
                 c.moe_intermediate_size,
             )
         out = torch.zeros_like(x)
-        for e in ids.unique(sorted=True).tolist():
+        experts = ids.unique(sorted=True).tolist()
+        active = self._select(i, experts)
+        for e in experts:
             slot, tok = torch.where(ids.T == e)
             rate = self.records[i][e]["rate"]
             a, b = codec.unpack_record(
-                self.record(i, e), c.hidden_size, c.moe_intermediate_size, rate
+                active[e], c.hidden_size, c.moe_intermediate_size, rate
             )
             table = self.tables[TRELLIS_RATES.index(rate)]
             gate, up = F.linear(
@@ -201,6 +236,9 @@ class ExpertBank:
         }
 
     def close(self):
+        if self.pool is not None:
+            self.pool.shutdown()
+            self.pool = None
         for fd in self.fds.values():
             os.close(fd)
         self.fds.clear()
@@ -213,13 +251,21 @@ class ExpertBank:
 
 
 class PackedWeights:
-    def __init__(self, root, device, meta=None, *, stream=False):
+    def __init__(self, root, device, meta=None, *, stream=False, dtype=None):
         self.meta = meta or read_manifest(root)
         self.device = torch.device(device)
+        self.dtype = dtype or kernels.compute_dtype(device)
         self.tensors = load_file(
             str(Path(root) / "weights.safetensors"),
-            device="cpu" if stream else str(device),
+            device="cpu" if stream or self.dtype == torch.float16 else str(device),
         )
+        if self.dtype == torch.float16:
+            # Convert on the host so even affine scale loads avoid BF16 on
+            # pre-Ampere devices. Codebooks and packed integer codes stay intact.
+            for name, tensor in self.tensors.items():
+                if tensor.dtype == torch.bfloat16:
+                    tensor = cast(tensor, self.dtype)
+                self.tensors[name] = tensor if stream else tensor.to(self.device)
 
     def packed(self, name):
         p = packed_matrix(self.tensors, name, self.meta["packed"][name])
@@ -231,7 +277,7 @@ class PackedWeights:
         if name in self.tensors:
             return self.tensors[name].to(self.device)
         p, table = self.packed(name)
-        return codec.decode_dense_matrix(p, dtype=torch.bfloat16, table=table).view(
+        return codec.decode_dense_matrix(p, dtype=self.dtype, table=table).view(
             p.get("original_shape", p["shape"])
         )
 
@@ -258,12 +304,11 @@ class KVCache:
             capacity, c.sliding_window + max(cls.CHUNK, image_tokens) + VERIFY_K + 1
         )
 
-    def __init__(
-        self, c, batch, capacity, device, dtype=torch.bfloat16, *, image_tokens=0
-    ):
+    def __init__(self, c, batch, capacity, device, dtype=None, *, image_tokens=0):
         if not 0 < capacity <= c.max_position_embeddings:
             raise ValueError("invalid context capacity")
         self.c = c
+        self.dtype = dtype or kernels.compute_dtype(device)
         self.length = 0
         self.capacity = capacity
         self.static = False
@@ -279,7 +324,10 @@ class KVCache:
             )
             shape = (batch, heads, size, c.dim(kind))
             self.layers.append(
-                tuple(torch.zeros(shape, device=device, dtype=dtype) for _ in range(2))
+                tuple(
+                    torch.zeros(shape, device=device, dtype=self.dtype)
+                    for _ in range(2)
+                )
             )
             self.last[kind] = i
             if size not in self.slots:
@@ -451,6 +499,7 @@ class G4PackedRuntimeCUDA(TextModel):
         vision=None,
         vision_mode="auto",
         graph=True,
+        dtype=None,
     ):
         self.folder = Path(folder)
         self.shared_dir = self.folder.parent.parent / "shared"
@@ -459,8 +508,10 @@ class G4PackedRuntimeCUDA(TextModel):
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        self.dtype = dtype or kernels.compute_dtype(device)
         if "experts" not in self.meta:
             raise ValueError("expected a Gemma 4 text tier")
+        preset = resolve_preset(self.meta, preset, device=device, cache_gb=cache_gb)
         self.drafter = drafter
         self.vision = vision
         self.vision_mode = vision_mode
@@ -468,7 +519,7 @@ class G4PackedRuntimeCUDA(TextModel):
         self.cache_paths = (self.folder, self.folder / "experts")
         if cache_gb is not None:
             expert_cache_bytes = int(cache_gb * 1e9)
-        w = PackedWeights(self.folder, device, self.meta)
+        w = PackedWeights(self.folder, device, self.meta, dtype=self.dtype)
         super().__init__(self.meta["config"], w)
         w.experts = ExpertBank(
             self.folder,
@@ -480,7 +531,7 @@ class G4PackedRuntimeCUDA(TextModel):
             w.tensors,
         )
         w.embedding = DiskRows(
-            self.folder / "embed_bf16/embed.bin", self.config, device
+            self.folder / "embed_bf16/embed.bin", self.config, device, dtype=self.dtype
         )
         self.cache = None
         self.graphs = {}
@@ -522,6 +573,7 @@ class G4PackedRuntimeCUDA(TextModel):
                 if variant in DRAFTERS
                 else Path(variant),
                 self.device,
+                dtype=self.dtype,
             )
             self.assistants[variant] = TextModel(
                 validate_assistant(self.config, w.meta, w.tensors), w
@@ -542,7 +594,7 @@ class G4PackedRuntimeCUDA(TextModel):
             mode = "offload" if self.w.experts.resident else "stream"
         key = (variant, mode)
         if key not in self.encoders:
-            self.encoders[key] = Vision(folder, self.device, mode)
+            self.encoders[key] = Vision(folder, self.device, mode, dtype=self.dtype)
         return self.encoders[key](torch.as_tensor(pixels), torch.as_tensor(positions))
 
     def multimodal(self, ids, features, image_token_id=258880):
@@ -568,7 +620,12 @@ class G4PackedRuntimeCUDA(TextModel):
             self.draft_graphs.clear()
             self.cache = None
             self.cache = KVCache(
-                self.config, batch, capacity, self.device, image_tokens=image_tokens
+                self.config,
+                batch,
+                capacity,
+                self.device,
+                self.dtype,
+                image_tokens=image_tokens,
             )
         self.cache.seek(0)
 
@@ -853,8 +910,18 @@ class G4PackedRuntimeCUDA(TextModel):
     @torch.inference_mode()
     @_on_device
     def prefill_tokens(
-        self, ids, capacity, *, chunk_size, checkpoint_prefix, prompt_cache, image
+        self,
+        ids,
+        capacity,
+        *,
+        chunk_size,
+        checkpoint_prefix,
+        prompt_cache,
+        image,
+        cache_end=None,
+        gone=None,
     ):
+        check_cancelled(gone)
         if image is not None:
             image = tuple(image)
         image_tokens = max(
@@ -879,10 +946,14 @@ class G4PackedRuntimeCUDA(TextModel):
             if prefix:
                 h = self._restore(prefix, start)
         self.stats.cached_tokens = start
-        for end in sorted(
-            {n for n in (checkpoint_prefix, len(ids)) if n and start < n <= len(ids)}
-        ):
+        checkpoints = set()
+        if prompt_cache is not None and prompt_cache.max_entries:
+            for n in (checkpoint_prefix, len(ids) if cache_end is None else cache_end):
+                if n and start < n <= len(ids):
+                    checkpoints.add(n)
+        for end in sorted({*checkpoints, len(ids)}):
             while start < end:
+                check_cancelled(gone)
                 stop = min(end, start + min(chunk_size, KVCache.CHUNK))
                 if image is None:
                     out = self.block(ids_t[:, start:stop], hidden_only=True)
@@ -899,11 +970,8 @@ class G4PackedRuntimeCUDA(TextModel):
                     self.cache.seek(stop)
                 h = out.hidden[0, -1:]
                 start = stop
-            if (
-                prompt_cache is not None
-                and prompt_cache.max_entries
-                and self._snapshot_bytes(h) <= prompt_cache.max_bytes
-            ):
+            if end in checkpoints and self._snapshot_bytes(h) <= prompt_cache.max_bytes:
+                check_cancelled(gone)
                 prompt_cache.store(ids[:end], self._snapshot(h))
         return Output(self.head(h), h, {})
 

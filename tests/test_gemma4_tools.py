@@ -411,6 +411,29 @@ def test_cli(pack, capsys, monkeypatch, tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], 2048),
+        (["--reasoning-effort", "none"], 256),
+        (["--max-tokens", "16"], 16),
+        (["-n", "256"], 256),
+    ],
+)
+def test_cli_thinking_budget(pack, monkeypatch, flags, expected):
+    from runtime_mlx.gemma4.model import G4RuntimeMLX
+
+    limits = []
+
+    def generate(self, ids, **kwargs):
+        limits.append(kwargs["max_tokens"])
+        yield 1
+
+    monkeypatch.setattr(G4RuntimeMLX, "generate", generate)
+    assert cli.main(["generate", str(pack), "-p", "Hi", *flags]) == 0
+    assert limits == [expected]
+
+
 def test_companion_resolution(pack):
     shared = pack.parent.parent / "shared"
     assert (
@@ -622,7 +645,10 @@ def test_stable_prefix_and_disabled_cache(pack):
         ]
         next_job = session.prepare({**request, "messages": history})
         session.run(next_job, lambda *_: None, lambda: False)
-        stable = len(job["ids"]) - len(session.empty_thought)
+        stable = (
+            len(job["ids"]) - len(session.empty_thought) - len(session.model_header)
+        )
+        assert session.tok.render(job["ids"][:stable]).endswith("<turn|>\n")
         assert model.stats.cached_tokens == stable > 0
         for use_cache in (False, True):
             if use_cache:
@@ -633,6 +659,59 @@ def test_stable_prefix_and_disabled_cache(pack):
                 session.run(disabled, lambda *_: None, lambda: False)
                 assert block.call_count == 1
                 assert block.call_args.args[0] == job["ids"]
+
+
+@pytest.mark.parametrize("effort", ["none", "low"])
+def test_cancelled_reply_keeps_complete_turn(pack, effort):
+    from runtime_mlx.gemma4.session import G4Session
+
+    args = cli.build_parser().parse_args(["serve", str(pack), "--prompt-cache", "1"])
+    with closing(G4Session(pack, args)) as session:
+        request = {"messages": MESSAGES, "reasoning_effort": effort, "max_tokens": 2}
+        job = session.prepare(request)
+        with pytest.raises(server.ClientGone):
+            session.run(job, lambda *_: None, lambda: session.model.stats.generated > 0)
+        turn_end = session.tok.encode(
+            render_chat(
+                MESSAGES, thinking=effort != "none", add_generation_prompt=False
+            )
+        )
+        assert list(session.cache.entries) == [tuple(turn_end)]
+        followup = [*MESSAGES, {"role": "user", "content": "Actually, start over."}]
+        retry = session.prepare({**request, "messages": followup})
+        session.run(retry, lambda *_: None, lambda: False)
+        assert session.model.stats.cached_tokens == len(turn_end)
+        raw = session.tok.encode("Raw text<|channel>thought\n")
+        assert session._stable_prefix_end(raw) == len(raw)
+
+
+def test_thinking_tool_loop_keeps_response(pack):
+    from runtime_mlx.gemma4.session import G4Session
+
+    args = cli.build_parser().parse_args(["serve", str(pack), "--prompt-cache", "1"])
+    call = parse_call("call:find{x:3}")
+    messages = [
+        *MESSAGES,
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "found"},
+    ]
+    with closing(G4Session(pack, args)) as session:
+        request = {"messages": messages, "reasoning_effort": "low", "max_tokens": 1}
+        job = session.prepare(request)
+        assert session.tok.render(job["ids"]).endswith(
+            "<tool_response|><|channel>thought\n"
+        )
+        session.run(job, lambda *_: None, lambda: False)
+        end = len(job["ids"]) - len(session.thought_open)
+        assert list(session.cache.entries) == [tuple(job["ids"][:end])]
+        messages.extend(
+            [
+                {"role": "assistant", "content": "Done."},
+                {"role": "user", "content": "Next."},
+            ]
+        )
+        session.run(session.prepare(request), lambda *_: None, lambda: False)
+        assert session.model.stats.cached_tokens == end
 
 
 def test_disconnect_aborts_prefill_after_first_chunk(pack):

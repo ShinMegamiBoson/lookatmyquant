@@ -10,6 +10,21 @@ from runtime_mlx.gemma4 import FULL, SLIDING, VERIFY_K
 from runtime_mlx.gemma4.layout import TextConfig
 
 
+def cast(x, dtype):
+    if dtype == torch.float16:
+        x = x.float().clamp(-65504, 65504)
+    return x.to(dtype)
+
+
+def residual(x, update, scale=None):
+    # A finite FP16 sum can overflow before a layer scalar brings it back
+    # into range. Round only after both operations on older GPUs.
+    y = x.float() + update.float() if x.dtype == torch.float16 else x + update
+    if scale is not None:
+        y = y * scale
+    return cast(y, x.dtype) if x.dtype == torch.float16 else y
+
+
 def rms(x, weight=None, eps=1e-6, *, serial=False):
     z = x.float()
     squares = z.square()
@@ -22,7 +37,7 @@ def rms(x, weight=None, eps=1e-6, *, serial=False):
     z = z * torch.pow(mean + eps, -0.5)
     if weight is not None:
         z = z * weight.float()
-    return z.to(x.dtype)
+    return cast(z, x.dtype)
 
 
 @lru_cache(None)
@@ -40,8 +55,11 @@ def rotary(pos, dim, theta, fraction, dtype):
 
 
 def apply_rope(x, trig):
+    dtype = x.dtype
+    if dtype == torch.float16:
+        x = x.float()
     a, b = x.chunk(2, -1)
-    return x * trig[0] + torch.cat((-b, a), -1) * trig[1]
+    return cast(x * trig[0] + torch.cat((-b, a), -1) * trig[1], dtype)
 
 
 def attention(q, k, v, mask):
@@ -108,6 +126,8 @@ class TextModel:
 
     def embed(self, ids):
         x = self.w.embedding(ids)
+        if x.dtype == torch.float16:
+            return cast(x.float() * self.config.hidden_size**0.5, x.dtype)
         return x * x.new_full((), self.config.hidden_size**0.5)
 
     def layer(
@@ -190,7 +210,7 @@ class TextModel:
             else:
                 h = attention(q, k, v, mask)
         observe("attn_out", h)
-        x = x + norm("post_attention_layernorm", linear("self_attn.o_proj", h))
+        x = residual(x, norm("post_attention_layernorm", linear("self_attn.o_proj", h)))
         h = norm("pre_feedforward_layernorm", x)
         observe("mlp_in", h)
         act = geglu(linear("mlp.gate_proj", h), linear("mlp.up_proj", h))
@@ -198,9 +218,9 @@ class TextModel:
         h = linear("mlp.down_proj", act)
         if not assistant:
             h = norm("post_feedforward_layernorm_1", h)
-            residual = x.flatten(0, 1)
+            flat = x.flatten(0, 1)
             r = (
-                rms(residual, eps=c.rms_norm_eps, serial=serial)
+                rms(flat, eps=c.rms_norm_eps, serial=serial)
                 * w[p + "router.scale"]
                 * (c.hidden_size**-0.5)
             )
@@ -215,15 +235,17 @@ class TextModel:
             weights = (weights / weights.sum(-1, True)) * w[
                 p + "router.per_expert_scale"
             ][ids]
-            e = norm("pre_feedforward_layernorm_2", residual)
+            e = norm("pre_feedforward_layernorm_2", flat)
             observe("moe_in", e)
             y = w.experts(i, e, ids, weights, observer)
-            h = h + norm("post_feedforward_layernorm_2", y.view_as(x))
-        return (x + norm("post_feedforward_layernorm", h)) * w[p + "layer_scalar"]
+            h = residual(h, norm("post_feedforward_layernorm_2", y.view_as(x)))
+        return residual(x, norm("post_feedforward_layernorm", h), w[p + "layer_scalar"])
 
     def head(self, h):
         logits = self.w.linear("lm_head.weight", h)
         cap = self.config.final_logit_softcapping
+        if cap is not None and logits.dtype == torch.float16:
+            return cast(torch.tanh(logits.float() / cap) * cap, logits.dtype)
         return logits if cap is None else torch.tanh(logits / cap) * cap
 
     def forward(

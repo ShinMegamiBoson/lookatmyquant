@@ -1,26 +1,77 @@
 """Resolve local and Hub packs without importing either tensor runtime."""
 
+import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 from ..mistral5 import bundle as nano
 from . import DRAFTER_VARIANTS, FORMAT, PRESETS, VERIFY_K, VISION_VARIANTS
+from .layout import resident_sizes
 
 REPO_PREFIX = "shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-"
 ASSISTANT_REPO = REPO_PREFIX + "assistant"
 VISION_REPO = REPO_PREFIX + "vision"
 
 
+class TrackExplicit(argparse.Action):
+    """Keep shared CLI defaults while remembering an explicit choice."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def add_args(parser):
-    nano.add_args(parser)
+    nano.add_args(parser, preset_action=TrackExplicit)
+    parser.set_defaults(_preset_explicit=False)
     # Preserve the existing Nano option defaults for every shared command.
     actions = parser._option_string_actions
     preset = actions["--preset"]
-    preset.choices = tuple(dict.fromkeys((*preset.choices, *PRESETS)))
-    preset.help = "Nano or Gemma 4 expert residency and streaming budget"
+    preset.choices = tuple(dict.fromkeys((*preset.choices, "auto", *PRESETS)))
+    preset.help = "Expert residency and streaming budget (Gemma 4 defaults to auto)"
     actions["--cache-gb"].help = "Expert cache in decimal GB, overriding --preset"
     actions["--min-p"].help = "Sampling cutoff relative to the most likely token"
+
+
+def resolve_preset(meta, preset, *, explicit=True, device="mlx", cache_gb=None):
+    auto = preset == "auto" or (preset == "all" and not explicit)
+    if cache_gb is not None or not auto:
+        if preset not in PRESETS:
+            raise ValueError(f"invalid Gemma 4 preset {preset!r}")
+        return preset
+
+    if device == "mlx":
+        import mlx.core as mx
+
+        budget = mx.device_info().get("max_recommended_working_set_size", 0)
+        if not budget:
+            return "all"
+        resident_margin, streaming_margin = 2 << 30, 1536 << 20
+    elif str(device).split(":")[0] == "cuda":
+        import torch
+
+        if not torch.cuda.is_available():
+            return "all"
+        budget, _ = torch.cuda.mem_get_info(device)
+        resident_margin, streaming_margin = 1536 << 20, 1 << 30
+    else:
+        return "all"
+    weights, resident = resident_sizes(meta)
+    if resident + resident_margin <= budget:
+        return "all"
+    for choice in PRESETS[1:]:
+        if (
+            weights + meta["presets"][choice]["expert_cache_bytes"] + streaming_margin
+            <= budget
+        ):
+            break
+    print(
+        f"Gemma 4 selected --preset {choice} to fit memory. Use --preset all to override.",
+        file=sys.stderr,
+    )
+    return choice
 
 
 def is_gemma4(path):
@@ -114,11 +165,18 @@ def resolve_vision(source, variant=VISION_VARIANTS[0]):
     return _companion(source, variant, VISION_REPO, VISION_VARIANTS)
 
 
-def load_model(path, args):
+def load_model(path, args, meta=None):
     preset = getattr(args, "preset", "all")
     gb = getattr(args, "cache_gb", None)
-    if preset not in PRESETS or gb is not None and (not math.isfinite(gb) or gb < 0):
-        raise ValueError("invalid Gemma 4 preset or cache budget")
+    if gb is not None and (not math.isfinite(gb) or gb < 0):
+        raise ValueError("invalid Gemma 4 cache budget")
+    preset = resolve_preset(
+        meta or json.loads((Path(path) / "manifest.json").read_bytes()),
+        preset,
+        explicit=getattr(args, "_preset_explicit", hasattr(args, "preset")),
+        device=args.device,
+        cache_gb=gb,
+    )
     if (
         getattr(args, "adapter", None)
         or getattr(args, "global_kv", None)

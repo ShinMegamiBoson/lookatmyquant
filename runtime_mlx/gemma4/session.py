@@ -25,7 +25,8 @@ class G4Session(NanoSession):
     # CLI contract. Token framing and generation are specific to Gemma.
     def __init__(self, path, args):
         self.args = args
-        config = json.loads((path / "manifest.json").read_bytes())["config"]
+        meta = json.loads((path / "manifest.json").read_bytes())
+        config = meta["config"]
         self.context = (
             getattr(args, "context", None) or config["max_position_embeddings"]
         )
@@ -49,7 +50,11 @@ class G4Session(NanoSession):
         self.chunk_size = chunk if chunk and chunk > 0 else CHUNK
         self.tok = G4Tokenizer(path)
         self.empty_thought = self.tok.encode(THOUGHT + CLOSE, add_special_tokens=False)
-        self.model = load_model(path, args)
+        self.thought_open = self.tok.encode(THOUGHT, add_special_tokens=False)
+        self.model_header = self.tok.encode("<|turn>model\n", add_special_tokens=False)
+        self.turn_end = self.tok.encode("<turn|>\n", add_special_tokens=False)
+        self.tool_end = self.tok.encode("<tool_response|>", add_special_tokens=False)
+        self.model = load_model(path, args, meta)
 
     def _thinking(self, effort):
         return thinking_enabled(effort) and not getattr(self.args, "no_thinking", False)
@@ -95,6 +100,21 @@ class G4Session(NanoSession):
             if len(ids) >= self.context:
                 raise ValueError("images exceed context")
         return ids, images
+
+    def _stable_prefix_end(self, ids):
+        """Keep completed turns when a retry changes the generation header."""
+        end = len(ids)
+        for opener in (self.empty_thought, self.thought_open):
+            if ids[-len(opener) :] == opener:
+                end -= len(opener)
+                break
+        if ids[end - len(self.tool_end) : end] == self.tool_end:
+            return end
+        if ids[end - len(self.model_header) : end] == self.model_header:
+            end -= len(self.model_header)
+        if ids[end - len(self.turn_end) : end] == self.turn_end:
+            return end
+        return len(ids)
 
     def _checkpoint(self, ids):
         if self.cache is None:
@@ -192,19 +212,17 @@ class G4Session(NanoSession):
         cache = self.cache if use_cache and options.get("image") is None else None
         if not allow_thinking or getattr(self.args, "no_thinking", False):
             options["blocked_token"] = self.tok.special[OPEN]
-        if cache is not None and ids[-len(self.empty_thought) :] == self.empty_thought:
-            stable = len(ids) - len(self.empty_thought)
-            if self.args.device == "mlx":
-                options["cache_end"] = stable
-            else:
-                checkpoint_prefix = stable
+        steps = getattr(self.args, "draft_block_size", None)
         return generate(
             ids,
             chunk_size=self.chunk_size,
             eos_id=self.tok.eos,
-            steps=getattr(self.args, "draft_block_size", None) or VERIFY_K,
+            steps=steps or VERIFY_K,
+            adaptive_draft=steps is None
+            and not getattr(self.args, "no_adaptive", False),
             prompt_cache=cache,
             checkpoint_prefix=checkpoint_prefix if cache is not None else None,
+            cache_end=self._stable_prefix_end(ids) if cache is not None else None,
             **options,
         )
 
@@ -217,8 +235,7 @@ class G4Session(NanoSession):
         required = job.pop("require_tool", False)
         if required:
             job["force_token"] = self.tok.special[CALL]
-        if self.args.device == "mlx":
-            job["gone"] = gone
+        job["gone"] = gone
         parser = OutputParser(
             self.tok,
             self.tok.open_thought(job["ids"]),
@@ -289,6 +306,9 @@ class G4Session(NanoSession):
         thinking = self._thinking(
             getattr(args, "thinking", False) or args.reasoning_effort
         )
+        limit = args.max_tokens
+        if thinking and not getattr(args, "_max_tokens_explicit", True):
+            limit = max(limit, 2048)
         parser = OutputParser(
             self.tok, self.tok.open_thought(ids), allow_thinking=thinking
         )
@@ -301,7 +321,7 @@ class G4Session(NanoSession):
                 image=pixels,
                 allow_thinking=thinking,
                 checkpoint_prefix=self._checkpoint(ids),
-                max_tokens=min(args.max_tokens, self.context - len(ids)),
+                max_tokens=min(limit, self.context - len(ids)),
                 temp=args.temp,
                 min_p=args.min_p,
                 top_p=args.top_p,
@@ -342,6 +362,7 @@ class G4Session(NanoSession):
             if stats.blocks
             else None,
             stats={
+                **stats.streaming_stats(),
                 "cached_tokens": stats.cached_tokens,
                 "accepted": stats.accepted,
                 "proposed": stats.proposed,

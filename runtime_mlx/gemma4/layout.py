@@ -337,6 +337,16 @@ def read_manifest(root, verify=False, *, assistant_for=None):
     return meta
 
 
+def resident_sizes(meta):
+    """Return dense and total resident bytes. Embeddings stay on disk."""
+    files = meta.get("files", {})
+    weights = files.get("weights.safetensors", {}).get("bytes", 0)
+    total = sum(
+        f["bytes"] for name, f in files.items() if name != "embed_bf16/embed.bin"
+    )
+    return weights, max(total, weights + meta.get("expert_bytes", 0))
+
+
 def cache_limit(meta, preset, limit):
     if preset not in PRESETS:
         raise ValueError(f"unknown Gemma 4 preset {preset!r}")

@@ -111,6 +111,8 @@ class Ops:
         p = w.packed.get(name)
         if p is None:
             weight = w.tensors[name]
+            if self.plan is None and t > VERIFY_K + 1:
+                return mx.matmul(x, weight.T).astype(BF)
             m, n = weight.shape
             return self.call(
                 "plain",
@@ -133,8 +135,17 @@ class Ops:
             if self.plan is not None:
                 return self.plan.affine(x, p, t)
 
-            # One vector per batch forces qmv at every prompt width. The
-            # weight views have zero batch stride, so they share one allocation.
+            if t > VERIFY_K + 1:
+                return mx.quantized_matmul(
+                    x,
+                    p["codes"],
+                    p["scales_bf16"],
+                    p["biases_bf16"],
+                    transpose=True,
+                    group_size=64,
+                    bits=4,
+                ).astype(BF)
+            # One vector per batch keeps verification on the decode reduction.
             args = [p[k] for k in ("codes", "scales", "biases")]
             if t > 1:
                 args = [mx.broadcast_to(a, (t, *a.shape)) for a in args]
@@ -147,6 +158,34 @@ class Ops:
                 .astype(BF)
             )
         z = self.rotate(x, n, t, w.sign(n, p["seed"]))
+        if self.plan is None and t >= 16:
+            # Decode each group of four symbols once for the whole prompt.
+            # Limit the temporary BF16 matrix to about 16 MiB even for the head.
+            z = z.astype(BF)
+            tile = max(64, (1 << 23) // n)
+            blocks = []
+            for start in range(0, m, tile):
+                end = min(start + tile, m)
+                weight = self.call(
+                    "unpack_lm",
+                    [p["codes"][start:end], w.tensors["table." + rate]],
+                    """
+                    auto ptr = a0 + i * (BITS/2);
+                    uint word = uint(ptr[0]) | (uint(ptr[1])<<8) | (uint(ptr[2])<<16);
+                    if constexpr (BITS==8) word |= uint(ptr[3])<<24;
+                    #pragma unroll
+                    for (uint j=0;j<4;j++)
+                        out[4*i+j] = bfloat(a1[(word>>(j*BITS)) & ((1u<<BITS)-1)]);
+                    """,
+                    (end - start, n),
+                    grid=(end - start) * n // 4,
+                    BITS=int(rate[-1]),
+                )
+                product = mx.matmul(z, weight.T)
+                blocks.append(
+                    (product.astype(F) * p["scales"][start:end].astype(F)).astype(BF)
+                )
+            return blocks[0] if len(blocks) == 1 else mx.concatenate(blocks, axis=-1)
         # Cover the bonus token and all drafts in one read of the packed
         # weights. Keep the four-row tile for longer prefill batches.
         tile = t if t <= VERIFY_K + 1 else 4
@@ -236,7 +275,7 @@ class Ops:
             K=k,
         )
 
-    def group(self, ids, e, s):
+    def group(self, ids, e, s, rows=8):
         order = self.call(
             "group",
             [ids],
@@ -256,17 +295,17 @@ class Ops:
             E=e,
             S=s,
         )
-        count = e + s // 8
+        count = e + s // rows
         tiles = self.call(
             "tiles",
             [order],
-            """
+            f"""
             uint tile=i;
-            for(uint e=0;e<E;e++){
-                uint size=(a0[e*(S+1)]+7)/8;
-                if(tile<size){out[i]=e+tile*E;return;}
+            for(uint e=0;e<E;e++){{
+                uint size=(a0[e*(S+1)]+{rows - 1})/{rows};
+                if(tile<size){{out[i]=e+tile*E;return;}}
                 tile-=size;
-            }
+            }}
             out[i]=UINT_MAX;
         """,
             (count,),
@@ -277,7 +316,7 @@ class Ops:
         # Native plans use buffer references without shape metadata.
         return order, tiles, count
 
-    def moe(self, bank, layer, x, ids, weights, t):
+    def moe(self, bank, layer, x, ids, weights, t, *, selection=None):
         c = bank.c
         d, h, k, e = (
             c.hidden_size,
@@ -286,11 +325,13 @@ class Ops:
             c.num_experts,
         )
         s = t * k
-        slab, records = bank.select(layer, ids)
-        # Verification rows often route to the same expert. Decode each
-        # shared weight tile once, just as for the longer prefill batches.
+        slab, records = selection if selection is not None else bank.select(layer, ids)
+        # Share decoded weights across more rows as routes per expert grow.
+        rows = 8
+        if self.plan is None and t >= 16:
+            rows = 40 if s >= 16 * e else 24 if s >= 4 * e else 8
         group = (
-            self.group(ids, e, s)
+            self.group(ids, e, s, rows)
             if t > 1 and min(d, h) >= 8 and d % 8 == h % 8 == 0
             else None
         )
@@ -300,10 +341,12 @@ class Ops:
             opts = {"M": m, "N": n, "DOWN": down, "R": 1 if down else k}
             if group:
                 order, tiles, count = group
+                if rows != 8:
+                    opts["ROWS"] = rows
                 y = self.call(
                     "grouped",
                     [*args, order, tiles],
-                    _GROUPED,
+                    _GROUPED if rows == 8 else _PREFILL_GROUPED,
                     (s, m),
                     grid=(m // 8 * 32, count, 1),
                     threads=32,
@@ -429,6 +472,62 @@ _GROUPED = (
     uint slot=order[1+first+min(rr,count-1)];
 """
     + _TILE
+)
+
+# For large batches, reuse each decoded weight across several eight-row
+# products. Each output keeps the same FP32 accumulation order as decode.
+_PREFILL_GROUPED = (
+    _LANES
+    + """
+    uint tile=a8[thread_position_in_grid.y];
+    if(tile==UINT_MAX)return;
+    uint eid=tile%E,first=tile/E*ROWS;
+    auto order=a7+eid*(S+1);
+    uint count=min(uint(ROWS),order[0]-first);
+    """
+    + _BIND
+    + """
+    simdgroup_float8x8 acc[ROWS/8];
+    uint slots[ROWS/8];
+    #pragma unroll
+    for(uint u=0;u<ROWS/8;u++){
+        slots[u]=order[1+first+min(rr+8*u,count-1)];
+        acc[u]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    }
+    auto table=a5+rate*4096;
+    #pragma clang loop unroll_count(4)
+    for(uint start=0;start<N;start+=8){
+        uint bit=a4[rate*N+start+rr],shift=bit%32,idx=bit/32;
+        uint mask=(1u<<min(12u,desc[3]-bit))-1;
+        simdgroup_float8x8 b;
+        #pragma unroll
+        for(uint j=0;j<2;j++){
+            auto data=codes+(base+cc+j)*stride;
+            // Read both words without divergent lanes. At the row boundary
+            // the mask drops the repeated word. Split the shift to avoid <<32.
+            uint lo=data[idx],hi=data[min(idx+1,stride-1)];
+            uint word=(lo>>shift)|((hi<<1)<<(31-shift));
+            b.thread_elements()[j]=table[word&mask];
+        }
+        #pragma unroll
+        for(uint u=0;u<ROWS/8;u++){
+            simdgroup_float8x8 a;
+            float2 x=*reinterpret_cast<const device float2*>(a0+slots[u]/R*N+start+cc);
+            a.thread_elements()[0]=x.x;
+            a.thread_elements()[1]=x.y;
+            simdgroup_multiply_accumulate(acc[u],a,b,acc[u]);
+        }
+    }
+    #pragma unroll
+    for(uint u=0;u<ROWS/8;u++){
+        if(rr+8*u<count){
+            for(uint j=0;j<2;j++){
+                uint row=base+cc+j;
+                out[slots[u]*M+row]=bfloat(acc[u].thread_elements()[j]*float(scales[row]));
+            }
+        }
+    }
+    """
 )
 
 _SINGLE = (
@@ -670,6 +769,54 @@ _MERGE_ATTENTION = """
 """
 
 
+def _prefill_attention(q, k, v, start, window, size, images, t, heads, kv, dim):
+    """Read a chronological window, including any future patches in the same image."""
+    first = max(0, start - window + 1) if window else 0
+    end = start + t
+    stops = None
+    if window and images is not None:
+        stops = images[start:end]
+        end = max(end, mx.max(stops).item())
+
+    def history(buf):
+        left = first % size
+        right = left + end - first
+        rows = (
+            buf[left:right]
+            if right <= size
+            else mx.concatenate([buf[left:], buf[: right - size]])
+        )
+        return rows.reshape(1, -1, kv, dim).transpose(0, 2, 1, 3)
+
+    q = q.reshape(1, t, heads, dim).transpose(0, 2, 1, 3)
+    k, v = history(k), history(v)
+    # Some MLX versions materialize the scores for 512-wide heads. Bound
+    # those allocations as well as the mask when the global history is long.
+    step = min(t, max(1, (1 << 22) // (end - first)))
+    keys = mx.arange(first, end)[None, :]
+    blocks = []
+    for a in range(0, t, step):
+        b = min(t, a + step)
+        if not window and start == 0 and step == t:
+            mask = "causal"
+        else:
+            pos = mx.arange(start + a, start + b)[:, None]
+            stop = pos + 1
+            if stops is not None:
+                stop = mx.maximum(stop, stops[a:b, None])
+            mask = keys < stop
+            if window:
+                mask = mask & (keys > pos - window)
+            mask = mask[None, None]
+        blocks.append(
+            mx.fast.scaled_dot_product_attention(
+                q[:, :, a:b], k, v, scale=1.0, mask=mask
+            )
+        )
+    out = blocks[0] if len(blocks) == 1 else mx.concatenate(blocks, axis=2)
+    return out.transpose(0, 2, 1, 3).reshape(t, heads * dim)
+
+
 class Transformer(Ops):
     def norm(self, x, t, n, eps, w=None, scale=1.0):
         product = ""
@@ -750,6 +897,10 @@ class Transformer(Ops):
 
         heads, dim = c.num_attention_heads, c.dim(kind)
         window = 0 if kind == FULL else c.sliding_window
+        if self.plan is None and not draft and t >= 16 and dim >= 128:
+            return _prefill_attention(
+                q, k, v, position + offset, window, size, images, t, heads, kv, dim
+            )
         args = [q, k, v, ctrl]
         image_stop = ""
         if images is not None and window:
@@ -889,10 +1040,12 @@ class Transformer(Ops):
         images=None,
         chunks=None,
         gone=None,
+        speculative=False,
     ):
         from .generation import check_cancelled
 
         draft = bank is None
+        streaming = not draft and self.plan is None and not bank.resident
         c = w.config
         d = c.hidden_size
         if draft:
@@ -950,6 +1103,22 @@ class Transformer(Ops):
             def add(a, b, t=t):
                 return self.call("residual", [a, b], "out[i]=a0[i]+a1[i];", (t, d))
 
+            def route(x, p=p, t=t):
+                router = self.norm(
+                    x, t, d, c.rms_norm_eps, w.tensors[p + "router.scale"], d**-0.5
+                )
+                return self.route(
+                    project("router.proj", router),
+                    w.tensors[p + "router.per_expert_scale"],
+                    t,
+                    c.num_experts,
+                    c.top_k_experts,
+                )
+
+            if streaming:
+                ids, weights = route(x)
+                mx.async_eval(ids, weights)
+
             h = norm(x, "pre_feedforward_layernorm")
             a = self.geglu(
                 project("mlp.gate_proj", h),
@@ -960,18 +1129,20 @@ class Transformer(Ops):
             h = project("mlp.down_proj", a)
             if not draft:
                 h = norm(h, "post_feedforward_layernorm_1")
-                router = self.norm(
-                    x, t, d, c.rms_norm_eps, w.tensors[p + "router.scale"], d**-0.5
-                )
-                ids, weights = self.route(
-                    project("router.proj", router),
-                    w.tensors[p + "router.per_expert_scale"],
-                    t,
-                    c.num_experts,
-                    c.top_k_experts,
-                )
+                if not streaming:
+                    ids, weights = route(x)
+                moe_in = norm(x, "pre_feedforward_layernorm_2")
+                selection = None
+                if streaming:
+                    # Both paths read the post-attention residual. Queue the
+                    # dense work before the host waits for routes and disk.
+                    mx.async_eval(h, moe_in)
+                    # Only the first row of a verifier block is guaranteed.
+                    selection = bank.select(
+                        i, ids, admit_prefix=c.top_k_experts if speculative else None
+                    )
                 experts = self.moe(
-                    bank, i, norm(x, "pre_feedforward_layernorm_2"), ids, weights, t
+                    bank, i, moe_in, ids, weights, t, selection=selection
                 )
                 h = add(h, norm(experts, "post_feedforward_layernorm_2"))
             x = self.call(

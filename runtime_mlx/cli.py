@@ -40,8 +40,8 @@ from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .adaptive import COMPACT_MODE, generate_adaptive
 from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
+from .gemma4.bundle import TrackExplicit, resolve_session
 from .gemma4.bundle import add_args as add_expert_args
-from .gemma4.bundle import resolve_session
 from .runtime import (
     Chunk,
     GenerationResult,
@@ -75,8 +75,9 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument(
         "--block-size", type=int, help="MLX draft block size (8 or 16)"
     )
+    parser.set_defaults(_max_tokens_explicit=False)
     parser.add_argument(
-        "--max-tokens", "-n",
+        "--max-tokens", "-n", action=TrackExplicit,
         type=int,
         default=default_max_tokens,
         help="maximum tokens to generate",

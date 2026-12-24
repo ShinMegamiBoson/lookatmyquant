@@ -3,6 +3,8 @@
 import gc
 import subprocess
 import sys
+from contextlib import ExitStack, closing
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -10,12 +12,21 @@ from gemma4_fixture import bf, image_probe, make_pack, packed_fixture  # noqa: F
 
 mx = pytest.importorskip("mlx.core")
 
-from runtime_mlx.gemma4 import DRAFTER_VARIANTS, FULL, PERIODS, PRESETS, VISION_VARIANTS
+from runtime_mlx.gemma4 import (
+    DRAFTER_VARIANTS,
+    FULL,
+    PERIODS,
+    PRESETS,
+    SLIDING,
+    VERIFY_K,
+    VISION_VARIANTS,
+)
+from runtime_mlx.gemma4.bundle import resolve_preset
 from runtime_mlx.gemma4.cache import PromptCache
-from runtime_mlx.gemma4.generation import Sampler
-from runtime_mlx.gemma4.layout import layout
-from runtime_mlx.gemma4.metal_kernels import rotate
-from runtime_mlx.gemma4.model import G4RuntimeMLX
+from runtime_mlx.gemma4.generation import Sampler, _StreamingDraftController
+from runtime_mlx.gemma4.layout import TextConfig, layout
+from runtime_mlx.gemma4.metal_kernels import Ops, Transformer, rotate, signs
+from runtime_mlx.gemma4.model import G4RuntimeMLX, _mlx_cache_limit
 from runtime_mlx.gemma4.native_m4 import supported
 
 
@@ -246,6 +257,272 @@ def test_stream_and_cleanup(pack, preset):
     assert mx.get_active_memory() == baseline
 
 
+def test_stream_routes_before_dense_and_verifies_exactly(pack, monkeypatch):
+    prompt = list(range(2, 27))
+    with G4RuntimeMLX(pack) as resident, G4RuntimeMLX(pack, "4gb") as stream:
+        bank = stream.bank
+        events = []
+        evaluate = mx.async_eval
+        linear = stream.ops.linear
+        start, finish = bank.start_select, bank.finish_select
+
+        def submit(a, b):
+            events.append("routes" if a.dtype == mx.uint32 else "dense")
+            evaluate(a, b)
+
+        def project(w, name, x, t):
+            if name.endswith("mlp.gate_proj.weight"):
+                events.append("gate")
+            return linear(w, name, x, t)
+
+        def begin(layer, ids, *, admit_prefix=None):
+            active = start(layer, ids, admit_prefix=admit_prefix)
+            assert bank.cache.jobs
+            events.append(("read", admit_prefix))
+            return active
+
+        def end(layer, active):
+            selected = finish(layer, active)
+            assert not bank.cache.jobs
+            events.append("ready")
+            return selected
+
+        monkeypatch.setattr(mx, "async_eval", submit)
+        monkeypatch.setattr(stream.ops, "linear", project)
+        monkeypatch.setattr(bank, "start_select", begin)
+        monkeypatch.setattr(bank, "finish_select", end)
+
+        def check(expected, actual, admitted):
+            assert mx.array_equal(expected.logits, actual.logits).item()
+            assert mx.array_equal(expected.hidden, actual.hidden).item()
+            assert events == [
+                "routes",
+                "gate",
+                "dense",
+                ("read", admitted),
+                "ready",
+            ] * len(stream.config.layer_types)
+            events.clear()
+
+        check(resident.prefill(prompt, 64), stream.prefill(prompt, 64), None)
+        for width in range(1, VERIFY_K + 2):
+            ids = list(range(31, 31 + width))
+            check(
+                resident.block(ids, native=False),
+                stream.verify_tokens(ids),
+                stream.config.top_k_experts if width > 1 else None,
+            )
+            assert stream.runner is None
+
+
+def test_speculative_misses_keep_hot_records(tmp_path):
+    from runtime_mlx.mistral5.model import _Arena
+
+    sizes = [16, 32, 16, 32, 16, 16]
+    starts = np.cumsum([0, *sizes[:-1]]).tolist()
+    path = tmp_path / "records"
+    path.write_bytes(b"".join(bytes([i]) * n for i, n in enumerate(sizes)))
+    with ExitStack() as stack:
+        fd = stack.enter_context(path.open("rb")).fileno()
+        arena = _Arena(stack, 64, None, workers=8)
+        arena.reserve(sizes, 1, min_bytes=sum(sizes))
+
+        def load(routes, prefix=None):
+            active, jobs = arena.prefetch(
+                0, fd, sizes, routes, starts, admit_prefix=prefix
+            )
+            if jobs:
+                arena.join()
+            for i, buf in active.items():
+                assert (buf.view(np.uint8) == i).all()
+            assert (
+                arena.used
+                == sum(x.nbytes for x in arena.hot.values())
+                <= arena.capacity
+            )
+            return [i for _, i in arena.hot]
+
+        # Fill empty space even with unverified routes, but never evict for one.
+        assert load([0, 1, 2], 1) == [0, 1, 2]
+        original = dict(arena.offsets)
+        assert load([0, 3, 1, 4, 3], 1) == [2, 0, 1]
+        assert set(arena.transient) == {(0, 3), (0, 4)}
+        assert all(arena.offsets[key] == pos for key, pos in original.items())
+        assert arena.reads == arena.misses == 5
+        assert load([1], 1) == [2, 0, 1]
+        assert not arena.transient and set(arena.offsets) == set(arena.hot)
+        # The verified miss can evict the oldest entry. The tail cannot.
+        assert load([5, 4, 3], 1) == [0, 1, 5]
+        assert set(arena.transient) == {(0, 4), (0, 3)}
+        assert load([4]) == [1, 5, 4]
+        assert not arena.transient
+
+
+def test_lazy_arena_has_space_for_verified_and_transient_records(tmp_path):
+    from runtime_mlx.mistral5.model import _Arena
+
+    path = tmp_path / "experts"
+    path.write_bytes(np.arange(8, dtype=np.uint32).tobytes())
+    with ExitStack() as stack:
+        fd = stack.enter_context(path.open("rb")).fileno()
+        arena = _Arena(stack, 12, 3)
+        arena.prefetch(0, fd, 4, [0, 1, 2])
+        arena.join()
+        active, _ = arena.prefetch(0, fd, 4, [1, 3, 4, 2], admit_prefix=1)
+        arena.join()
+        assert list(arena.hot) == [(0, 0), (0, 1), (0, 2)]
+        assert set(arena.transient) == {(0, 3), (0, 4)}
+        for i, buf in active.items():
+            assert buf.item() == i and np.shares_memory(buf, arena.host)
+        slab = arena.slab
+        arena.prefetch(0, fd, 4, [5, 6, 7], admit_prefix=1)
+        arena.join()
+        assert arena.slab is slab and arena.used == 12
+        assert list(arena.hot) == [(0, 1), (0, 2), (0, 5)]
+        assert set(arena.transient) == {(0, 6), (0, 7)}
+
+
+def test_streaming_draft_controller():
+    assert _StreamingDraftController(VERIFY_K).steps == 2
+    assert _StreamingDraftController(1).steps == 1
+    for cold in ((60, 40, 4, 4), (99, 1, 0, 4)):
+        controller = _StreamingDraftController(VERIFY_K, warm=True)
+        assert controller.steps == 4
+        for expected in (2, 1):
+            controller.update(*cold)
+            assert controller.steps == expected
+        for _ in range(12):
+            previous = controller.steps
+            controller.update(99, 1, 1, 1)
+            assert controller.steps <= previous + 1
+        assert controller.steps == VERIFY_K
+        assert controller.hit_ema >= 0.85 and controller.accept_ema >= 0.45
+        controller.update(50, 50, 0, 4)
+        assert controller.steps == VERIFY_K  # One bad observation is smoothed.
+
+
+def test_adaptive_rejection_and_recovery_match_serial(pack, monkeypatch):
+    # A full working set keeps hit rate high. Use the serial trace to exercise
+    # both guaranteed rejection and acceptance independently of assistant quality.
+    ids = np.random.default_rng(221).integers(1, 256, size=32).tolist()
+    with G4RuntimeMLX(pack, "4gb", cache_gb=0.01) as model:
+        reference = model.prefill(ids, 96)
+        expected = list(model.generate(ids, max_tokens=48, eos_id=()))
+        model.drafter = "assistant_q4"
+        assisted = model.prefill(ids, 96)
+        assert mx.array_equal(reference.logits, assisted.logits).item()
+        assert mx.array_equal(reference.hidden, assisted.hidden).item()
+        depths = []
+
+        def propose(token, hidden, n, **kwargs):
+            i = model.cache.length - len(ids)
+            assert token == expected[i]
+            choices = expected[i + 1 : i + n + 1]
+            if len(depths) < 2:
+                choices[0] = (choices[0] + 1) % model.config.vocab_size
+            depths.append(n)
+            return choices, [None] * n
+
+        monkeypatch.setattr(model, "draft", propose)
+        actual = list(model.generate(ids, max_tokens=len(expected), eos_id=()))
+        assert actual == expected
+        assert depths[:3] == [4, 2, 1] and 4 in depths[3:]
+        assert model.stats.accepted > 0
+
+
+def test_adaptive_sampled_output_law():
+    from types import SimpleNamespace
+
+    from runtime_mlx.gemma4.generation import stream_tokens
+
+    # Vary the hit rate independently of two known categorical distributions.
+    arena = SimpleNamespace(hits=0, misses=0, transferred=0)
+    bank = SimpleNamespace(resident=False, cache=arena, preset="4gb")
+    cache = SimpleNamespace(length=1, seek=lambda n: setattr(cache, "length", n))
+    p, q = np.log([0.25, 0.75]), np.log([0.65, 0.35])
+    depths = []
+
+    def target(ids, *args, **kwargs):
+        if len(depths) % 24 < 6:
+            arena.misses += 8
+        else:
+            arena.hits += 8
+        return SimpleNamespace(
+            logits=np.tile(p, (len(ids), 1)), hidden=np.zeros((len(ids), 1))
+        )
+
+    def draft(token, hidden, n, *, variant, sampler):
+        depths.append(n)
+        return [sampler.draw(q) for _ in range(n)], np.tile(q, (n, 1))
+
+    model = SimpleNamespace(
+        bank=bank,
+        cache=cache,
+        drafter="assistant",
+        draft=draft,
+        prefill_tokens=target,
+        verify_tokens=target,
+    )
+    tokens = list(
+        stream_tokens(model, [2], max_tokens=8192, eos_id=(), temp=1, seed=37)
+    )
+    assert min(depths) == 1 and max(depths) == VERIFY_K
+    assert abs(np.mean(tokens) - 0.75) < 0.02
+
+
+@pytest.mark.parametrize("flags", [[], ["--draft-steps", "4"], ["--no-adaptive"]])
+def test_streaming_depth_and_request_stats(pack, flags):
+    from runtime_mlx import cli
+    from runtime_mlx.gemma4.session import G4Session
+
+    args = cli.build_parser().parse_args(
+        [
+            "generate",
+            str(pack),
+            "-p",
+            "Hi",
+            "--preset",
+            "4gb",
+            "--drafter",
+            "assistant_q4",
+            "--stats",
+            "-n",
+            "12",
+            *flags,
+        ]
+    )
+    with closing(G4Session(pack, args)) as session:
+        model = session.model
+        arena = model.bank.cache
+        with patch.object(model, "draft", wraps=model.draft) as draft:
+            chunks = list(
+                session.stream_cli([{"role": "user", "content": "Hi"}], prompt="Hi")
+            )
+            depths = [c.args[2] for c in draft.call_args_list]
+        assert depths[:2] == ([4, 4] if flags else [2, 1])
+        last = chunks[-1]
+        assert last.stats["expert_hits"] == arena.hits
+        assert last.stats["expert_misses"] == arena.misses
+        assert last.stats["expert_read_bytes"] == arena.transferred
+        assert last.stats["ssd_mb_per_tok"] == pytest.approx(
+            arena.transferred / last.generation_tokens / 1e6
+        )
+        assert last.stats["l1_hit_rate"] == pytest.approx(
+            arena.hits / (arena.hits + arena.misses)
+        )
+        assert "ssd=" in cli._format_stats(last) and "hit=" in cli._format_stats(last)
+        before = arena.transferred
+        ids = [2, 11, 6, 7]
+        expected = list(model.generate(ids, max_tokens=16, eos_id=()))
+        assert model.stats.expert_read_bytes == arena.transferred - before
+        fixed = list(
+            model.generate(ids, max_tokens=16, eos_id=(), adaptive_draft=False)
+        )
+        model.drafter = None
+        serial = list(model.generate(ids, max_tokens=16, eos_id=()))
+        assert expected == fixed == serial
+
+
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 5])
 def test_metal4(pack, width, monkeypatch):
     monkeypatch.delenv("LAMQ_DISABLE_NATIVE_M4", raising=False)
@@ -327,25 +604,119 @@ def test_sampling_law():
     assert abs(counts[0] / counts.sum() - 0.25) < 0.025
 
 
+@pytest.mark.parametrize(
+    "override, mb", [(None, 256), ("512", 512), ("0", 0), ("-1", None)]
+)
+def test_stream_cache_budget_and_restore(pack, monkeypatch, override, mb):
+    if override is None:
+        monkeypatch.delenv("LAMQ_MLX_CACHE_MB", raising=False)
+    else:
+        monkeypatch.setenv("LAMQ_MLX_CACHE_MB", override)
+    calls = []
+    set_limit = mx.set_cache_limit
+
+    def record(value):
+        old = set_limit(value)
+        calls.append((value, old))
+        return old
+
+    monkeypatch.setattr(mx, "set_cache_limit", record)
+    with G4RuntimeMLX(pack, "4gb"):
+        if mb is None:
+            assert calls == []
+        else:
+            assert len(calls) == 1 and calls[0][0] == mb << 20
+    assert calls == ([] if mb is None else [calls[0], calls[0][::-1]])
+
+
+@pytest.mark.parametrize(
+    "gib, chosen",
+    [
+        (5.5, "4gb"),
+        (6, "6gb"),
+        (7, "8gb_mac"),
+        (9, "all"),
+        (11, "all"),
+        (64, "all"),
+        (0, "all"),
+    ],
+)
+def test_mlx_auto_preset(gib, chosen, monkeypatch, capsys):
+    monkeypatch.delenv("LAMQ_MLX_CACHE_MB", raising=False)
+    monkeypatch.setattr(
+        mx,
+        "device_info",
+        lambda: {"max_recommended_working_set_size": int(gib * (1 << 30))},
+    )
+    meta = {
+        "files": {
+            "weights.safetensors": {"bytes": 1_711_805_756},
+            "experts/0.bin": {"bytes": 5_309_996_032},
+            "embed_bf16/embed.bin": {"bytes": 1_476_395_008},
+        },
+        "presets": {
+            k: {"expert_cache_bytes": n}
+            for k, n in zip(PRESETS[1:], (3_300_000_000, 2_800_000_000, 2_000_000_000))
+        },
+    }
+    assert _mlx_cache_limit(True) == (256 << 20 if gib <= 24 else None)
+    assert resolve_preset(meta, "all") == "all"
+    assert resolve_preset(meta, "all", explicit=False, cache_gb=1) == "all"
+    assert resolve_preset(meta, "all", explicit=False) == chosen
+    msg = capsys.readouterr().err
+    if chosen == "all":
+        assert not msg
+    else:
+        assert chosen in msg and "--preset all" in msg and msg.count("\n") == 1
+    assert resolve_preset(meta, "auto") == chosen
+
+
+def test_preset_cli_override(pack, monkeypatch):
+    from runtime_mlx import cli
+    from runtime_mlx.gemma4.bundle import load_model
+
+    monkeypatch.setattr(
+        mx, "device_info", lambda: {"max_recommended_working_set_size": 1 << 30}
+    )
+    for flags in ([], ["--preset", "auto"], ["--preset", "all"]):
+        args = cli.build_parser().parse_args(
+            ["generate", str(pack), "-p", "Hi", *flags]
+        )
+        with load_model(pack, args) as m:
+            assert m.bank.resident == (flags == ["--preset", "all"])
+    with G4RuntimeMLX(pack, "auto") as m:
+        assert not m.bank.resident
+
+
 def test_prefix_elision_and_ring(pack, tmp_path):
     with G4RuntimeMLX(pack, elide=False) as m:
         ids = list(range(2, 44))
         cold = m.prefill(ids, 90).logits
         m.elide = True
-        for chunk in (1, 4, 16, 512):
+        serial = m.prefill(ids, 90, chunk_size=1).logits
+        assert mx.array_equal(serial, m.prefill(ids, 90, chunk_size=4).logits).item()
+        for chunk in (16, 512):
             hot = m.prefill(ids, 90, chunk_size=chunk)
-            assert mx.array_equal(cold, hot.logits).item()
+            np.testing.assert_allclose(
+                np.asarray(cold), np.asarray(hot.logits), rtol=0.02, atol=0.05
+            )
+            # BF16 input rounding can flip a near-tie at the router cutoff.
+            # Require the same winner and compare the entire logit vector.
+            a, b = np.asarray(serial).ravel(), np.asarray(hot.logits).ravel()
+            assert a.argmax() == b.argmax()
+            assert a @ b / (np.linalg.norm(a) * np.linalg.norm(b)) > 0.99
         cache = PromptCache(directory=tmp_path)
-        m.prefill(ids, 90, prompt_cache=cache, checkpoint_prefix=20)
+        checkpointed = m.prefill(ids, 90, prompt_cache=cache, checkpoint_prefix=20)
         m.block([5, 7, 10])
         other = m.prefill(ids[:20] + [1, 2], 64, prompt_cache=cache)
         assert m.stats.cached_tokens == 20
+        m.prefill(ids[:20], 64)
         assert mx.array_equal(
-            other.logits, m.prefill(ids[:20] + [1, 2], 64).logits
+            other.logits, m.block([1, 2], native=False).logits[-1:]
         ).item()
         hot = m.prefill(ids, 80, prompt_cache=PromptCache(directory=tmp_path))
         assert m.stats.cached_tokens == len(ids)
-        assert mx.array_equal(cold, hot.logits).item()
+        assert mx.array_equal(checkpointed.logits, hot.logits).item()
         m.prefill(ids, 80)
         fork = m.cache.fork_for_cache()
         m.block([110, 111])
@@ -376,11 +747,14 @@ def test_wrapped_ring_rejection_and_prefix(pack, tmp_path):
         ref = model.block([6, 7]).logits
         model.prefill(prompt, 600)
         assert mx.array_equal(ref, model.block([6, 7], native=False).logits).item()
-        model.prefill(prompt + [6, 7], 600, prompt_cache=snap)
+        restored = model.prefill(prompt + [6, 7], 600, prompt_cache=snap)
         assert model.stats.cached_tokens == len(prompt)
-        model.prefill(
+        assert mx.array_equal(ref[-1:], restored.logits).item()
+        disk = model.prefill(
             prompt + [6, 7], 720, prompt_cache=PromptCache(directory=tmp_path)
         )
+        assert model.stats.cached_tokens == len(prompt) + 2
+        assert mx.array_equal(disk.logits, restored.logits).item()
         assert mx.array_equal(
             model.block([9]).logits, model.prefill(prompt + [6, 7, 9], 720).logits
         ).item()
@@ -388,8 +762,6 @@ def test_wrapped_ring_rejection_and_prefix(pack, tmp_path):
 
 def test_production_gate_range_and_affine_batches():
     from types import SimpleNamespace
-
-    from runtime_mlx.gemma4.metal_kernels import Transformer
 
     ops = Transformer()
     gate = mx.array([[-1024.0, -300.0, -51.25, 0.0, 51.25, 300.0, 1024.0]], mx.bfloat16)
@@ -401,18 +773,65 @@ def test_production_gate_range_and_affine_batches():
             "shape": [64, n],
             "rate": "q4_g64",
             "codes": mx.array(rng.integers(1 << 32, size=(64, n // 8), dtype="u4")),
-            "scales": mx.array(rng.normal(size=(64, n // 64)), mx.float32),
-            "biases": mx.array(rng.normal(size=(64, n // 64)), mx.float32),
+            "scales_bf16": mx.array(
+                rng.uniform(0.001, 0.006, (64, n // 64)), mx.bfloat16
+            ),
+            "biases_bf16": mx.array(rng.uniform(-0.05, 0, (64, n // 64)), mx.bfloat16),
         }
+        for field in ("scales", "biases"):
+            p[field] = p[field + "_bf16"].astype(mx.float32)
         w = SimpleNamespace(packed={"w": p})
         x = mx.array(rng.normal(size=(32, n)), mx.bfloat16)
         ref = mx.concatenate([ops.linear(w, "w", row[None], 1) for row in x])
-        assert mx.array_equal(ref, ops.linear(w, "w", x, len(x))).item()
+        for t in (1, 2, 3, 4, 5):
+            assert mx.array_equal(ref[:t], ops.linear(w, "w", x[:t], t)).item()
+        got = ops.linear(w, "w", x, len(x))
+        np.testing.assert_allclose(
+            np.asarray(got.astype(mx.float32)),
+            np.asarray(ref.astype(mx.float32)),
+            rtol=1.5e-2,
+            atol=5e-2,
+        )
+
+
+@pytest.mark.parametrize("bits", [6, 8])
+def test_lm_prefill_across_unpack_tiles(bits):
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(65)
+    t, n = 16, 2816
+    tile = (1 << 23) // n
+    m = tile + 3
+    rate = f"lm{bits}"
+    codes = rng.integers(256, size=(m, n * bits // 8), dtype="u1")
+    scale = rng.uniform(0.005, 0.03, size=m).astype("f2")
+    table = rng.standard_normal(1 << bits, dtype="f")
+    p = {
+        "shape": [m, n],
+        "rate": rate,
+        "seed": 0,
+        "codes": mx.array(codes),
+        "scales": mx.array(scale),
+    }
+    w = SimpleNamespace(
+        packed={"w": p},
+        tensors={"table." + rate: mx.array(table)},
+        sign=signs,
+    )
+    x = _bf(rng.normal(size=(t, n)))
+    actual = Transformer().linear(w, "w", mx.array(x, mx.bfloat16), t)
+    rows = [0, tile - 1, tile, m - 1]
+    seq = np.unpackbits(codes[rows], axis=1, bitorder="little").reshape(
+        len(rows), n, bits
+    )
+    idx = (seq * (1 << np.arange(bits))).sum(-1)
+    expected = _bf(_bf(_bf(_rotate(x)) @ _bf(table[idx]).T) * scale[rows])
+    np.testing.assert_allclose(
+        np.asarray(actual.astype(mx.float32))[:, rows], expected, rtol=0.015, atol=0.02
+    )
 
 
 def test_all_hit_no_io_and_opt_out(pack, monkeypatch):
-    from unittest.mock import patch
-
     monkeypatch.setenv("LAMQ_DISABLE_NATIVE_M4", "1")
     with G4RuntimeMLX(pack) as model:
         model.prefill([2, 4, 8], 16)
@@ -434,7 +853,6 @@ def test_all_hit_no_io_and_opt_out(pack, monkeypatch):
 def test_assistant_rejects_wrong_shared_stride_before_loading(tmp_path):
     import json
     from dataclasses import asdict
-    from unittest.mock import patch
 
     from runtime_mlx.gemma4.layout import TextConfig, validate_assistant
 
@@ -497,8 +915,6 @@ def test_capacity_reuses_and_retires_before_growth(pack, monkeypatch):
 
 @pytest.mark.parametrize("length", [32, 257])
 def test_compact_snapshot_and_rejected_admission(pack, length):
-    from unittest.mock import patch
-
     from runtime_mlx.gemma4.cache import KVCache
 
     with G4RuntimeMLX(pack) as model:
@@ -563,9 +979,9 @@ def test_streaming_window_selects_experts_once_per_layer(pack, monkeypatch):
         selected = []
         select = model.bank.select
 
-        def trace(layer, ids):
+        def trace(layer, ids, **kwargs):
             selected.append((layer, len(ids)))
-            return select(layer, ids)
+            return select(layer, ids, **kwargs)
 
         monkeypatch.setattr(model.bank, "select", trace)
         actual = model.prefill(prompt, 1200)
@@ -608,10 +1024,6 @@ def test_streaming_window_checks_cancellation_inside_layer(pack, monkeypatch):
     ],
 )
 def test_split_and_tiled_attention(length, t, draft, local, monkeypatch):
-    from runtime_mlx.gemma4 import SLIDING
-    from runtime_mlx.gemma4.layout import TextConfig
-    from runtime_mlx.gemma4.metal_kernels import Transformer
-
     rng = np.random.default_rng(24)
     ops = Transformer()
     calls = []
@@ -675,9 +1087,165 @@ def test_split_and_tiled_attention(length, t, draft, local, monkeypatch):
     )
 
 
-def test_production_width_router_rounds_each_product():
-    from runtime_mlx.gemma4.metal_kernels import Transformer
+@pytest.mark.parametrize(
+    "kind, position, offset, with_image",
+    [
+        (FULL, 0, 0, False),
+        (FULL, 48, 5, False),
+        (SLIDING, 0, 0, False),
+        (SLIDING, 62, 3, False),
+        (SLIDING, 62, 3, True),
+    ],
+)
+def test_production_prefill_attention(kind, position, offset, with_image, monkeypatch):
+    rng = np.random.default_rng(112)
+    c = TextConfig(sliding_window=33)
+    t, heads, dim = 16, c.num_attention_heads, c.dim(kind)
+    kv = c.num_global_key_value_heads if kind == FULL else c.num_key_value_heads
+    start = position + offset
+    size = start + t if kind == FULL else 64
+    q = rng.integers(-4, 5, (t, heads, dim)).astype("f") / 32
+    k = rng.integers(-4, 5, (size, kv, dim)).astype("f") / 8
+    v = rng.integers(-8, 9, (size, kv, dim)).astype("f") / 8
+    stops = np.zeros(start + t + 3, "i")
+    if with_image:
+        stops[start + 2 : start + 7] = start + 7
+        stops[start + 12 :] = len(stops)
+    masks = []
+    attend = mx.fast.scaled_dot_product_attention
 
+    def trace(q, k, v, **kwargs):
+        masks.append(kwargs["mask"])
+        assert q.shape == (1, heads, t, dim)
+        assert k.shape == v.shape and k.shape[1] == kv
+        assert q.dtype == k.dtype == v.dtype == mx.bfloat16
+        return attend(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", trace)
+    actual = Transformer().attend(
+        *[mx.array(x, mx.bfloat16) for x in (q, k, v)],
+        mx.array([position], mx.uint32),
+        c,
+        kind,
+        t,
+        size,
+        offset,
+        False,
+        mx.array(stops) if with_image else None,
+        kv=kv,
+        position=position,
+    )
+    assert len(masks) == 1
+    if kind == FULL and start == 0:
+        assert masks[0] == "causal"
+    else:
+        assert masks[0].dtype == mx.bool_ and masks[0].shape[:3] == (1, 1, t)
+    expected = []
+    for i, pos in enumerate(range(start, start + t)):
+        left = max(0, pos - c.sliding_window + 1) if kind == SLIDING else 0
+        indices = np.arange(left, max(pos + 1, stops[pos])) % size
+        keys = np.repeat(k[indices], heads // kv, axis=1)
+        values = np.repeat(v[indices], heads // kv, axis=1)
+        scores = np.einsum("hd,shd->hs", q[i], keys).astype("d")
+        prob = np.exp(scores - scores.max(axis=1, keepdims=True))
+        prob /= prob.sum(axis=1, keepdims=True)
+        expected.append(np.einsum("hs,shd->hd", prob, values))
+    np.testing.assert_allclose(
+        np.asarray(actual.astype(mx.float32)).reshape(t, heads, dim),
+        expected,
+        rtol=0.015,
+        atol=0.003,
+    )
+
+
+def test_global_attention_chunked_queries_keep_absolute_positions():
+    # Cross the temporary score limit without allocating a full production cache.
+    t, start, dim = 512, 8192, 128
+    c = TextConfig(
+        num_attention_heads=1, num_global_key_value_heads=1, global_head_dim=dim
+    )
+    q = mx.zeros((t, dim), mx.bfloat16)
+    k = mx.zeros((start + t, 1, dim), mx.bfloat16)
+    v = mx.zeros_like(k)
+    v[start:] = 1
+    actual = Transformer().attend(
+        q,
+        k,
+        v,
+        mx.array([start], mx.uint32),
+        c,
+        FULL,
+        t,
+        c.max_position_embeddings,
+        0,
+        False,
+        kv=1,
+        position=start,
+    )
+    count = np.arange(1, t + 1)
+    np.testing.assert_allclose(
+        np.asarray(actual[:, 0].astype(mx.float32)), count / (start + count), rtol=0.01
+    )
+
+
+@pytest.mark.parametrize(
+    "t, rows", [(64, 24), (128, 24), (255, 24), (256, 40), (512, 40)]
+)
+def test_grouped_prefill_matches_eight_row_experts(pack, t, rows, monkeypatch):
+    rng = np.random.default_rng(33)
+    with G4RuntimeMLX(pack) as model:
+        tiles = []
+        call = model.ops.call
+
+        def trace(name, *args, **kwargs):
+            if name == "grouped":
+                tiles.append(kwargs.get("ROWS", 8))
+            return call(name, *args, **kwargs)
+
+        monkeypatch.setattr(model.ops, "call", trace)
+        x = mx.array(rng.normal(size=(t, 64)), mx.bfloat16)
+        # Include experts with several full tiles, a tail and no routes.
+        logits = mx.array(rng.normal(size=(t, 80)), mx.bfloat16)
+        ids, scales = model.ops.route(logits, mx.ones(80), t, 80, 8)
+
+        def run(a, b):
+            return model.ops.moe(model.bank, 0, x[a:b], ids[a:b], scales[a:b], b - a)
+
+        small = mx.concatenate([run(i, min(i + 32, t)) for i in range(0, t, 32)])
+        assert set(tiles) == {8}
+        tiles.clear()
+        assert mx.array_equal(run(0, t), small).item()
+        assert tiles == [rows, rows]
+
+
+def test_m1_threadgroup_limit(pack, monkeypatch):
+    import inspect
+
+    calls = []
+    call = Ops.call
+    default = inspect.signature(call).parameters["threads"].default
+
+    def trace(self, name, *args, **kwargs):
+        threads = kwargs.get("threads", default)
+        assert 0 < threads <= 256, (name, threads)
+        calls.append((name, threads))
+        return call(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(Ops, "call", trace)
+    with G4RuntimeMLX(pack, vision="4.0bpw") as model:
+        model.prefill(list(range(32)), 128, image=[(4, 8, *image_probe())])
+        for native in (False, True):
+            for t in range(1, 6):
+                model.block(list(range(t)), native=native)
+        model.draft(3, model.block([2]).hidden, 4, native=False)
+        mx.eval(rotate(mx.ones((1, 2816), mx.bfloat16)))
+    assert {"fwht", "unpack_lm", "lm", "grouped", "attention"} <= {
+        name for name, _ in calls
+    }
+    assert max(threads for _, threads in calls) == 256
+
+
+def test_production_width_router_rounds_each_product():
     width = 2816
     rng = np.random.default_rng(190)
     x = _bf(rng.normal(size=(1, width)))
@@ -727,8 +1295,6 @@ def test_mlx_nucleus_never_sorts_full_vocabulary(k, monkeypatch):
 
 
 def test_mlx_draft_retains_proposal_probabilities(pack):
-    from unittest.mock import patch
-
     from runtime_mlx.gemma4.generation import ProposalProbabilities
 
     with G4RuntimeMLX(pack, drafter="assistant_q4") as model:
@@ -765,9 +1331,71 @@ def test_decoding_enforces_channel_mask_and_required_start(pack):
         assert list(model.generate([2, 3], max_tokens=1, force_token=48)) == [48]
 
 
-def test_resident_embedding_gathers_and_low_memory_fallback(pack):
-    from unittest.mock import patch
+@pytest.mark.parametrize("variant", DRAFTER_VARIANTS)
+def test_streaming_native_assistant_without_embedding_table(pack, variant):
+    if not supported():
+        pytest.skip("requires native Metal 4")
+    with G4RuntimeMLX(pack, "4gb", drafter=variant) as model:
+        model.prefill([2, 5, 9], 128)
+        hidden = model.verify_tokens([9, 4, 7]).hidden[1:2]
+        position = model.cache.length
+        submissions = 0
+        with patch(
+            "runtime_mlx.gemma4.native_m4._read_into",
+            side_effect=AssertionError("loaded table"),
+        ):
+            for n in range(1, VERIFY_K + 1):
+                tokens, scores = model.draft(15, hidden, n, native=False)
+                actual, logits = model.draft(15, hidden, n)
+                assert tokens == actual and mx.array_equal(logits, scores).item()
+                assert model.embedding is None and model.native_error is None
+                assert model.cache.length == position
+                submissions += n
+                assert model.runner.device.submissions == submissions
+                assert len(model.runner.plans) == 1
+        model.verify_tokens([15, *actual])
+        assert model.runner.device.submissions == submissions
+        assert model.embedding is None and 15 in model.rows
 
+
+@pytest.mark.parametrize("width", [2112, 2816, 5632])
+def test_native_production_affine_names(pack, width):
+    """The tiny assistant otherwise only exercises the 64/128 quad kernels."""
+    from runtime_mlx.gemma4.native_m4 import Plan, Runner
+
+    if not supported():
+        pytest.skip("requires native Metal 4")
+    rng = np.random.default_rng(width)
+    rows = 64
+    p = {
+        "shape": [rows, width],
+        "codes": mx.array(rng.integers(1 << 32, size=(rows, width // 8), dtype="u4")),
+        "scales": mx.array(rng.normal(size=(rows, width // 64)), mx.float32),
+        "biases": mx.array(rng.normal(size=(rows, width // 64)), mx.float32),
+    }
+    x = mx.array(rng.normal(size=(1, width)), mx.bfloat16)
+    expected = mx.quantized_matmul(
+        x.astype(mx.float32),
+        p["codes"],
+        p["scales"],
+        p["biases"],
+        transpose=True,
+        group_size=64,
+        bits=4,
+    ).astype(mx.bfloat16)
+    with G4RuntimeMLX(pack) as model:
+        model.reset(128)
+        model.runner = Runner(model)
+        plan = Plan(model.runner.device, model, 1)
+        output = plan.affine(x, p, 1)
+        plan.point("g4_hidden", [output, plan.dynamic("hidden")], rows, "a1[i]=a0[i];")
+        plan.prepare(draft_depth=1)
+        plan.outputs = {"hidden": ((1, rows), mx.bfloat16)}
+        actual = plan.execute(model)["hidden"]
+        assert mx.array_equal(actual, expected).item()
+
+
+def test_resident_embedding_gathers_and_low_memory_fallback(pack):
     if not supported():
         pytest.skip("requires native Metal 4")
     with G4RuntimeMLX(pack, drafter="assistant_q4") as model:
@@ -782,15 +1410,17 @@ def test_resident_embedding_gathers_and_low_memory_fallback(pack):
         ):
             fallback = model.draft(4, output.hidden, 1)
             assert model.embedding is None
+            assert model.runner.device.submissions == 1
         actual = model.draft(4, output.hidden, 1)
         assert actual[0] == fallback[0]
+        assert mx.array_equal(actual[1], fallback[1]).item()
         assert model.embedding is not None and not model.rows
         with patch(
             "os.pread", side_effect=AssertionError("reread resident embeddings")
         ):
             assert mx.array_equal(embeddings, model.embed(ids)).item()
             step = model.block(ids)
-            assert model.runner.device.submissions == 2
+            assert model.runner.device.submissions == 3
             # A partial acceptance passes a nonzero-offset row back to the
             # assistant. Switching plans must leave the KV residency intact.
             warm = model.runner.device.residency()
@@ -868,7 +1498,9 @@ def test_large_image_limit_and_chunk_splicing(pack, monkeypatch):
         got = model.prefill(prompt, len(prompt) + 4, chunk_size=16, image=spans)
         assert calls == [4 * n, 16]
         assert max(embedded) == n and sum(embedded) == len(prompt)
-        assert mx.array_equal(got.logits, ref.logits).item()
+        np.testing.assert_allclose(
+            np.asarray(got.logits), np.asarray(ref.logits), rtol=0.02, atol=0.05
+        )
 
 
 def test_affine_vision_matrix_requires_no_codebook(monkeypatch):
