@@ -99,9 +99,9 @@ class StatePromptCache:
         best = None
         for entry in self._entries:
             tokens = entry.tokens
-            if len(tokens) < len(ids) and (best is None or len(tokens) > len(best.tokens)):
-                if ids[:len(tokens)] == tokens:
-                    best = entry
+            if (len(tokens) < len(ids) and (best is None or len(tokens) > len(best.tokens))
+                    and ids[:len(tokens)] == tokens):
+                best = entry
         if best is None:
             return 0, None
         self._entries.remove(best)
@@ -212,7 +212,10 @@ def detect_format(path: str | Path) -> str:
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
+        from .gemma4 import FORMAT as G4_FORMAT
         from .mistral5 import FORMATS as NANO_FORMATS
+        if mfmt == G4_FORMAT and "experts" in manifest:
+            return mfmt
         if mfmt in NANO_FORMATS and "variants" not in manifest:
             return mfmt
         from deepseek_v41.codecs import FORMAT
@@ -314,8 +317,10 @@ def _with_adapter(pair, adapter, adapter_q8):
 
 
 def _check_load_format(fmt, global_kv):
+    from .gemma4 import FORMAT as G4_FORMAT
     from .mistral5 import FORMATS as NANO_FORMATS
-
+    if fmt == G4_FORMAT:
+        raise ValueError("Use runtime_mlx.gemma4.G4RuntimeMLX or the Gemma 4 CLI")
     if fmt in NANO_FORMATS:
         raise ValueError("Mistral 5 Nano requires runtime_mlx.mistral5.load_tier() or the Nano CLI")
     if is_bounded_kv_mode(global_kv) and fmt not in ("opgraph-packed-1", "lamq"):
@@ -515,10 +520,16 @@ def _mlx_sampler(temp, top_p, top_k, seed):
     if top_p == 0:
         temp = 0.0
     sampler = make_sampler(temp=temp, top_p=top_p, top_k=top_k)
-    if not top_k:
+    if not top_k and not 0 < top_p < 1:
         return sampler
 
     def sample(logits):
+        if 0 < top_p < 1:
+            # mlx-lm's nucleus cutoff expects log probabilities, including
+            # for adapters that pass the model's unnormalized logits.
+            import mlx.core as mx
+
+            logits = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         # mlx-lm rejects k >= vocabulary size. That case keeps every token.
         if top_k >= logits.shape[-1]:
             return make_sampler(temp=temp, top_p=top_p)(logits)

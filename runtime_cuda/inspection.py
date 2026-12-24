@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from runtime_mlx.gemma4 import DRAFTER_VARIANTS as G4_DRAFTER_VARIANTS
+from runtime_mlx.gemma4 import FORMAT as G4_FORMAT
 from runtime_mlx.mistral5 import FORMATS as NANO_FORMATS
 from runtime_mlx.vision_common import DEFAULT_VISION_VARIANT, _normalize_vision_variant
 
@@ -17,6 +19,13 @@ INKLING_SPLITS = ("inkling2-split-v1", "inkling2-split-v2")
 def inspect_pack(path_or_repo: str | Path, *, revision: str | None = None) -> dict | None:
     """Read small JSON files and use the same commit for file sizes and router names."""
     directory = Path(path_or_repo).expanduser()
+    selected = None
+    if ":" in str(path_or_repo) and not directory.exists():
+        path_or_repo, token = str(path_or_repo).rsplit(":", 1)
+        selected = token if token in G4_DRAFTER_VARIANTS else _normalize_vision_variant(token)
+        if selected is None:
+            raise ValueError(f"Unknown companion variant {token!r}")
+        directory = Path(path_or_repo).expanduser() / selected
     weight_name = None
     if directory.is_file() and directory.suffix == ".safetensors":
         weight_name, directory = directory.name, directory.parent
@@ -33,12 +42,8 @@ def inspect_pack(path_or_repo: str | Path, *, revision: str | None = None) -> di
                 revision=revision, allow_patterns=patterns,
             ))
 
-        if ":" in repo:
-            repo, token = repo.rsplit(":", 1)
-            variant = _normalize_vision_variant(token)
-            if variant is None:
-                raise ValueError(f"Unknown vision variant {token!r}")
-            directory = metadata([f"{variant}/manifest.json"]) / variant
+        if selected:
+            directory = metadata([f"{selected}/manifest.json"]) / selected
         else:
             patterns = ["manifest.json", "config.json", "split.json", "ple_ngram_meta.json"]
             directory = metadata(patterns)
@@ -57,6 +62,19 @@ def inspect_pack(path_or_repo: str | Path, *, revision: str | None = None) -> di
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     fmt = manifest.get("format")
+    if fmt == G4_FORMAT:
+        if "variants" in manifest:
+            return {"format": fmt, "variants": list(manifest["variants"])}
+        config = manifest.get("config", {})
+        return {
+            "format": fmt, "tier": manifest.get("tier"), "spine": manifest.get("spine"),
+            "variant": manifest.get("variant", selected), "hidden_size": config.get("hidden_size"),
+            "num_hidden_layers": len(config.get("layer_types", [])) or config.get("num_hidden_layers"),
+            "vocab_size": config.get("vocab_size"), "context_length": config.get("max_position_embeddings"),
+            "num_experts": config.get("num_experts"), "expert_bytes": manifest.get("expert_bytes"),
+            "packed_bytes": sum(f["bytes"] for f in manifest.get("files", {}).values()),
+            "resident_bytes": manifest.get("resident_weight_bytes"), "presets": list(manifest.get("presets", {})),
+        }
     if fmt in NANO_FORMATS:
         if "variants" in manifest:
             return {"format": fmt, "variants": list(manifest["variants"])}

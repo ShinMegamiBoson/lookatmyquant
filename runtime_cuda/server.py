@@ -4,7 +4,8 @@ import threading
 from contextlib import ExitStack, closing
 
 from runtime_mlx.bounded_kv_config import is_bounded_kv_mode
-from runtime_mlx.mistral5.bundle import resolve_nano
+from runtime_mlx.gemma4 import FORMAT as G4_FORMAT
+from runtime_mlx.gemma4.bundle import resolve_session
 from runtime_mlx.runtime import Turbo4PromptCache, detect_format
 from runtime_mlx.server import (
     EFFORTS,
@@ -14,6 +15,7 @@ from runtime_mlx.server import (
     Qwen4OutputParser,
     RequestError,
     _completion_limit,
+    _expert_session,
     _memory_prompt_cache,
     _number,
     _prepare_vision,
@@ -37,13 +39,15 @@ class Engine:
         self.lock = threading.Lock()
         self.stack = ExitStack()
         try:
-            path = resolve_nano(args.model, getattr(args, "revision", None))
+            session_type, path = resolve_session(args.model, getattr(args, "revision", None))
             if path is not None:
-                from runtime_mlx.mistral5.session import NanoSession
-
                 self.fmt = detect_format(path)
-                self.nano = self.stack.enter_context(closing(NanoSession(path, args)))
-                self.tokenizer = self.nano.tok
+                session = self.stack.enter_context(closing(session_type(path, args)))
+                if self.fmt == G4_FORMAT:
+                    self.gemma4 = session
+                else:
+                    self.nano = session
+                self.tokenizer = session.tok
                 return
             self.model, self.tokenizer = self.stack.enter_context(open_model(args.model, **cuda_open_kwargs(args)))
             self.bounded = is_bounded_kv_mode(getattr(self.model, "global_kv", None))
@@ -163,13 +167,13 @@ class Engine:
         return rendered, tool_names, hard_no_thinking, effort
 
     def render(self, req):
-        if getattr(self, "nano", None) is not None:
-            return self.tokenizer.render(self.nano.prepare(req)["ids"])
+        if session := _expert_session(self):
+            return self.tokenizer.render(session.prepare(req)["ids"])
         return self._render(req)[0]
 
     def prepare(self, req):
-        if getattr(self, "nano", None) is not None:
-            return self.nano.prepare(req)
+        if session := _expert_session(self):
+            return session.prepare(req)
         images = [] if getattr(self, "is_qwen4", False) else None
         rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
@@ -221,9 +225,9 @@ class Engine:
         }
 
     def run(self, job, emit, gone):
-        if getattr(self, "nano", None) is not None:
+        if session := _expert_session(self):
             with self.lock:
-                return self.nano.run(job, emit, gone)
+                return session.run(job, emit, gone)
         if not self.is_inkling:
             parser = Qwen4OutputParser(self.tokenizer, self.eos, job["tool_names"],
                                        starts_in_think=job.get("starts_in_think", self.is_qwen4))

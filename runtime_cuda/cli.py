@@ -69,7 +69,7 @@ def automaton_options(args, *, tokenizer=None):
 def add_drafter_args(parser):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--drafter", metavar="PATH_OR_REPO",
-                        help="speculative drafter path or repository (auto selects the Qwen4 or Nano MTP companion)")
+                        help="speculative drafter path or repository (auto selects the Gemma 4 assistant or Qwen4 or Nano MTP companion)")
     source.add_argument("--mtp", dest="drafter", action="store_const", const="mtp",
                         help="use the native MTP companion, including on Qwen4 split models")
     source.add_argument("--no-mtp", dest="drafter", action="store_const", const=False,
@@ -151,7 +151,7 @@ def validate_stacked_args(args):
 def add_vision_args(parser):
     from runtime_mlx.vision_common import VISION_MODES, VISION_VARIANTS
     parser.add_argument("--vision", metavar="VARIANT_OR_SOURCE",
-                        help=f"Qwen4 or Nano vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
+                        help=f"Gemma 4, Qwen4 or Nano vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
                              "or a Hugging Face repo ID with an optional :variant suffix")
     parser.add_argument("--vision-mode", choices=VISION_MODES, default="auto", help="where to keep vision weights")
 
@@ -333,18 +333,16 @@ def benchmark_result(args):
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         raise ValueError("--seed must be a 64-bit integer")
-    from runtime_mlx.mistral5.bundle import resolve_nano
+    from runtime_mlx.gemma4.bundle import resolve_session
 
-    path = resolve_nano(args.model, args.revision)
+    session_type, path = resolve_session(args.model, args.revision)
     if path is not None:
-        from runtime_mlx.mistral5.session import NanoSession
-
         started = time.perf_counter()
         options = argparse.Namespace(**vars(args), temp=args.temperature)
-        with closing(NanoSession(path, options)) as session:
+        with closing(session_type(path, options)) as session:
             return session.benchmark(time.perf_counter() - started)
     if getattr(args, "image", None):
-        raise ValueError("--image benchmarking requires a Nano model")
+        raise ValueError("--image benchmarking requires a Nano or Gemma 4 model")
     if args.device == "mlx":
         return _mlx_benchmark_result(args)
     from . import eos_ids, load_drafter, open_model, stream_tokens
@@ -410,14 +408,14 @@ def telemetry(args):
 
 
 def add_benchmark_command(sub, *, bench_device="cuda"):
-    from runtime_mlx.mistral5.bundle import add_args as add_nano_args
+    from runtime_mlx.gemma4.bundle import add_args as add_expert_args
 
     for name in ("benchmark", "bench"):
         bench = sub.add_parser(name, help="report token IDs and generation timing on CUDA or MLX")
         _benchmark_args(bench, name == "bench", bench_device)
-        add_nano_args(bench)
+        add_expert_args(bench)
         add_vision_args(bench)
-        bench.add_argument("--image", action="append", metavar="SOURCE", help="Nano image prompt (repeat for multiple images)")
+        bench.add_argument("--image", action="append", metavar="SOURCE", help="Gemma 4 or Nano image prompt (repeat for multiple images)")
 
 
 def _benchmark_args(bench, short, bench_device):

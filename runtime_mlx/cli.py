@@ -40,8 +40,8 @@ from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .adaptive import COMPACT_MODE, generate_adaptive
 from .bounded_kv_config import BOUNDED_HELP, is_bounded_kv_mode, parse_bounded_kv_config
-from .mistral5.bundle import add_args as add_nano_args
-from .mistral5.bundle import resolve_nano
+from .gemma4.bundle import add_args as add_expert_args
+from .gemma4.bundle import resolve_session
 from .runtime import (
     Chunk,
     GenerationResult,
@@ -61,8 +61,9 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
     parser.add_argument("--seed", type=int, help="random seed for sampling")
     add_drafter_args(parser)
-    add_nano_args(parser)
-    parser.add_argument("--reasoning-effort", "--effort", default="low", help="Nano reasoning effort (low, high, max)")
+    add_expert_args(parser)
+    parser.add_argument("--prompt-cache-dir", help="Persist Gemma 4 prompt checkpoints locally")
+    parser.add_argument("--reasoning-effort", "--effort", default="low", help="Reasoning effort for Gemma 4 or Nano")
     add_automaton_profile_arg(parser)
     add_lora_args(parser)
     parser.add_argument(
@@ -239,14 +240,12 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             return 2
         prompt = sys.stdin.read()
 
-    path = resolve_nano(args.model, args.revision)
+    session_type, path = resolve_session(args.model, args.revision)
     if path is not None:
-        from .mistral5.session import NanoSession
-
         messages = [{"role": "user", "content": prompt}]
         if args.system:
             messages.insert(0, {"role": "system", "content": args.system})
-        with closing(NanoSession(path, args)) as session:
+        with closing(session_type(path, args)) as session:
             return _write_generation(args, session.stream_cli(messages, prompt=prompt))
 
     if getattr(args, "retry_full_context", False):
@@ -398,6 +397,8 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk | Generat
             "prompt_tps": round(result.prompt_tps, 2),
             "generation_tps": round(result.generation_tps, 2),
             "finish_reason": result.finish_reason,
+            **{k: result.stats[k] for k in ("reasoning_content", "tool_calls")
+               if result.stats and result.stats.get(k)},
             **({"cached_tokens": result.stats["cached_tokens"]} if result.stats and "cached_tokens" in result.stats else {}),
             "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
             **({"automaton": result.stats["automaton"]} if result.stats and "automaton" in result.stats else {}),
@@ -413,11 +414,9 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk | Generat
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
-    path = resolve_nano(args.model, args.revision)
+    session_type, path = resolve_session(args.model, args.revision)
     if path is not None:
-        from .mistral5.session import NanoSession
-
-        with closing(NanoSession(path, args)) as session:
+        with closing(session_type(path, args)) as session:
             return _chat_loop(args, session.stream_cli, session.clear)
     if args.device != "mlx":
         with _cuda_session(args) as (tokenizer, stream):
@@ -670,7 +669,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("chat", help="interactive multi-turn chat on MLX or CUDA")
     _add_runtime_args(p_chat, default_max_tokens=512)
-    p_chat.add_argument("--prompt-cache", type=int, help="Nano prompt snapshots to retain (default 4)")
+    add_vision_args(p_chat)
+    p_chat.add_argument("--prompt-cache", type=int, help="Nano or Gemma 4 prompt snapshots to retain (default 4)")
     p_chat.set_defaults(func=_cmd_chat)
 
     p_info = sub.add_parser(

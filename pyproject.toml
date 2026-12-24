@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lookatmyquant"
-version = "0.8.12"
+version = "0.8.13"
 description = "Quantization compiler and Apple Silicon (MLX) / NVIDIA CUDA runtimes for trellis-quantized models, speculative decoding, and Sentinel monitoring"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -53,12 +53,13 @@ lamq = "runtime_mlx.cli:main"
 
 [tool.setuptools]
 py-modules = ["accuracy_quant", "compiler_artifact", "fast_delta"]
-packages = ["deepseek_v41", "runtime_cuda.deepseek_v41", "runtime_mlx.deepseek_v41", "runtime_mlx", "runtime_mlx.decode_automata", "runtime_mlx.strategies", "runtime_mlx.inkling", "runtime_mlx.inkling.stacked", "runtime_mlx.turbo4", "runtime_mlx.qwen4", "runtime_mlx.mistral5", "runtime_cuda", "runtime_cuda.inkling", "runtime_cuda.inkling.stacked", "runtime_cuda.inkling_cuda", "runtime_cuda.turbo4", "runtime_cuda.qwen4", "runtime_cuda.mistral5", "opgraph"]
+packages = ["deepseek_v41", "runtime_cuda.deepseek_v41", "runtime_mlx.deepseek_v41", "runtime_mlx", "runtime_mlx.decode_automata", "runtime_mlx.strategies", "runtime_mlx.inkling", "runtime_mlx.inkling.stacked", "runtime_mlx.turbo4", "runtime_mlx.qwen4", "runtime_mlx.mistral5", "runtime_mlx.gemma4", "runtime_cuda", "runtime_cuda.inkling", "runtime_cuda.inkling.stacked", "runtime_cuda.inkling_cuda", "runtime_cuda.turbo4", "runtime_cuda.qwen4", "runtime_cuda.mistral5", "runtime_cuda.gemma4", "opgraph"]
 
 [tool.setuptools.package-data]
 runtime_mlx = ["chat.html"]
 "runtime_mlx.inkling.stacked" = ["_metal4_stacked.mm"]
 "runtime_mlx.qwen4" = ["_metal4_qwen4.mm"]
+"runtime_mlx.gemma4" = ["_metal4_gemma4.mm"]
 "runtime_mlx.mistral5" = ["_metal4_mistral5.mm"]
 runtime_cuda = ["reference_prompts.json", "SYNC.md", "README.md", "LICENSE"]
 "runtime_cuda.qwen4" = ["_unified_lru.c"]

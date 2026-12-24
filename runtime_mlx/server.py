@@ -71,9 +71,17 @@ from runtime_cuda.cli import (
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 from .bounded_kv_config import BOUNDED_HELP
+from .gemma4 import FORMAT as G4_FORMAT
+from .gemma4.bundle import REPO_PREFIX as G4_PREFIX
+from .gemma4.bundle import add_args as add_expert_args
+from .gemma4.bundle import is_gemma4
 from .mistral5 import FORMATS as NANO_FORMATS
-from .mistral5.bundle import add_args as add_nano_args
-from .runtime import Turbo4PromptCache, _unwrap_ids, chat_query_start, opening_query_options
+from .runtime import (
+    Turbo4PromptCache,
+    _unwrap_ids,
+    chat_query_start,
+    opening_query_options,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -437,6 +445,9 @@ def _anthropic_content(content: Any):
     return parts if any(isinstance(p, dict) for p in parts) else "".join(parts)
 
 
+_GENERATION_OPTIONS = ("temperature", "top_p", "top_k", "min_p", "seed", "stream", "cache_prompt")
+
+
 def anthropic_to_openai(req: dict) -> dict:
     """Translate an Anthropic `/v1/messages` request into an OpenAI-shaped request dict."""
     if not isinstance(req, dict):
@@ -528,20 +539,9 @@ def anthropic_to_openai(req: dict) -> dict:
     if system_parts:
         out_msgs.insert(0, {"role": "system", "content": _anthropic_content(system_parts)})
     oai: dict[str, Any] = {"messages": out_msgs, "_endpoint": "messages"}
-    if "max_tokens" in req:
-        oai["max_tokens"] = req["max_tokens"]
-    if "temperature" in req:
-        oai["temperature"] = req["temperature"]
-    if "top_p" in req:
-        oai["top_p"] = req["top_p"]
-    if "top_k" in req:
-        oai["top_k"] = req["top_k"]
-    if "seed" in req:
-        oai["seed"] = req["seed"]
-    if "stream" in req:
-        oai["stream"] = req["stream"]
-    if "cache_prompt" in req:
-        oai["cache_prompt"] = req["cache_prompt"]
+    for k in ("max_tokens", *_GENERATION_OPTIONS):
+        if k in req:
+            oai[k] = req[k]
 
     if "stop_sequences" in req:
         oai["stop"] = req["stop_sequences"]
@@ -694,7 +694,7 @@ def responses_to_openai(req: dict) -> dict:
         oai["max_tokens"] = req["max_output_tokens"]
     elif req.get("max_tokens") is not None:
         oai["max_tokens"] = req["max_tokens"]
-    for k in ("temperature", "top_p", "top_k", "stream", "cache_prompt", "seed", "stop", "functions", "function_call"):
+    for k in (*_GENERATION_OPTIONS, "stop", "functions", "function_call"):
         if k in req:
             oai[k] = req[k]
     if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort") is not None:
@@ -1098,6 +1098,10 @@ class Qwen4OutputParser:
 # --------------------------------------------------------------------------- engine
 
 
+def _expert_session(engine):
+    return getattr(engine, "gemma4", None) or getattr(engine, "nano", None)
+
+
 def _prompt_cache_size(args):
     if (getattr(args, "no_prefix_cache", False) or os.environ.get("LAMQ_API_KEY")
             or not _is_loopback(getattr(args, "host", "127.0.0.1"))):
@@ -1183,9 +1187,9 @@ class Engine:
         # Let the last request release its cache before closing mapped weights.
         ex = getattr(self, "_executor", None)
         if ex is not None:
-            if getattr(self, "nano", None) is not None:
-                ex.submit(self.nano.close).result()
-                self.nano = None
+            if session := _expert_session(self):
+                ex.submit(session.close).result()
+                self.nano = self.gemma4 = None
             ex.shutdown(wait=True, cancel_futures=True)
         if getattr(self, "prompt_cache", None) is not None:
             self.prompt_cache.clear()
@@ -1205,6 +1209,12 @@ class Engine:
         path = resolve_path(args.model)
         fmt = detect_format(path)
         self.fmt = fmt
+        if fmt == G4_FORMAT:
+            from .gemma4.session import G4Session
+
+            self.gemma4 = G4Session(path, args)
+            self.tok = self.gemma4.tok
+            return
         if fmt in NANO_FORMATS:
             from .mistral5.session import NanoSession
 
@@ -1379,8 +1389,8 @@ class Engine:
             raise RequestError(400, "chat template could not render messages and tools") from e
 
     def render(self, req: dict) -> str:
-        if getattr(self, "nano", None) is not None:
-            return self.tok.render(self.nano.prepare(req)["ids"])
+        if session := _expert_session(self):
+            return self.tok.render(session.prepare(req)["ids"])
         return self._apply_template(req, tokenize=False, guard=False)[0]
 
     def tokenize(self, content: str, add_special: bool = False) -> list[int]:
@@ -1388,8 +1398,8 @@ class Engine:
 
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
-        if getattr(self, "nano", None) is not None:
-            return self.nano.prepare(req)
+        if session := _expert_session(self):
+            return session.prepare(req)
         images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
         fmt = getattr(self, "fmt", "inkling2-packed")
         render_text = fmt in ("lamq", "opgraph-packed-1", "turbo4-packed-1")
@@ -1461,8 +1471,8 @@ class Engine:
         """Generate for a prepared request, sending parsed events to `emit`. Returns `(usage, finish_reason)`."""
         if getattr(self, "scheduler", None) is not None:
             return self._run_batched(job, emit, gone)
-        if getattr(self, "nano", None) is not None:
-            return self._executor.submit(self.nano.run, job, emit, gone).result()
+        if session := _expert_session(self):
+            return self._executor.submit(session.run, job, emit, gone).result()
         return self._executor.submit(self._run, job, emit, gone).result()
 
     def _run_batched(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
@@ -1839,7 +1849,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
     expected_auth = f"Bearer {api_key}".encode() if api_key else None
     expected_xkey = api_key.encode() if api_key else None
     max_body = MAX_REQUEST_BYTES
-    if (getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", *NANO_FORMATS)
+    if (getattr(engine, "is_qwen4", False) or getattr(engine, "fmt", None) in ("qwen4-packed-1", *NANO_FORMATS, G4_FORMAT)
             or getattr(engine, "supports_vision", False) or getattr(getattr(engine, "model", None), "vision", None) is not None):
         from .vision_common import MAX_IMAGE_BYTES
         max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
@@ -1934,13 +1944,15 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             return False
 
         def _gone(self, *, waiting=False) -> bool:
-            # A read-side FIN still permits a complete response. SO_ERROR reports
-            # resets, and the streaming writer detects broken response channels.
             try:
-                # Queued clients can close normally without a reset. Peek only
-                # while waiting, preserving half-closed active HTTP clients.
-                if waiting and select.select([self.connection], [], [], 0)[0]:
-                    return not self.connection.recv(1, socket.MSG_PEEK)
+                if (waiting and self.protocol_version and select.select([self.connection], [], [], 0)[0]
+                        and not self.connection.recv(1, socket.MSG_PEEK)):
+                    # EOF only closes the request side. Start the status line so a
+                    # fully closed peer can reset the connection while queued.
+                    # This handler serves one request. BaseHTTPRequestHandler
+                    # will append the space, actual status and headers once admitted.
+                    self.wfile.write(self.protocol_version.encode("ascii"))
+                    self.protocol_version = ""
                 return bool(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
             except OSError:
                 return True
@@ -2086,7 +2098,10 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     oai_req = anthropic_to_openai(req)
                 else:
                     oai_req = responses_to_openai(req)
-                self.stop = StopSequenceFilter(oai_req.get("stop"))
+                stop = oai_req.get("stop")
+                if stop is None and getattr(engine, "fmt", None) == G4_FORMAT:
+                    stop = req.get("stop_sequences", req.get("stop"))
+                self.stop = StopSequenceFilter(stop)
                 job = engine.prepare(self._request_policy(oai_req))
             except RequestError as e:
                 self._error(e.status, e.message, e.etype)
@@ -2114,6 +2129,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
                 return
+            except RequestError as e:
+                self._error(e.status, e.message, e.etype)
+                return
             except Exception:
                 logger.exception("Could not generate chat completion")
                 self._error(500, "server error", "server_error")
@@ -2137,6 +2155,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             try:
                 usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
+                return
+            except RequestError as e:
+                self._error(e.status, e.message, e.etype)
                 return
             except Exception:
                 logger.exception("Could not generate message")
@@ -2183,6 +2204,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             try:
                 usage, finish = self.stop.run(engine, job, emit, self._gone)
             except ClientGone:
+                return
+            except RequestError as e:
+                self._error(e.status, e.message, e.etype)
                 return
             except Exception:
                 logger.exception("Could not generate response")
@@ -2235,6 +2259,11 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                     **({"automaton": usage["automaton"]} if "automaton" in usage else {}),
                 },
             })
+
+        def _stream_error(self, exc):
+            if isinstance(exc, RequestError):
+                return {"message": exc.message, "type": exc.etype, "code": exc.status}
+            return {"message": "server error", "type": "server_error", "code": 500}
 
         def _start_sse(self):
             wlock, started, broken = threading.Lock(), threading.Event(), threading.Event()
@@ -2297,11 +2326,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
-            except Exception:
-                logger.exception("Could not stream chat completion")
+            except Exception as exc:
+                if not isinstance(exc, RequestError):
+                    logger.exception("Could not stream chat completion")
+                error = self._stream_error(exc)
                 try:
-                    write(b"data: " + json.dumps({"error": {"message": "server error", "type": "server_error",
-                                                            "code": 500}}).encode() + b"\n\n")
+                    write(b"data: " + json.dumps({"error": error}).encode() + b"\n\n")
                     write(b"data: [DONE]\n\n")
                     write(b"")
                 except ClientGone:
@@ -2390,10 +2420,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
-            except Exception:
-                logger.exception("Could not stream message")
+            except Exception as exc:
+                if not isinstance(exc, RequestError):
+                    logger.exception("Could not stream message")
+                error = self._stream_error(exc)
                 try:
-                    send_ev("error", {"type": "error", "error": {"type": "api_error", "message": "server error"}})
+                    send_ev("error", {"type": "error", "error": {"type": "api_error", "message": error["message"]}})
                     write(b"")
                 except ClientGone:
                     pass
@@ -2517,10 +2549,12 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except ClientGone:
                 log("client disconnected; generation stopped")
                 self.close_connection = True
-            except Exception:
-                logger.exception("Could not stream response")
+            except Exception as exc:
+                if not isinstance(exc, RequestError):
+                    logger.exception("Could not stream response")
+                error = self._stream_error(exc)
                 try:
-                    send_ev("error", {"message": "server error", "code": 500})
+                    send_ev("error", {"message": error["message"], "code": error["code"]})
                     write(b"")
                 except ClientGone:
                     pass
@@ -2536,7 +2570,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("model", help="packed model directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
     add_drafter_args(p)
-    add_nano_args(p)
+    add_expert_args(p)
     add_automaton_profile_arg(p)
     add_lora_args(p)
     p.add_argument(
@@ -2555,17 +2589,17 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
     p.add_argument("--reasoning-effort", "--effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
     p.add_argument("--no-thinking", action="store_true",
-                   help="CUDA only: force the none template setting and block the thinking-channel token")
+                   help="Gemma 4 or CUDA: disable thinking and block the thinking-channel token")
     p.add_argument("--temp", "--temperature", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
     p.add_argument("--seed", type=int, help="default sampling seed")
     p.add_argument("--max-queue", type=int, default=DEFAULT_MAX_QUEUE, help="waiting requests beyond active slots (0 rejects immediately)")
     p.add_argument("--prompt-cache", type=int,
-                   help="local single-user prompt snapshots kept (Nano defaults to 4, other supported models to 2). Stacked MLX requires FP16 and stores snapshots in memory")
+                   help="local single-user prompt snapshots kept (Nano and Gemma 4 default to 4, other supported models to 2). Stacked MLX requires FP16 and stores snapshots in memory")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=argparse.SUPPRESS,
-                   help="Nano or Turbo4 memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
+                   help="Gemma 4, Nano or Turbo4 memory budget in GiB (default 1) or disk budget for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
     p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(
@@ -2605,7 +2639,8 @@ def serve(args: argparse.Namespace) -> int:
             and 1 <= max_batch <= 128 and prefill_step >= 64 and dspark_max_batch >= 0):
         raise SystemExit("invalid server limits or sampling defaults")
     if args.device == "mlx":
-        if getattr(args, "no_thinking", False):
+        if (getattr(args, "no_thinking", False) and not is_gemma4(args.model)
+                and not str(args.model).lower().startswith(G4_PREFIX.lower())):
             raise SystemExit("--no-thinking requires a CUDA device")
         engine_class = Engine
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):

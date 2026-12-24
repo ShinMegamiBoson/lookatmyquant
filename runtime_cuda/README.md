@@ -1,5 +1,19 @@
 # LookAtMyQuant on CUDA
 
+## Gemma 4 26B-A4B
+
+LookAtMyQuant ships three standalone CUDA builds of `google/gemma-4-26B-A4B-it` (`11GB`, `8.5GB`, and `7.0GB`) alongside shared official shared-KV speculative drafters (`Gemma-4-26B-A4B-LookAtMyQuant-assistant`: `assistant_q4` 287 MB and `assistant_bf16` 839 MB) and four-tier SigLIP vision encoders (`Gemma-4-26B-A4B-LookAtMyQuant-vision`: `bf16`, `5.5bpw`, `4.0bpw`, `2.5bpw`). The `7.0GB` build loads in 7.03 GB of VRAM (7.98 GB peak decode with 16-bit assistant, wholly resident on an 8 GiB GPU) with `0.0` CUDA Graph replay difference across target and assistant graphs, decoding at 63.8 tok/s serial, 93.2 tok/s (`1.46×`) with `assistant_q4`, and 93.9 tok/s (`1.47×`) with `assistant_bf16` on NVIDIA H100 (`11GB`: 71.7 / 96.8 / 103.7 tok/s; `8.5GB`: 63.5 / 84.3 / 92.2 tok/s; 8,192-token prefill 2,748–2,854 tok/s). On 4 GB to 6 GB GPUs, `--preset 4gb` or `--preset 6gb` streams cold experts with exact `0.0` logit difference (3.94 GB peak VRAM and `91.6%` cache hit rate on `7.0GB` `4gb`), and full 262,144-token context allocates a 5.68 GB KV cache with `280 MiB` peak attention workspace.
+
+```sh
+# Resident on an 8 GiB+ NVIDIA GPU with 287 MB 4-bit official assistant
+lamq generate shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-7.0GB \
+    --device cuda --preset all --drafter auto -p "What is 17 times 23?" --max-tokens 512 --stats
+
+# OpenAI, Anthropic, and Responses local server with 11.0 GB build, assistant, and vision
+lamq serve shinmegamiboson/Gemma-4-26B-A4B-LookAtMyQuant-11GB \
+    --device cuda --preset all --drafter auto --vision 4.0bpw --port 8080
+```
+
 ## Mistral 5 Nano
 
 LookAtMyQuant ships three quantized builds of `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`24GB`, `32GB`, and `38GB`) along with shared 3-step Multi-Token Prediction drafters (`Mistral-5-Nano-LookAtMyQuant-mtp`) and four-tier Pixtral vision encoders (`Mistral-5-Nano-LookAtMyQuant-vision`). The 24 GB build loads in 22.4 GiB of VRAM (22.7 GiB peak) on a single 24 GiB GPU with `0.0` CUDA Graph replay difference and achieves 46.7 tok/s at batch 1 and 152 tok/s at batch 8 on H100 (50.3 and 163 tok/s on B200). On 16 GB and 12 GB GPUs, `--preset 16gb` and `--preset 12gb` stream cold experts from host RAM using grouped MoE prefill (1,010–1,852 tok/s across 512–8,192 tokens on H100, reducing 8K host-to-GPU transfers from 171.4 to 29.2 GB). Across both resident and streaming presets, `lamq generate` and `lamq serve` also support native Tekken v15 tool calling (`"required"`, `"any"`, and named `tool_choice`), `top_p`/`top_k` sampling, and shared prefix caching.
