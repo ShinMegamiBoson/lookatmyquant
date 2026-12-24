@@ -1267,6 +1267,9 @@ def fused_qwen4_deltanet_prefill(
 
 _QSA_BLOCK_N = 32  # tokens per tile: a [32, 256] BF16 operand is 16 KB of shared memory
 _QSA_SPLIT_BLOCK_N = 64  # 32 independent tiles cover all 2,048 selected tokens
+# Pascal's FMA lowering needs 48 KiB at 16 tokens for Qwen4's 256-wide quantized KV tiles.
+# The BF16 probability/value dot requires at least 16 elements in its reduction dimension.
+_QSA_PASCAL_BLOCK_N = 16
 _QSA_WORKSPACE_BYTES = 16 << 20
 _QSA_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _QSA_KV_DTYPE = {1: torch.int8, 2: torch.uint8}
@@ -1392,14 +1395,16 @@ def qsa_score_groups_fwd(iq, compressed, pos_t, budget, gs):
     strip = min(rows, max(1, (_QSA_WORKSPACE_BYTES // 2) // row_bytes))
     ranks = torch.empty((strip, groups), device=iq.device, dtype=torch.int64)
     out_rows = out.view(rows, keep)
+    # Pascal stages the dot operands in shared memory; 128 groups can exceed its 48 KiB limit.
+    block_g = 16 if torch.cuda.get_device_capability(iq.device)[0] == 6 else 128
     with torch.cuda.device(iq.device):
         for start in range(0, rows, strip):
             n = min(strip, rows - start)
-            _q4_qsa_score_groups_kernel[(n, triton.cdiv(groups, 128))](
+            _q4_qsa_score_groups_kernel[(n, triton.cdiv(groups, block_g))](
                 iq, compressed, pos_t, ranks, start, length, groups,
                 *iq.stride(), *compressed.stride(), pos_t.stride(0),
                 H=heads, D=dim, GS=gs, BLOCK_H=max(16, triton.next_power_of_2(heads)),
-                BLOCK_D=max(16, triton.next_power_of_2(dim)), BLOCK_G=128,
+                BLOCK_D=max(16, triton.next_power_of_2(dim)), BLOCK_G=block_g,
             )
             # Indices already are the group IDs. Cast directly into the final output.
             out_rows[start:start + n].copy_(ranks[:n].topk(keep, sorted=True).indices)
@@ -1495,9 +1500,12 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
     meta = dict(HEADS=heads, PRECISION=(mode, kv_split, q.dtype != torch.bfloat16),
                 SELECTION=(int(gs), dense, tail_base is not None, valid_groups is not None),
                 RING=(has_ring, ring_cap, HOST_Q8_RING_MARGIN, has_ring and ring_min_pos is None), num_warps=4)
+    block_n = _QSA_BLOCK_N if splits == 1 else _QSA_SPLIT_BLOCK_N
+    if torch.cuda.get_device_capability(q.device)[0] == 6:
+        block_n = _QSA_PASCAL_BLOCK_N
     with torch.cuda.device(q.device):
         if splits == 1:
-            _q4_qsa_attn_kernel[(batch_heads, T)](*args, out, BLOCK_N=_QSA_BLOCK_N, **meta)
+            _q4_qsa_attn_kernel[(batch_heads, T)](*args, out, BLOCK_N=block_n, **meta)
             return out
 
         # The graph pool reuses these same-stream allocations between layers. Large batches
@@ -1510,7 +1518,7 @@ def _qsa_launch(q, k_buf, v_buf, k_scale, v_scale, top_g, pos_t, scale, gs, kv_m
         for first in range(0, batch_heads, head_count):
             count = min(head_count, batch_heads - first)
             _q4_qsa_attn_split_kernel[(count, T, splits)](
-                *args, m_part, l_part, acc_part, first, NUM_SPLITS=splits, BLOCK_N=_QSA_SPLIT_BLOCK_N,
+                *args, m_part, l_part, acc_part, first, NUM_SPLITS=splits, BLOCK_N=block_n,
                 num_stages=1, **meta,
             )
             _q4_qsa_attn_reduce_kernel[(count, T)](
