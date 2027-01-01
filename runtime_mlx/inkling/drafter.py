@@ -191,11 +191,11 @@ class DSparkDrafterMLX:
         w = mx.load(str(mtp_path))
         self.shortlist_ids: np.ndarray | None = None
         if "shortlist_ids" in w:
-            self.shortlist_ids = np.array(w["shortlist_ids"], dtype=np.int32).reshape(-1)
+            self.shortlist_ids = np.asarray(w["shortlist_ids"], dtype=np.int64).reshape(-1)
         else:
             sib = Path(mtp_path).parent / "shortlist_freq_32k.npy"
             if sib.exists():
-                self.shortlist_ids = np.asarray(np.load(sib), dtype=np.int32).reshape(-1)
+                self.shortlist_ids = np.asarray(np.load(sib), dtype=np.int64).reshape(-1)
         self.fuse_alpha = mx.softmax(w["fuse_weight"].astype(mx.float32), axis=-1)
         self.mask_embed = w["mask_embed"].astype(mx.bfloat16)
         self.final_norm = w["norm.weight"].astype(mx.float32)
@@ -470,8 +470,9 @@ class DSparkDrafterMLX:
     ) -> tuple[mx.array, mx.array, mx.array]:
         """Zero-sync stochastic GPU block proposal for exact speculative sampling (`temp > 0`).
 
-        Calls `head_sample_fn(h_1d) -> (vocab_tok_i32, ord_tok_i32, probs_q_f32[S])` at each Markov RNN step
+        Calls `head_sample_fn(h_1d) -> (vocab_tok_i32, q_col_i32, probs_q_f32[S])` at each Markov RNN step
         and returns `(draft_ids: int32[n_toks], draft_ord: int32[n_toks - 1], q_probs: float32[n_toks - 1, S])`.
+        Each draft_ord indexes the proposal columns, which can differ from the target ordinals.
         """
         n_toks = self.block_size if draft_len is None else max(2, min(int(draft_len), self.block_size))
         anc_mx = (

@@ -1608,9 +1608,20 @@ class PackedLMHead:
     def _shortlist_key(self, max_buckets: int, bits: int, shortlist_ids: np.ndarray | Sequence[int] | None) -> tuple:
         if shortlist_ids is None:
             return ("buckets", int(max_buckets), int(bits))
-        arr = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
-        digest = hashlib.blake2b(arr.tobytes(), digest_size=8).hexdigest()
+        # Match the filter's width: inactive IDs must not alias a cached valid head.
+        arr = np.ascontiguousarray(shortlist_ids, dtype=np.int64)
+        digest = hashlib.blake2b(arr, digest_size=8).hexdigest()
         return ("custom", digest, int(arr.size), int(bits))
+
+    def _shortlist_ordinals(self, shortlist_ids: np.ndarray | Sequence[int]) -> np.ndarray:
+        """Active rows in the same order as the packed draft projection."""
+        ids = np.asarray(shortlist_ids, dtype=np.int64).reshape(-1)
+        valid = ids[(ids >= 0) & (ids < self.vocab_size)]
+        rows = self._vocab_to_ord_np[valid]
+        rows = np.unique(rows[rows >= 0])
+        if not rows.size:
+            raise ValueError("draft shortlist contains no active vocabulary IDs")
+        return rows
 
     def _ensure_draft_head(
         self,
@@ -1645,11 +1656,7 @@ class PackedLMHead:
                 mx.clear_cache()
                 self._draft_cache[key] = (wq_all, sc_all, bi_all, order_sub, bits)
             else:
-                raw_ids = np.asarray(shortlist_ids, dtype=np.int32).reshape(-1)
-                valid_mask = (raw_ids >= 0) & (raw_ids < self.vocab_size)
-                ords_raw = self._vocab_to_ord_np[raw_ids[valid_mask]]
-                ords_kept = ords_raw[ords_raw >= 0]
-                ords_unique = np.unique(ords_kept)
+                ords_unique = self._shortlist_ordinals(shortlist_ids)
                 W_full = self.stage.dequant_f16()
                 wqs, scs, bis, vid_parts = [], [], [], []
                 for bi in range(self.nb):
@@ -1820,36 +1827,55 @@ class PackedLMHead:
         max_buckets: int = 5,
         bits: int = 4,
     ):
-        """Stochastic draft shortlist sampler sharing the cached 32K MLX 4-bit head.
+        """Return the original prefix-aligned sampler."""
+        sampler, _ = self.get_draft_head_sampler_with_order(temp, top_p, top_k, max_buckets, bits)
+        return sampler
 
-        Returns `_draft_sample(h_1d) -> (vocab_tok_i32, ord_tok_i32, probs_q_f32[S])`, aligned 1-to-1 with `ordered_logits[:, :S]`.
+    def get_draft_head_sampler_with_order(
+        self,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        max_buckets: int = 5,
+        bits: int = 4,
+        *,
+        shortlist_ids: np.ndarray | Sequence[int] | None = None,
+    ):
+        """Return a sampler and an optional map from proposal columns to target ordinals.
+
+        Samples are (vocabulary ID, proposal column, probabilities over proposal columns).
+        The map is shared across all positions and rounds. None means a contiguous prefix.
         """
-        cap = self.cap
-        if not self._fast:
-            order_mx = self.order_mx
-
-            def _draft_sample_full(h_1d: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-                raw = self._ordered_logits(h_1d.reshape(1, self.hidden_size))[0]
-                probs_q = logits_to_probs(softcap(raw, cap), temp=temp, top_p=top_p, top_k=top_k)
-                logp = mx.where(probs_q > 0.0, mx.log(mx.maximum(probs_q, 1e-38)), -float("inf"))
-                ord_tok = mx.random.categorical(logp).astype(mx.int32)
-                return order_mx[ord_tok].astype(mx.int32), ord_tok, probs_q
-
-            return _draft_sample_full
-
-        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+        q_to_target = None
+        if self._fast:
+            wq, scales, biases, order_sub, qbits = self._ensure_draft_head(
+                max_buckets, bits, shortlist_ids=shortlist_ids
+            )
+            if shortlist_ids is not None:
+                # Use the actual packed row order after codec filtering and deduplication.
+                q_to_target = self.inv_order[order_sub]
+        else:
+            order_sub = self.order_mx
+            if shortlist_ids is not None:
+                q_to_target = mx.array(self._shortlist_ordinals(shortlist_ids), dtype=mx.int32)
+                order_sub = order_sub[q_to_target]
 
         def _draft_sample(h_1d: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-            raw = mx.quantized_matmul(
-                h_1d.reshape(1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
-                transpose=True, group_size=64, bits=qbits,
-            )[0]
-            probs_q = logits_to_probs(softcap(raw.astype(mx.float32), cap), temp=temp, top_p=top_p, top_k=top_k)
+            h = h_1d.reshape(1, self.hidden_size)
+            if self._fast:
+                raw = mx.quantized_matmul(
+                    h.astype(mx.float16), wq, scales, biases, transpose=True, group_size=64, bits=qbits,
+                )[0].astype(mx.float32)
+            else:
+                raw = self._ordered_logits(h)[0]
+                if q_to_target is not None:
+                    raw = raw[q_to_target]
+            probs_q = logits_to_probs(softcap(raw, self.cap), temp=temp, top_p=top_p, top_k=top_k)
             logp = mx.where(probs_q > 0.0, mx.log(mx.maximum(probs_q, 1e-38)), -float("inf"))
-            ord_tok = mx.random.categorical(logp).astype(mx.int32)
-            return order_sub[ord_tok].astype(mx.int32), ord_tok, probs_q
+            col = mx.random.categorical(logp).astype(mx.int32)
+            return order_sub[col].astype(mx.int32), col, probs_q
 
-        return _draft_sample
+        return _draft_sample, q_to_target
 
 
 # ----------------------------------------------------------------------------- Decoder Layer & Full Looped Model
