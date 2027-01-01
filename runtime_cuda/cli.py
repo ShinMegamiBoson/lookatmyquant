@@ -35,7 +35,7 @@ def add_lora_args(parser):
     )
     parser.add_argument(
         "--adapter-q8", action="store_true",
-        help="MLX opgraph-packed-1 only: quantize attached LoRA weights to 8-bit Metal kernels",
+        help="MLX: quantize opgraph-packed-1 LoRA or packed Inkling per-expert factors to 8 bits",
     )
 
 

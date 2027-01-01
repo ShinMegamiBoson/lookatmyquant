@@ -82,7 +82,8 @@ _MAX_SLIDING_BLOCKS = 18
 def supports_batching(model: Inkling2LoopPackedMLX) -> bool:
     """Batched projections only implement the unified, unadapted Metal layers."""
     return (model.cfg.use_fast_metal and getattr(model, "split", None) is None
-            and all(isinstance(layer.moe, PackedMoE) and not layer.user_loras for layer in model.layers))
+            and all(isinstance(layer.moe, PackedMoE) and not layer.user_loras
+                    and not layer.moe.expert_loras for layer in model.layers))
 
 
 def _block_hash(parent_hash: bytes, block_tokens: tuple[int, ...]) -> bytes:

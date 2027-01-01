@@ -137,6 +137,9 @@ def detach_adapters(model) -> None:
 
 def attach_adapter(model, adapters, *, quantize_q8: bool = False) -> dict[str, Any]:
     """Replace the active stack. Each source may carry its own signed multiplier."""
+    if getattr(model, "supports_inkling_experts", False):
+        loaded = lora_io.load_adapters(adapters, inkling_experts=True)
+        return model.attach_adapter(loaded, quantize_q8=quantize_q8)
     loaded = lora_io.load_adapters(adapters)
     if hasattr(model, "attach_adapter"):
         return model.attach_adapter(loaded)

@@ -327,7 +327,7 @@ def _peft_scale(
     return float(alpha) / _divisor(rank, config.get("use_rslora", False))
 
 
-def _load(spec: AdapterSpec, path: Path) -> LoadedAdapter:
+def _load(spec: AdapterSpec, path: Path, *, inkling_experts: bool = False) -> LoadedAdapter:
     config = None
     config_path = path.with_name("adapter_config.json")
     if path.suffix == ".npz":
@@ -362,9 +362,19 @@ def _load(spec: AdapterSpec, path: Path) -> LoadedAdapter:
             a, b = tensors[pair["A"]], tensors[pair["B"]]
             if fmt == "mlx":
                 a, b = a.T, b.T
-            a, b = _matrices(name, a, b)
+            if inkling_experts and re.fullmatch(r"layers\.\d+\.mlp\.experts\.w[123]", name):
+                if (fmt != "peft" or config is None or a.ndim != 3 or b.ndim != 3
+                        or not a.shape[1] or a.shape[1] != b.shape[2]):
+                    raise ValueError(f"Invalid Inkling PEFT expert pair: {name}")
+                if config.get("bias", "none") != "none" or any(
+                    config.get(k) for k in ("use_dora", "fan_in_fan_out", "lora_bias", "modules_to_save")
+                ):
+                    raise ValueError("Unsupported Inkling expert adapter configuration")
+                a, b = a.astype(np.float32, copy=False), b.astype(np.float32, copy=False)
+            else:
+                a, b = _matrices(name, a, b)
             if fmt == "peft":
-                scale = _peft_scale(raw, a.shape[0], config, patterns)
+                scale = _peft_scale(raw, a.shape[-2], config, patterns)
             elif fmt == "mlx":
                 scale = float(
                     (config or {}).get("lora_parameters", {}).get("scale", 1.0)
@@ -386,7 +396,12 @@ def load_adapter(
     return _load(spec, _adapter_file(spec.source))
 
 
-def load_adapters(specs: AdapterSpecs) -> list[LoadedAdapter]:
+def load_adapters(specs: AdapterSpecs, *, inkling_experts: bool = False) -> list[LoadedAdapter]:
+    if inkling_experts:
+        return [
+            _load(spec, _adapter_file(spec.source), inkling_experts=True)
+            for spec in parse_adapter_specs(specs)
+        ]
     return [load_adapter(spec) for spec in parse_adapter_specs(specs)]
 
 
