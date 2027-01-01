@@ -30,7 +30,8 @@ import numpy as np
 
 from ..automaton_common import mlx_router_assignments
 from ..inkling_codec import build_latin_codec_mask, resolve_codec
-from ..lora import _add_deltas, _factors, _match_adapters
+from ..lora import _add_deltas, _factors
+from .expert_lora import prepare as prepare_loras
 from .fast_kernels import (
     DenseStage,
     UnifiedMoESide,
@@ -1018,6 +1019,8 @@ class PackedLinear:
 class PackedMoE:
     """Executes all 128 MoE experts in ONE launch per side (`gu`, `dn`) via `UnifiedMoESide` on Inkling-2-Mini."""
 
+    expert_loras = ()
+
     def __init__(
         self,
         arrays: dict[str, Any],
@@ -1113,20 +1116,27 @@ class PackedMoE:
 
     def _project_fast(self, raw, rotated, eids, sorted_cache, gu_plan=None, dn_plan=None,
                       dynamic=False, evolved_plan=None):
+        if dynamic and self.expert_loras:
+            raise ValueError("Expert LoRA requires static routing")
         gu = self.gu_unified(rotated, eids, x_div=8, sorted_cache=sorted_cache, plan=gu_plan,
                              dynamic_routing=dynamic, x_raw_f16=raw, evolved_plan=evolved_plan)
         if self.gu_signs_out is not None:
             gu = rotate_trellis_output(gu, self.gu_signs_out, self.gu_unified.nv_mask(eids))
-        need_raw = self.dn_unified.has_nvfp4
+        for adapter in self.expert_loras:
+            gu = gu + adapter.gate_up(raw, eids).astype(gu.dtype)
+        need_raw = self.dn_unified.has_nvfp4 or bool(self.expert_loras)
         activation = swiglu_rht_1152_fast(
             gu, self.dn_signs_in, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap,
             out_dtype=mx.float16, eids_flat=eids if dynamic else None, also_raw=need_raw,
         )
         act_rot, act_raw = activation if need_raw else (activation, None)
-        return self.dn_unified(act_rot, eids, x_div=1, sorted_cache=sorted_cache, plan=dn_plan,
-                               dynamic_routing=dynamic, x_raw_f16=act_raw, evolved_plan=evolved_plan)
+        dn = self.dn_unified(act_rot, eids, x_div=1, sorted_cache=sorted_cache, plan=dn_plan,
+                             dynamic_routing=dynamic, x_raw_f16=act_raw, evolved_plan=evolved_plan)
+        return (dn, act_raw) if self.expert_loras else dn
 
     def _sum_fast(self, dn, eids, weights, dynamic=False):
+        if self.expert_loras:
+            dn, act = dn
         y = dn.reshape(-1, 8, self.cfg.hidden_size)
         w = weights.reshape(-1, 8)
         mask = None
@@ -1137,7 +1147,10 @@ class PackedMoE:
             if dynamic:
                 # The grouped GEMV does not write inactive routes.
                 y = mx.where(w[..., None] != 0, y, 0)
-        return sum_expert_outputs(y, w, self.dn_signs_out, mask)
+        out = sum_expert_outputs(y, w, self.dn_signs_out, mask)
+        for adapter in self.expert_loras:
+            out = out + adapter.down(act, eids, w).astype(out.dtype)
+        return out
 
     def forward_fast_fused_prerot(
         self,
@@ -1189,7 +1202,7 @@ class PackedMoE:
             routes[self].append(eids_flat)
         y_dn = self._project_fast(h_mlp_f16, x_rot_gu_f16, eids_flat, sc, gu_plan, dn_plan, dyn, e_plan)
         prev = cache.get_conv_prev(cache_slot, 3, 2304)
-        if self.dn_signs_out is None:
+        if self.dn_signs_out is None and not self.expert_loras:
             out, new_prev, raw_sum = moe_wsum_sconv4_res_fused(
                 y_dn, w_norm, prev, post_mlp_conv_w, residual, T, tree_lag=tree_lag, skip_zero_w=dyn,
             )
@@ -1289,6 +1302,8 @@ class PackedMoE:
             )
             y_gu_total = y_nv if y_gu_total is None else (y_gu_total + y_nv)
 
+        for adapter in self.expert_loras:
+            y_gu_total = y_gu_total + adapter.gate_up(flat, eids_flat)
         act = softcapped_swiglu(y_gu_total, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
 
         single_dn = (len(self.dn_slabs) == 1) and (self.dn_nvfp4 is None)
@@ -1331,6 +1346,8 @@ class PackedMoE:
         out = sum_expert_outputs(y_dn_total.reshape(N, K_top, H), w_norm, self.dn_signs_out)
         if self.dn_signs_out is not None and self.dn_nvfp4 is not None:
             out = out + sum_expert_outputs(y_nv.reshape(N, K_top, H), w_norm)
+        for adapter in self.expert_loras:
+            out = out + adapter.down(act, eids_flat, w_norm)
         return out.reshape(B, T, H)
 
 
@@ -2549,6 +2566,7 @@ class PackedDecoderLayer:
 class Inkling2LoopPackedMLX:
     """Complete standalone Inkling-2-Mini text model running directly from packed artifacts on Apple Silicon."""
 
+    supports_inkling_experts = True
     _cache_loop_weights = True
     _adapter_id: str | None = None
 
@@ -2615,27 +2633,48 @@ class Inkling2LoopPackedMLX:
         self._adapter_id = None
         for layer in self.layers:
             layer.user_loras.clear()
+            if isinstance(getattr(layer, "moe", None), PackedMoE):
+                layer.moe.expert_loras = ()
             if not layer._fast:
                 for attr in _ATTN_PROJECTIONS:
                     getattr(layer, attr).user_loras = []
 
-    def attach_adapter(self, loaded_adapters):
+    def attach_adapter(self, loaded_adapters, *, quantize_q8=False):
+        shapes = {f"layers.{i}.{key}": layer.lora_shapes[attr] for i, layer in enumerate(self.layers)
+                  for attr, key in _ATTN_PROJECTIONS.items()}
+        grouped, experts, stats = prepare_loras(
+            loaded_adapters, shapes, self.cfg, self.split is not None, quantize_q8
+        )
+        prepared = {}
+        for name, entries in grouped.items():
+            active = [e for e in entries if e[2] and np.any(e[1])]
+            if quantize_q8 and experts:
+                if any(not np.all(np.abs(x) <= 65504) for a, b, _ in active for x in (a, b)):
+                    raise ValueError(f"Attention factor outside FP16 range: {name}")
+                active = [(a.astype(np.float16), b.astype(np.float16), s) for a, b, s in active]
+            elif any(not np.isfinite(x).all() for a, b, _ in active for x in (a, b)):
+                raise ValueError(f"Non-finite Inkling attention factor: {name}")
+            prepared[name] = _factors(active)
+        self._install_lora_stack(prepared, experts)
+        return stats
+
+    def _install_lora_stack(self, prepared, experts):
+        """Install validated tensors once, invalidating the previous prompt cache."""
         targets = {f"layers.{i}.{key}": (layer, attr) for i, layer in enumerate(self.layers)
                    for attr, key in _ATTN_PROJECTIONS.items()}
-        grouped, stats = _match_adapters(loaded_adapters, {
-            name: layer.lora_shapes[attr] for name, (layer, attr) in targets.items()
-        })
+        if not prepared.keys() <= targets.keys() or any(i not in range(len(self.layers)) for i in experts):
+            raise ValueError("Unknown Inkling adapter target")
         self.clear_adapters()
         self._adapter_id = uuid4().hex
-        for name, entries in grouped.items():
+        for i, stack in experts.items():
+            self.layers[i].moe.expert_loras = tuple(stack)
+        for name, factors in prepared.items():
             layer, attr = targets[name]
-            factors = _factors([e for e in entries if e[2] and np.any(e[1])])
             if factors:
                 if layer._fast:
                     layer.user_loras[attr] = factors
                 else:
                     getattr(layer, attr).user_loras = factors
-        return stats
 
     def set_router_mode(self, mode: str) -> None:
         """Swap active split MoE routers in place (`"he"` vs `"effort0"`) with zero extra resident RAM."""
@@ -3001,8 +3040,10 @@ class Inkling2MLXModel:
         self.cfg = inner.cfg
         self.layers = inner.layers
 
-    def attach_adapter(self, loaded_adapters):
-        return self.inner.attach_adapter(loaded_adapters)
+    supports_inkling_experts = True
+
+    def attach_adapter(self, loaded_adapters, *, quantize_q8=False):
+        return self.inner.attach_adapter(loaded_adapters, quantize_q8=quantize_q8)
 
     def clear_adapters(self):
         self.inner.clear_adapters()

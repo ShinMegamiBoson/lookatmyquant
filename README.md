@@ -507,6 +507,25 @@ lamq generate <model> --adapter ./my_lora -p "Your prompt"
 
 Repeat `--adapter PATH[:SCALE]` to stack adapters and scale each one in `lamq generate` or `lamq serve`. On MLX, `--adapter-q8` quantizes adapters to 8 bits for `opgraph-packed-1` models.
 
+For `inkling2-packed` on MLX, the inference loader also accepts PEFT adapters with shared MoE factors.
+Use the local directories containing `adapter_config.json` and `adapter_model.safetensors` for each adapter.
+
+```bash
+lamq generate ./packed-inkling --device mlx --adapter ./attention --adapter ./experts --adapter-q8 -p "Explain Rust ranges."
+```
+
+Each adapted layer must supply all three expert projections. Gate and up (`w1`, `w3`) each use an A of shape
+`[1, r, hidden]` and have distinct B tensors of shape `[experts, intermediate, r]`. Down (`w2`) uses
+A of shape `[experts, r, intermediate]` and a shared B of shape `[1, hidden, r]`.
+The model applies gate/up updates before SwiGLU and sums the down updates in rank space using the original router weights.
+Identical gate and up input factors share one projection and gather. Different inputs take separate paths.
+Native Inkling attention names such as `attn.wq_du` are accepted alongside the Transformers names.
+
+For this layout, `--adapter-q8` quantizes the per-expert factors at load time in groups of 32 along the rank
+and stores shared and attention factors in FP16. It requires rank divisible by 32 and leaves input files unchanged.
+Omit the flag for FP32 factors. Expert adapters require a resident model and static routing. Use a single stream.
+This support covers MLX inference only. The generic adapter converter, training and CUDA paths still expect 2D factors.
+
 `runtime_cuda.load_lamq_torch` returns a PyTorch model and tokenizer for `lamq.json`, `opgraph-packed-1`, and `turbo4-packed-1`. The model is compatible with unmodified Hugging Face `peft.get_peft_model`, `PeftModel.from_pretrained`, and TRL’s `SFTTrainer`.
 
 These measurements cover rank-8 adapters (alpha 16) on all layers with gradient checkpointing and one 512-token sequence per batch.
