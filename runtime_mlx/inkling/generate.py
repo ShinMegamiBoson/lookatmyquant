@@ -579,6 +579,7 @@ def verify_spec_sample_gpu(
     draft_ord: mx.array,
     q_probs: mx.array | None,
     *,
+    q_to_target: mx.array | None = None,
     cap: float | None,
     temp: float,
     top_p: float = 1.0,
@@ -586,8 +587,10 @@ def verify_spec_sample_gpu(
 ) -> tuple[mx.array, mx.array]:
     """Exact Chen/Leviathan unbiased speculative sampling verification on GPU in bucket-ordered space.
 
-    Handles both shortlist/full `q_probs: float32[K, S]` (`S <= V`, aligned with `ordered_logits[:, :S]`)
-    and one-hot N-gram drafts (`q_probs=None`, `q(x) = 1[x == draft_ord]`). Computes the residual
+    For dense proposals, `draft_ord` indexes columns of `q_probs[K, S]`. These columns
+    map to unique active target ordinals via `q_to_target[S]` or to the first S rows
+    when omitted. One-hot N-gram drafts (`q_probs=None`) already use target ordinals.
+    Computes the residual
     `max(0, p_row - q_row)` ONLY for the single selected row `p_ord[k_match]` and returns scalar
     `(k_match_i32, final_tok_i32)` with zero CPU syncs.
     """
@@ -599,7 +602,11 @@ def verify_spec_sample_gpu(
     p_ord = logits_to_probs(softcap(ordered_logits, cap), temp=temp, top_p=top_p, top_k=top_k)  # [T, V]
     rows = mx.arange(K, dtype=mx.int32)
     draft_ord_i32 = draft_ord.reshape(K).astype(mx.int32)
-    p_d = p_ord[rows, draft_ord_i32]  # [K]
+    mapped = q_probs is not None and q_to_target is not None
+    if mapped and q_to_target.shape != (q_probs.shape[1],):
+        raise ValueError("expected one target ordinal per proposal column")
+    target_ord = q_to_target[draft_ord_i32] if mapped else draft_ord_i32
+    p_d = p_ord[rows, target_ord]  # [K]
     q_d = q_probs[rows, draft_ord_i32] if q_probs is not None else mx.ones((K,), dtype=mx.float32)
 
     # Strict `<` guarantees `p_d == 0` is NEVER accepted (even if `u == 0.0`).
@@ -614,7 +621,11 @@ def verify_spec_sample_gpu(
     if q_probs is not None:
         S = int(q_probs.shape[1])
         q_sel = q_probs[rej_idx]  # [S]
-        if S == V:
+        if mapped:
+            # Only the rejected row needs correction. Off-shortlist mass is unchanged.
+            corrected = mx.maximum(p_row[q_to_target] - q_sel, 0.0)
+            res_row = mx.put_along_axis(p_row, q_to_target, corrected, axis=0)
+        elif S == V:
             res_row = mx.maximum(p_row - q_sel, 0.0)
         else:
             res_row = mx.concatenate([mx.maximum(p_row[:S] - q_sel, 0.0), p_row[S:]], axis=0)
@@ -1194,14 +1205,20 @@ def stream_dspark(
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
     checkpoint_prefix: int | None = None,
+    sampling_shortlist: str = "default",
 ) -> Iterator[list[int]]:
     """Stream lossless DSpark speculative decoding (defaults to Bayes-optimal EAGLE-2 adaptive trees + 32-token copy).
 
     Pass `tree="linear"` to force the legacy linear drafter, `tree="dynbeam"` or a topology name for fixed/EMA trees,
-    or `temp > 0` for exact unbiased speculative sampling.
+    or `temp > 0` for exact unbiased speculative sampling. For sampling only,
+    `sampling_shortlist="empirical"` uses the drafter's shortlist instead of the default head.
     """
     if temp < 0.0:
         raise ValueError(f"temp must be >= 0, got {temp}")
+    if sampling_shortlist not in ("default", "empirical"):
+        raise ValueError("sampling_shortlist must be 'default' or 'empirical'")
+    if sampling_shortlist == "empirical" and not (temp > 0 and top_p > 0):
+        raise ValueError("empirical sampling requires temp > 0 and top_p > 0")
     if seed is not None:
         mx.random.seed(seed & ((1 << 64) - 1))
     if top_p == 0:
@@ -1263,7 +1280,15 @@ def stream_dspark(
     draft_head_topk = None
     draft_head_topk_probs = None
     draft_head_sampler = None
-    if stochastic:
+    q_to_target = None
+    sampling_rows = 0
+    if stochastic and sampling_shortlist == "empirical":
+        if shortlist_ids is None:
+            raise ValueError("empirical sampling requires a drafter with shortlist_ids")
+        draft_head_sampler, q_to_target = m.lm_head.get_draft_head_sampler_with_order(
+            temp=temp, top_p=top_p, top_k=top_k, shortlist_ids=shortlist_ids
+        )
+    elif stochastic:
         draft_head_sampler = m.lm_head.get_draft_head_sampler(temp=temp, top_p=top_p, top_k=top_k)
     elif is_dynbeam or (tree is not None and tree in DYNBEAM_TOPOLOGIES):
         draft_head_topk_probs = m.lm_head.get_draft_head_batched_topk_probs(shortlist_ids=shortlist_ids)
@@ -1372,9 +1397,12 @@ def stream_dspark(
                     anchor, max_draft=ngram_cap, min_cont=mn, eos=eos, min_n=mn, adaptive_wide=(ngram_cap > 8)
                 )
                 if ng_list is not None:
-                    ng_mx = mx.array(ng_list, dtype=mx.int32)
-                    ng_ord = m.lm_head.inv_order[ng_mx[1:]] if stochastic else None
-                    return "ngram", ng_mx, ng_list, ng_ord, None, len(ng_list)
+                    # A copied prompt token can be absent from the output codec. Check on CPU before drafting.
+                    rows = m.lm_head._vocab_to_ord_np[ng_list[1:]] if stochastic else None
+                    if rows is None or rows.min() >= 0:
+                        ng_mx = mx.array(ng_list, dtype=mx.int32)
+                        ng_ord = mx.array(rows) if stochastic else None
+                        return "ngram", ng_mx, ng_list, ng_ord, None, len(ng_list)
             if in_cooldown:
                 return "serial", None, None, None, None, 1
             if stochastic:
@@ -1499,11 +1527,14 @@ def stream_dspark(
                 ord_logits, cache, ver_taps = m.forward_all_ordered_logits(
                     draft_gpu, cache=cache, tap_visits=tap_ids
                 )
+                if q_probs is not None:
+                    sampling_rows = int(q_probs.shape[1])
                 k_match_mx, final_tok_mx = verify_spec_sample_gpu(
                     ord_logits[0],
                     m.lm_head.order_mx,
                     draft_ord,
                     q_probs,
+                    q_to_target=q_to_target,
                     cap=m.lm_head.cap,
                     temp=temp,
                     top_p=top_p,
@@ -1743,6 +1774,8 @@ def stream_dspark(
             stats_out.update(
                 {
                     "mode": mode_name,
+                    "sampling_shortlist": sampling_shortlist if stochastic else None,
+                    "sampling_shortlist_rows": sampling_rows,
                     "prompt_tokens": len(prompt_ids),
                     "prompt_cached_tokens": reused,
                     "tokens": decode_toks,
@@ -1832,6 +1865,7 @@ def generate_dspark(
     ngram_min_match: int = 5,
     prefill_chunk: int | None = PREFILL_CHUNK,
     max_thinking_tokens: int | None = None,
+    sampling_shortlist: str = "default",
 ) -> tuple[list[int], dict[str, Any]]:
     stats: dict[str, Any] = {}
     out: list[int] = []
@@ -1853,6 +1887,7 @@ def generate_dspark(
         ngram_max_draft=ngram_max_draft,
         ngram_min_match=ngram_min_match,
         max_thinking_tokens=max_thinking_tokens,
+        sampling_shortlist=sampling_shortlist,
         stats_out=stats,
         prefill_chunk=prefill_chunk,
     ):
